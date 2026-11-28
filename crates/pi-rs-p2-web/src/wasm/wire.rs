@@ -1,10 +1,14 @@
 use crate::browser_plugins::{
     P2_ACCESS, P2_CHAT, P2_SESSIONS, encode_call_frame, hold_for_contract,
 };
-use crate::chord_bridge::decode_varint;
+use crate::chord_bridge::{PROTOCOL_VERSION, decode_varint, encode_hello_frame};
 use serde_json::Value;
 
 pub type Result<T> = std::result::Result<T, String>;
+
+pub fn hello(incarnation: [u8; 16]) -> Vec<u8> {
+    encode_hello_frame(PROTOCOL_VERSION, incarnation, None)
+}
 
 pub fn hold(id: u64, session: Option<(&str, u64)>) -> Vec<u8> {
     match session {
@@ -29,6 +33,17 @@ impl<'a> Reader<'a> {
         let (v, n) = decode_varint(self.0).map_err(|_| "invalid Chord integer")?;
         self.take(n)?;
         Ok(v)
+    }
+    pub fn granted(&mut self) -> Result<Vec<u64>> {
+        let count = usize::try_from(self.number()?).map_err(|_| "oversized granted list")?;
+        if count > self.0.len() {
+            return Err("truncated Chord frame".into());
+        }
+        let mut out = Vec::with_capacity(count);
+        for _ in 0..count {
+            out.push(self.number()?);
+        }
+        Ok(out)
     }
     pub fn json(&mut self) -> Result<Value> {
         let size = usize::try_from(self.number()?).map_err(|_| "oversized JSON")?;

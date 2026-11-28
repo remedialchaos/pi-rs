@@ -234,6 +234,22 @@ pub fn AppLayout(
     }
 }
 
+/// What an outdated static Cloud Brain page shows instead of the app (`f17b36ac6`).
+#[component]
+pub fn PageOutdated(on_reload: Callback<()>) -> impl IntoView {
+    view! {
+        <div class="hero page-failed" role="alert" data-testid="page-outdated">
+            <h2>"This page is outdated"</h2>
+            <p class="muted">"The server runs a newer version. Reload the page to get it."</p>
+            <p>
+                <button type="button" class="primary" on:click=move |_| on_reload.run(())>
+                    "Reload"
+                </button>
+            </p>
+        </div>
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

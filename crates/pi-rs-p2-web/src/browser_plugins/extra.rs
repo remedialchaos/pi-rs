@@ -4,168 +4,323 @@
 //! `history`, `sessions`, `projects`, `search`, `file-index`, `session-metrics`).
 
 use super::{ContractAddressKind, ContractSpec};
+use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashSet;
 
 pub const P2_PROVIDER_LOGIN: ContractSpec = ContractSpec {
     name: "p2.provider-login",
-    version: 1,
-    fingerprint: 0x0fbfa1c37104f4c0,
+    version: 2,
+    fingerprint: 0x8bc9216cebc50e31,
     address_kind: ContractAddressKind::Server,
+    state: &["login", "providers"],
+    methods: &["answer", "cancel", "dismiss", "logout", "refresh", "start"],
+    grantable: &[],
+    flags: &[],
 };
 
 pub const P2_DEVICES: ContractSpec = ContractSpec {
     name: "p2.devices",
-    version: 1,
-    fingerprint: 0x67513be9d3d68404,
+    version: 2,
+    fingerprint: 0x070306282cbe1b33,
     address_kind: ContractAddressKind::Server,
+    state: &["canMint"],
+    methods: &["token"],
+    grantable: &[],
+    flags: &[],
 };
 
 pub const P2_DISCORD: ContractSpec = ContractSpec {
     name: "p2.discord",
-    version: 3,
-    fingerprint: 0x0e433f69c3d62b82,
+    version: 4,
+    fingerprint: 0x35609c82f0f658e3,
     address_kind: ContractAddressKind::Server,
+    state: &["bindings", "bots"],
+    methods: &[
+        "addBot",
+        "link",
+        "mcpServers",
+        "removeBot",
+        "server",
+        "setBotToken",
+        "unlink",
+        "updateLink",
+    ],
+    grantable: &[],
+    flags: &[],
 };
 
 pub const P2_ENVS: ContractSpec = ContractSpec {
     name: "p2.envs",
-    version: 3,
-    fingerprint: 0x1f435a0a4cef241d,
+    version: 4,
+    fingerprint: 0x93026b372b4fb68e,
     address_kind: ContractAddressKind::Server,
+    state: &["envs", "failure"],
+    methods: &[
+        "acceptHostKey",
+        "delete",
+        "forgetHostKey",
+        "generateKey",
+        "list",
+        "listDirectory",
+        "publicKey",
+        "sandboxResetDisk",
+        "sandboxStart",
+        "sandboxStatus",
+        "sandboxStop",
+        "save",
+        "test",
+        "uploadKey",
+        "warm",
+    ],
+    grantable: &[],
+    flags: &[],
 };
 
 pub const P2_PORTS: ContractSpec = ContractSpec {
     name: "p2.ports",
-    version: 2,
-    fingerprint: 0x658d83155e75806e,
+    version: 3,
+    fingerprint: 0x8af450d23b96cd4d,
     address_kind: ContractAddressKind::Server,
+    state: &["forwards", "radiusOrigin"],
+    methods: &["add", "query", "remove", "setPublic"],
+    grantable: &[
+        "add",
+        "forwards",
+        "query",
+        "radiusOrigin",
+        "remove",
+        "setPublic",
+    ],
+    flags: &[],
 };
 
 pub const P2_LOGS: ContractSpec = ContractSpec {
     name: "p2.logs",
-    version: 1,
-    fingerprint: 0xe09c6d49e669d734,
+    version: 2,
+    fingerprint: 0xe2cdebf0d5e2f613,
     address_kind: ContractAddressKind::Server,
+    state: &["lines", "sources"],
+    methods: &[],
+    grantable: &[],
+    flags: &[],
 };
 
 pub const P2_LOG_NOTICES: ContractSpec = ContractSpec {
     name: "p2.log-notices",
-    version: 1,
-    fingerprint: 0xec03a2acb7b4e983,
+    version: 2,
+    fingerprint: 0xea96d5a54c49cfd0,
     address_kind: ContractAddressKind::Server,
+    state: &["notices"],
+    methods: &["dismiss"],
+    grantable: &[],
+    flags: &[],
 };
 
 pub const P2_TRACES: ContractSpec = ContractSpec {
     name: "p2.traces",
-    version: 1,
-    fingerprint: 0x4d82a836ce81dc4b,
+    version: 2,
+    fingerprint: 0x6ec3ae1aeed16d49,
     address_kind: ContractAddressKind::Server,
+    state: &[],
+    methods: &["findMetrics", "findTraces", "getTrace"],
+    grantable: &[],
+    flags: &[],
 };
 
 pub const P2_WORKSPACE: ContractSpec = ContractSpec {
     name: "p2.workspace",
-    version: 1,
-    fingerprint: 0x7b0b2c2e4b1e097f,
+    version: 2,
+    fingerprint: 0xa4d6d7a98748ed14,
     address_kind: ContractAddressKind::Session,
+    state: &["changes"],
+    methods: &["query"],
+    grantable: &[],
+    flags: &[],
 };
 
 pub const P2_VIEWS: ContractSpec = ContractSpec {
     name: "p2.views",
-    version: 4,
-    fingerprint: 0x56b1f203f0303398,
+    version: 5,
+    fingerprint: 0x2f760f3287f6c62f,
     address_kind: ContractAddressKind::Session,
+    state: &["annotations", "arrangement", "inline", "views"],
+    methods: &[
+        "annotate",
+        "close",
+        "discard",
+        "open",
+        "select",
+        "selectInline",
+        "unannotate",
+    ],
+    grantable: &[
+        "annotate",
+        "close",
+        "discard",
+        "open",
+        "select",
+        "selectInline",
+        "unannotate",
+    ],
+    flags: &[],
 };
 
 pub const P2_SCOPE_STAGE: ContractSpec = ContractSpec {
     name: "p2.scope-stage",
-    version: 1,
-    fingerprint: 0xd3712070c8b0791f,
+    version: 2,
+    fingerprint: 0xd784c6b7a500e498,
     address_kind: ContractAddressKind::Session,
+    state: &[],
+    methods: &["stage"],
+    grantable: &[],
+    flags: &[],
 };
 
 pub const P2_SUBAGENTS: ContractSpec = ContractSpec {
     name: "p2.subagents",
-    version: 3,
-    fingerprint: 0x27892dad9b032dc4,
+    version: 4,
+    fingerprint: 0x7a7cc764607ba06d,
     address_kind: ContractAddressKind::Server,
+    state: &["children"],
+    methods: &["report"],
+    grantable: &["children", "report"],
+    flags: &[],
 };
 
 pub const P2_SUBAGENT_CONTROL: ContractSpec = ContractSpec {
     name: "p2.subagent-control",
-    version: 1,
-    fingerprint: 0x3cfeee6e948fb4a1,
+    version: 2,
+    fingerprint: 0xdcedcd7b2fe40692,
     address_kind: ContractAddressKind::Session,
+    state: &[],
+    methods: &["archive"],
+    grantable: &[],
+    flags: &[],
 };
 
 pub const P2_CHAT_MODE: ContractSpec = ContractSpec {
     name: "p2.chat-mode",
-    version: 2,
-    fingerprint: 0xbc2026a74dd934c6,
+    version: 3,
+    fingerprint: 0x183ded2db6c2e120,
     address_kind: ContractAddressKind::Session,
+    state: &["enabled", "name", "waiting"],
+    methods: &["rename", "set"],
+    grantable: &["rename", "set"],
+    flags: &[],
 };
 
 pub const P2_FAMILIAR: ContractSpec = ContractSpec {
     name: "p2.familiar",
-    version: 1,
-    fingerprint: 0x57a1e9d72a02da7e,
+    version: 2,
+    fingerprint: 0xc7384bae48c02ed5,
     address_kind: ContractAddressKind::Server,
+    state: &["session"],
+    methods: &["open"],
+    grantable: &[],
+    flags: &[],
 };
 
 pub const P2_PROMPT_RESOURCES: ContractSpec = ContractSpec {
     name: "p2.prompt-resources",
-    version: 2,
-    fingerprint: 0xd040ba46c25830af,
+    version: 3,
+    fingerprint: 0x4e2b8be1e4bb781e,
     address_kind: ContractAddressKind::Session,
+    state: &["skills", "templates"],
+    methods: &["expand"],
+    grantable: &[],
+    flags: &[],
 };
 
 pub const P2_PROJECTS: ContractSpec = ContractSpec {
     name: "p2.projects",
-    version: 3,
-    fingerprint: 0x9ef1f334cf214683,
+    version: 4,
+    fingerprint: 0x99cb836dc9a9c240,
     address_kind: ContractAddressKind::Server,
+    state: &["archived", "local", "projects", "sessions"],
+    methods: &[
+        "archive", "assign", "create", "locate", "move", "remove", "rename", "restore",
+    ],
+    grantable: &[],
+    flags: &[],
+};
+
+pub const P2_PROJECT_COORDINATORS: ContractSpec = ContractSpec {
+    name: "p2.project-coordinators",
+    version: 1,
+    fingerprint: 0x6d2600426bc82f59,
+    address_kind: ContractAddressKind::Server,
+    state: &["sessions"],
+    methods: &["open"],
+    grantable: &[],
+    flags: &[],
 };
 
 pub const P2_SIDEBAR_ROLLUPS: ContractSpec = ContractSpec {
     name: "p2.sidebar-rollups",
-    version: 1,
-    fingerprint: 0x5df92e770748f83e,
+    version: 2,
+    fingerprint: 0xfdeb1af946b5c670,
     address_kind: ContractAddressKind::Server,
+    state: &["rollups"],
+    methods: &["list", "preview", "refresh", "remove", "save"],
+    grantable: &["list", "rollups"],
+    flags: &[],
 };
 
 pub const P2_SIDEBAR_SETTINGS: ContractSpec = ContractSpec {
     name: "p2.sidebar-settings",
-    version: 1,
-    fingerprint: 0x2d89a937178c64ac,
+    version: 2,
+    fingerprint: 0x796e6094176548d1,
     address_kind: ContractAddressKind::Server,
+    state: &["collapsed", "order", "windows"],
+    methods: &["setCollapsed", "setOrder", "setWindow"],
+    grantable: &[],
+    flags: &[],
 };
 
 pub const P2_SEARCH: ContractSpec = ContractSpec {
     name: "p2.search",
-    version: 3,
-    fingerprint: 0x9fc4d520e35f5aa1,
+    version: 4,
+    fingerprint: 0x2d2775a792a0c62c,
     address_kind: ContractAddressKind::Server,
+    state: &["rebuilds"],
+    methods: &["rebuildIndex", "search"],
+    grantable: &[],
+    flags: &[],
 };
 
 pub const P2_FILE_INDEX: ContractSpec = ContractSpec {
     name: "p2.file-index",
-    version: 1,
-    fingerprint: 0xa86e894e1bb58c17,
+    version: 2,
+    fingerprint: 0x1ae3a3a57a9f04c4,
     address_kind: ContractAddressKind::Session,
+    state: &["changes"],
+    methods: &["complete", "list"],
+    grantable: &[],
+    flags: &[],
 };
 
 pub const P2_SESSION_METRICS: ContractSpec = ContractSpec {
     name: "p2.session-metrics",
-    version: 1,
-    fingerprint: 0xbbd1027258098ec1,
+    version: 2,
+    fingerprint: 0x2a2e0d3f19d35b60,
     address_kind: ContractAddressKind::Server,
+    state: &["clients", "usage"],
+    methods: &[],
+    grantable: &[],
+    flags: &[],
 };
 
 pub const P2_SENT_FILES: ContractSpec = ContractSpec {
     name: "p2.sent-files",
-    version: 1,
-    fingerprint: 0x3cf6e69cd2bc59c9,
+    version: 2,
+    fingerprint: 0x22f5bbd3751e54d2,
     address_kind: ContractAddressKind::Session,
+    state: &[],
+    methods: &["preview"],
+    grantable: &[],
+    flags: &[],
 };
 
 /// Exact UTF-16 sorted state & method indexes verified against `p2_contracts/*.json`.
@@ -306,6 +461,11 @@ pub mod extra_indexes {
         pub const METHOD_REMOVE: u64 = 5;
         pub const METHOD_RENAME: u64 = 6;
         pub const METHOD_RESTORE: u64 = 7;
+    }
+
+    pub mod project_coordinators {
+        pub const STATE_SESSIONS: u64 = 0;
+        pub const METHOD_OPEN: u64 = 0;
     }
 
     pub mod sidebar_rollups {
@@ -726,12 +886,25 @@ pub enum ArrangementNode {
     },
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ViewsLayoutView {
     pub views: Vec<ViewItemDescriptor>,
     pub arrangement: Option<ArrangementNode>,
     pub inline_id: Option<String>,
     pub annotations: Vec<(String, String)>,
+    pub can_edit: bool,
+}
+
+impl Default for ViewsLayoutView {
+    fn default() -> Self {
+        Self {
+            views: Vec::new(),
+            arrangement: None,
+            inline_id: None,
+            annotations: Vec::new(),
+            can_edit: true,
+        }
+    }
 }
 
 pub fn decode_views_state(
@@ -771,6 +944,7 @@ pub fn decode_views_state(
         arrangement,
         inline_id,
         annotations,
+        can_edit: true,
     }
 }
 
@@ -814,11 +988,23 @@ pub fn decode_subagents_view(children_val: Option<&Value>) -> SubagentsView {
     SubagentsView { children }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChatModeView {
     pub enabled: bool,
     pub name: String,
     pub waiting: u64,
+    pub can_edit: bool,
+}
+
+impl Default for ChatModeView {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            name: String::new(),
+            waiting: 0,
+            can_edit: true,
+        }
+    }
 }
 
 pub fn decode_chat_mode_view(
@@ -830,6 +1016,7 @@ pub fn decode_chat_mode_view(
         enabled: enabled_val.and_then(Value::as_bool).unwrap_or(false),
         name: name_val.and_then(Value::as_str).unwrap_or("Pi").to_owned(),
         waiting: waiting_val.and_then(Value::as_u64).unwrap_or(0),
+        can_edit: true,
     }
 }
 
@@ -892,6 +1079,10 @@ pub struct ProjectView {
 pub struct ProjectsView {
     pub projects: Vec<ProjectView>,
     pub assignments: Vec<(String, String)>,
+    pub coordinators: IndexMap<String, String>,
+    pub opening_coordinators: HashSet<String>,
+    pub projects_loaded: bool,
+    pub coordinators_loaded: bool,
 }
 
 pub fn decode_projects_view(
@@ -903,10 +1094,21 @@ pub fn decode_projects_view(
         .into_iter()
         .flatten()
         .filter_map(|p| {
+            let name = p["name"].as_str().or_else(|| p["id"].as_str())?.to_owned();
+            let id = p["id"].as_str().unwrap_or(&name).to_owned();
+            let path = p["path"]
+                .as_str()
+                .or_else(|| {
+                    p["places"]
+                        .as_array()
+                        .and_then(|arr| arr.first())
+                        .and_then(|place| place["path"].as_str())
+                })
+                .map(str::to_owned);
             Some(ProjectView {
-                id: p["id"].as_str()?.to_owned(),
-                name: p["name"].as_str().unwrap_or("").to_owned(),
-                path: p["path"].as_str().map(str::to_owned),
+                id,
+                name,
+                path,
                 archived: !p["archivedAt"].is_null(),
             })
         })
@@ -922,7 +1124,24 @@ pub fn decode_projects_view(
     ProjectsView {
         projects,
         assignments,
+        coordinators: IndexMap::new(),
+        opening_coordinators: HashSet::new(),
+        projects_loaded: projects_val.is_some(),
+        coordinators_loaded: false,
     }
+}
+
+/// Decodes `p2.project-coordinators` `sessions` state (`record(str())`: project name -> coordinator session ID).
+pub fn decode_project_coordinators_view(val: Option<&Value>) -> IndexMap<String, String> {
+    let mut out = IndexMap::new();
+    if let Some(obj) = val.and_then(Value::as_object) {
+        for (project, session) in obj {
+            if let Some(sid) = session.as_str() {
+                out.insert(project.clone(), sid.to_owned());
+            }
+        }
+    }
+    out
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

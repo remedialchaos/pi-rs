@@ -18,7 +18,11 @@ pub fn OwnerNotices(
         notices
             .get()
             .into_iter()
-            .filter(|n| !hidden.contains(&n.id))
+            .filter(|n| {
+                !hidden.contains(&n.id)
+                    && !n.message.starts_with("protocol_error:")
+                    && !n.message.contains("link_closed")
+            })
             .collect::<Vec<_>>()
     };
 

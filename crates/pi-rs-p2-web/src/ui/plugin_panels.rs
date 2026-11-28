@@ -451,31 +451,44 @@ pub fn ChatModePanel(
 ) -> impl IntoView {
     let agent_name = RwSignal::new(view_state.name.clone());
     let next_enabled = !view_state.enabled;
+    let can_edit = view_state.can_edit;
     view! {
         <div class="sheet" role="dialog" aria-label="Chat Mode" data-testid="panel-chat-mode">
             <button type="button" class="sheet-head" data-testid="side-panel-close" on:click=move |_| on_close.run(())>"Chat Mode ×"</button>
             {err.map(|e| view! { <p class="muted small">{format!("Unavailable: {e}")}</p> })}
             <p class="small muted">{format!("Waiting messages: {}", view_state.waiting)}</p>
-            <button
-                type="button"
-                class="button small"
-                on:click=move |_| on_set_enabled.run(next_enabled)
-            >
-                {if view_state.enabled { "Disable Chat Mode" } else { "Enable Chat Mode" }}
-            </button>
-            <form
-                class="panel-form"
-                on:submit=move |ev| {
-                    ev.prevent_default();
-                    let n = agent_name.get_untracked().trim().to_owned();
-                    if !n.is_empty() {
-                        on_rename.run(n);
-                    }
-                }
-            >
-                <input type="text" prop:value=move || agent_name.get() on:input=move |ev| agent_name.set(event_target_value(&ev)) />
-                <button type="submit" class="button small">"Rename Agent"</button>
-            </form>
+            {if can_edit {
+                view! {
+                    <>
+                        <button
+                            type="button"
+                            class="button small"
+                            on:click=move |_| on_set_enabled.run(next_enabled)
+                        >
+                            {if view_state.enabled { "Disable Chat Mode" } else { "Enable Chat Mode" }}
+                        </button>
+                        <form
+                            class="panel-form"
+                            on:submit=move |ev| {
+                                ev.prevent_default();
+                                let n = agent_name.get_untracked().trim().to_owned();
+                                if !n.is_empty() {
+                                    on_rename.run(n);
+                                }
+                            }
+                        >
+                            <input type="text" prop:value=move || agent_name.get() on:input=move |ev| agent_name.set(event_target_value(&ev)) />
+                            <button type="submit" class="button small">"Rename Agent"</button>
+                        </form>
+                    </>
+                }.into_any()
+            } else {
+                view! {
+                    <p class="small muted">
+                        {format!("Chat mode: {} (@{})", if view_state.enabled { "on" } else { "off" }, view_state.name)}
+                    </p>
+                }.into_any()
+            }}
         </div>
     }
 }

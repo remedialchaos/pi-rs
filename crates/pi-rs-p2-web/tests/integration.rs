@@ -168,8 +168,8 @@ fn all_builtin_contracts_encode_canonical_hold_frames() {
     use pi_rs_p2_web::browser_plugins::{ALL_CONTRACTS, hold_for_contract};
     use pi_rs_p2_web::chord_bridge::decode_varint;
 
-    // Includes P2_SUBAGENT_CONTROL for top-bar subagent archive/restore sheet.
-    assert_eq!(ALL_CONTRACTS.len(), 39);
+    // Includes P2_SUBAGENT_CONTROL, P2_SHARE_INVITE, and P2_PROJECT_COORDINATORS.
+    assert_eq!(ALL_CONTRACTS.len(), 41);
     for (idx, spec) in ALL_CONTRACTS.iter().enumerate() {
         let hold_id = (idx + 1) as u64;
         let frame = hold_for_contract(hold_id, spec, Some("s-1"), Some(2), Some("web"));
@@ -379,4 +379,137 @@ fn wave_1_6_routing_storage_tools_and_dynamic_plugin_url_validation() {
     assert_eq!(safe_plugin_url("javascript:alert(1)"), None);
     assert_eq!(safe_plugin_url("data:text/html,hi"), None);
     assert_eq!(safe_plugin_url("http://untrusted.example/x.js"), None);
+}
+
+#[test]
+fn phase3_protocol_v2_grantable_coordinators_and_radius_invites() {
+    use indexmap::IndexMap;
+    use pi_rs_p2_web::browser_plugins::{
+        CHAT_PARTICIPANT, P2_CHAT, P2_SESSIONS, SESSIONS_OWNER, SharingView, clear_invite_expiry,
+        decode_project_coordinators_view, decode_share_invite_result, is_valid_invite_duration,
+    };
+    use pi_rs_p2_web::chord_bridge::{
+        BoundEntry, BoundMember, HostErrorKind, PROTOCOL_VERSION, ReconnectState, WireError,
+        check_peer_protocol, decode_bound_frame, decode_hello_frame, encode_bound_frame,
+        encode_hello_frame, is_owner_notice_host_error, newer_peer_protocol,
+    };
+    use pi_rs_p2_web::ui::sessions_sidebar::{SessionSummary, filter_rolled_up_sessions};
+    use serde_json::json;
+    use std::collections::HashSet;
+
+    // 1. Hello v2 + outdated Cloud Brain stop
+    let inc = [7u8; 16];
+    let hello = encode_hello_frame(PROTOCOL_VERSION, inc, None);
+    assert_eq!(decode_hello_frame(&hello).unwrap(), (2, inc, None));
+    assert!(check_peer_protocol(3).unwrap_err().is_peer_newer());
+    assert!(newer_peer_protocol(
+        "protocol_error",
+        "handshake: protocol 3, this host speaks 2"
+    ));
+    let mut reconnect = ReconnectState::default();
+    reconnect.start(0);
+    reconnect.mark_outdated();
+    assert!(reconnect.is_outdated());
+    assert!(reconnect.retry_decided(true, true).is_empty());
+
+    // 2. Bound frame granted list + sorted member index resolution
+    let bound = vec![BoundEntry {
+        hold: 3,
+        granted: vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 9],
+        members: vec![BoundMember {
+            member: 3,
+            value: br#"{"entries":[]}"#.to_vec(),
+            deflated: false,
+        }],
+        failed: vec![],
+    }];
+    let encoded = encode_bound_frame(&bound);
+    let decoded = decode_bound_frame(&encoded).unwrap();
+    assert_eq!(decoded, bound);
+    let participant = P2_CHAT.resolve_binding(&decoded[0].granted).unwrap();
+    assert!(participant.has_all_grants(CHAT_PARTICIPANT));
+    assert_eq!(participant.method_index("send"), Some(8));
+    let viewer = P2_CHAT.resolve_binding(&[]).unwrap();
+    assert!(!viewer.has_all_grants(CHAT_PARTICIPANT));
+    assert_eq!(viewer.method_index("entries"), Some(0));
+    assert_eq!(viewer.method_index("send"), None);
+
+    let owner_sessions = P2_SESSIONS
+        .resolve_binding(&(0..17).collect::<Vec<_>>())
+        .unwrap();
+    assert!(owner_sessions.has_all_grants(SESSIONS_OWNER));
+    assert_eq!(owner_sessions.state_index("sessions"), Some(4));
+
+    // 3. link_closed & protocol_error suppressed from owner notices; deny user message extracted
+    assert!(!is_owner_notice_host_error(&HostErrorKind::LinkClosed {
+        role: "client".into()
+    }));
+    assert!(!is_owner_notice_host_error(&HostErrorKind::ProtocolError(
+        "handshake".into()
+    )));
+    let deny = WireError::from_value(&json!({
+        "code": "forbidden",
+        "reason": "revoked",
+        "message": "",
+        "details": {
+            "message": { "namespace": "p2.sharing", "key": "inviteExpired", "params": [] }
+        }
+    }))
+    .unwrap();
+    assert_eq!(deny.display_text(), "p2.sharing:inviteExpired");
+
+    // 4. Project coordinators hidden for live project, shown when project is archived
+    let coordinators: IndexMap<String, String> = decode_project_coordinators_view(Some(&json!({
+        "live-proj": "c-live",
+        "arch-proj": "c-arch"
+    })));
+    let projects = vec![
+        pi_rs_p2_web::browser_plugins::ProjectView {
+            id: "live-proj".into(),
+            name: "live-proj".into(),
+            path: None,
+            archived: false,
+        },
+        pi_rs_p2_web::browser_plugins::ProjectView {
+            id: "arch-proj".into(),
+            name: "arch-proj".into(),
+            path: None,
+            archived: true,
+        },
+    ];
+    let sessions = vec![
+        SessionSummary {
+            id: "c-live".into(),
+            title: "Project coordinator".into(),
+            main: 1,
+            pinned: false,
+            archived: false,
+            badge: None,
+        },
+        SessionSummary {
+            id: "c-arch".into(),
+            title: "Project coordinator".into(),
+            main: 1,
+            pinned: false,
+            archived: false,
+            badge: None,
+        },
+    ];
+    let visible = filter_rolled_up_sessions(&sessions, &projects, &coordinators, &HashSet::new());
+    assert_eq!(visible.len(), 1);
+    assert_eq!(visible[0].id, "c-arch");
+
+    // 5. Radius invites validation & reset
+    assert!(is_valid_invite_duration(3600));
+    assert!(!is_valid_invite_duration(10));
+    let (url, exp) =
+        decode_share_invite_result(&json!({ "url": "https://r/i/1", "expiresAt": 999999 }))
+            .unwrap();
+    assert_eq!(url, "https://r/i/1");
+    let mut sharing = SharingView::default();
+    sharing
+        .invite_expires_at
+        .insert("view".into(), exp.unwrap_or_default());
+    clear_invite_expiry(&mut sharing, "view");
+    assert!(sharing.invite_expires_at.is_empty());
 }

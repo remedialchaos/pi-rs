@@ -1,7 +1,8 @@
 //! Interactive side panels for Wave 1.6b (`Settings`, `Models`, `Mcp`, `Sharing`, `Tree`, `Artifacts`).
 
 use crate::browser_plugins::{
-    ArtifactsView, McpServersView, ModelsView, SettingsView, SharingView, TreeView,
+    ArtifactsView, DEFAULT_INVITE_SECONDS, INVITE_DURATIONS, McpServersView, ModelsView,
+    SettingsView, SharingView, TreeView, format_valid_until_utc,
 };
 use crate::markdown::{render_diff_html, render_html};
 use crate::state::artifact_kinds::ArtifactTextCache;
@@ -198,7 +199,7 @@ pub fn McpPanel(
         <div class="sheet" role="dialog" aria-label="MCP Servers" data-testid="panel-mcp">
             <button type="button" class="sheet-head" data-testid="side-panel-close" on:click=move |_| on_close.run(())>"MCP Servers ×"</button>
             {err.map(|e| view! { <p class="muted small">{format!("Unavailable: {e}")}</p> })}
-            {(!view_state.sign_ins.is_empty()).then(|| view! {
+            {view_state.can_manage.then(|| (!view_state.sign_ins.is_empty()).then(|| view! {
                 <div class="mcp-sign-ins">
                     <p class="small muted">"Pending OAuth sign-ins:"</p>
                     <input
@@ -234,20 +235,23 @@ pub fn McpPanel(
                         }
                     }).collect_view()}
                 </div>
-            })}
+            }))}
             <ul class="plugin-list">
                 {view_state.instances.into_iter().map(|inst| {
                     let id_restart = inst.id.clone();
                     let srv_in = inst.server.clone();
                     let srv_out = inst.server.clone();
+                    let can_manage = view_state.can_manage;
                     view! {
                         <li class="mcp-row">
                             <span>{format!("{} [{}] ({} tools)", inst.server, inst.status, inst.tool_count)}</span>
-                            <div class="mcp-actions">
-                                <button type="button" class="button small" on:click=move |_| on_restart.run(id_restart.clone())>"Restart"</button>
-                                <button type="button" class="button small" on:click=move |_| on_sign_in.run(srv_in.clone())>"Sign In"</button>
-                                <button type="button" class="button small" on:click=move |_| on_sign_out.run(srv_out.clone())>"Sign Out"</button>
-                            </div>
+                            {can_manage.then(|| view! {
+                                <div class="mcp-actions">
+                                    <button type="button" class="button small" on:click=move |_| on_restart.run(id_restart.clone())>"Restart"</button>
+                                    <button type="button" class="button small" on:click=move |_| on_sign_in.run(srv_in.clone())>"Sign In"</button>
+                                    <button type="button" class="button small" on:click=move |_| on_sign_out.run(srv_out.clone())>"Sign Out"</button>
+                                </div>
+                            })}
                         </li>
                     }
                 }).collect_view()}
@@ -256,37 +260,113 @@ pub fn McpPanel(
     }
 }
 
-/// Interactive Sharing panel (`link`, `share`, `remove`).
+/// Interactive Sharing panel (`link`, `share`, `remove`, and Radius `ShareInvite`).
 #[component]
 pub fn SharingPanel(
     view_state: SharingView,
     err: Option<String>,
     on_close: Callback<()>,
     on_create_link: Callback<(String, bool)>,
+    on_create_invite: Callback<(String, u64)>,
+    on_reset_link: Callback<String>,
     on_share_email: Callback<(String, String)>,
     on_remove_guest: Callback<String>,
 ) -> impl IntoView {
     let email = RwSignal::new(String::new());
     let mode = RwSignal::new("view".to_owned());
+    let valid_for = RwSignal::new(DEFAULT_INVITE_SECONDS);
+    let invites_on = view_state.invites_enabled;
+    #[cfg(target_arch = "wasm32")]
+    let now_ms = js_sys::Date::now().max(0.0) as u64;
+    #[cfg(not(target_arch = "wasm32"))]
+    let now_ms = 0u64;
 
     view! {
         <div class="sheet" role="dialog" aria-label="Sharing" data-testid="panel-sharing">
             <button type="button" class="sheet-head" data-testid="side-panel-close" on:click=move |_| on_close.run(())>"Sharing ×"</button>
             {err.map(|e| view! { <p class="muted small">{format!("Unavailable: {e}")}</p> })}
+            {invites_on.then(|| view! {
+                <p class="muted small" data-testid="share-invites-note">
+                    "Through Radius every copied link is a new invite: anyone with it can join until it expires. Guests stay while their page is open; Reset ends the link and all its invites."
+                </p>
+            })}
+            {invites_on.then(|| view! {
+                <div class="share-row">
+                    <span>"Valid for"</span>
+                    <select
+                        class="input"
+                        aria-label="Valid for"
+                        data-testid="share-invite-duration"
+                        prop:value=move || valid_for.get().to_string()
+                        on:change=move |ev| {
+                            if let Ok(sec) = event_target_value(&ev).parse::<u64>() {
+                                valid_for.set(sec);
+                            }
+                        }
+                    >
+                        {INVITE_DURATIONS.iter().map(|(seconds, label)| {
+                            let val = seconds.to_string();
+                            view! {
+                                <option value=val>{*label}</option>
+                            }
+                        }).collect_view()}
+                    </select>
+                </div>
+            })}
             <div class="sharing-actions">
                 <button
                     type="button"
                     class="button small"
                     data-testid="share-link-view-btn"
-                    on:click=move |_| on_create_link.run(("view".into(), false))
-                >"Create View Link"</button>
+                    on:click=move |_| {
+                        if invites_on {
+                            on_create_invite.run(("view".into(), valid_for.get_untracked()));
+                        } else {
+                            on_create_link.run(("view".into(), false));
+                        }
+                    }
+                >{if invites_on { "Copy View Invite" } else { "Create View Link" }}</button>
                 <button
                     type="button"
                     class="button small"
                     data-testid="share-link-full-btn"
-                    on:click=move |_| on_create_link.run(("full".into(), false))
-                >"Create Full Link"</button>
+                    on:click=move |_| {
+                        if invites_on {
+                            on_create_invite.run(("full".into(), valid_for.get_untracked()));
+                        } else {
+                            on_create_link.run(("full".into(), false));
+                        }
+                    }
+                >{if invites_on { "Copy Full Invite" } else { "Create Full Link" }}</button>
             </div>
+            {["view", "full"].into_iter().filter_map(|m| {
+                let exp = view_state.invite_expires_at.get(m).copied();
+                let exists = view_state.links.iter().any(|l| l.mode == m);
+                (exp.is_some() || exists).then(|| {
+                    let mode_reset = m.to_owned();
+                    view! {
+                        <div class="share-row">
+                            <span>
+                                {if m == "view" { "Read-only" } else { "Read/write" }}
+                                {exp.map(|ts| view! {
+                                    <small class="muted">{format!(" · copied, valid until {}", format_valid_until_utc(ts, now_ms))}</small>
+                                })}
+                            </span>
+                            {exists.then(|| view! {
+                                <button
+                                    type="button"
+                                    class="button small"
+                                    data-testid=format!("share-reset-{m}-btn")
+                                    on:click=move |_| on_reset_link.run(mode_reset.clone())
+                                >"Reset"</button>
+                            })}
+                        </div>
+                    }
+                })
+            }).collect_view()}
+            {view_state.last_copied_url.map(|(m, u)| view! {
+                <p class="muted small" data-testid="share-last-copied">{format!("Copied {m}: {u}")}</p>
+            })}
             <form
                 class="panel-form"
                 on:submit=move |ev| {
@@ -450,12 +530,15 @@ pub fn ArtifactsPanel(
                 {view_state.items.into_iter().map(|item| {
                     let id_read = item.id.clone();
                     let id_del = item.id.clone();
+                    let can_remove = view_state.can_remove;
                     view! {
                         <li class="artifact-row">
                             <button type="button" on:click=move |_| on_read.run(id_read.clone())>
                                 {format!("{} ({} v{})", item.title, item.kind, item.version)}
                             </button>
-                            <button type="button" class="button small" aria-label="Delete artifact" on:click=move |_| on_remove.run(id_del.clone())>"×"</button>
+                            {can_remove.then(|| view! {
+                                <button type="button" class="button small" aria-label="Delete artifact" on:click=move |_| on_remove.run(id_del.clone())>"×"</button>
+                            })}
                         </li>
                     }
                 }).collect_view()}
