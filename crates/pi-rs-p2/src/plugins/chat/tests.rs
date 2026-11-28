@@ -28,7 +28,7 @@ async fn chat_admits_one_owner_turn_across_restart_and_keeps_viewers_read_only()
     let owner = chat(&worker, json!({"kind":"owner","access":"local"}), &context).await?;
     let viewer = chat(&worker, json!({"kind":"guest","id":"reader","name":"Reader","home":SESSION,"sessions":{"chat":"view"},"revision":1}), &context).await?;
     assert!(
-        matches!(viewer.call("send", json!({"text":"unauthorized","requestId":"viewer"}).into(), &context).await, Err(Error::Chord(error)) if error.code == "invalid")
+        matches!(viewer.call("send", json!({"text":"unauthorized","requestId":"viewer"}).into(), &context).await, Err(Error::Chord(error)) if error.code == "forbidden")
     );
     let other = chat(&worker, json!({"kind":"guest","id":"outsider","name":"Outsider","home":"other","sessions":{"other":"full"},"revision":1}), &context).await;
     assert!(

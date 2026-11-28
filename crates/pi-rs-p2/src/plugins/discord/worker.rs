@@ -575,7 +575,7 @@ pub fn worker_facet() -> Result<Facet> {
 
                 let files = self_.get(fc.clone(), JsonValue::Object(IndexMap::new()))?;
                 let attachments = self_.get(ac.clone(), JsonValue::Object(IndexMap::new()))?;
-                let mut members = Members::variant("server");
+                let mut members = Members::new();
 
                 // deliver
                 let del_proc = proc.clone();

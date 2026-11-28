@@ -148,6 +148,15 @@ fn browser_asset(request: &HttpRequest) -> HttpResult<HttpResponse> {
 }
 
 fn sign_in(request: &HttpRequest) -> HttpResult<HttpResponse> {
+    if matches!(
+        request.provenance,
+        pi_rs_chord::node::http::Provenance::Relayed { .. }
+    ) {
+        return text_response(
+            403,
+            "Nothing on this brain is shared with you. Ask its owner for a share link.\n",
+        );
+    }
     sign_in_page(request, StatusCode::UNAUTHORIZED)
 }
 

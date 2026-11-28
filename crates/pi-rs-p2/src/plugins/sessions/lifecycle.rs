@@ -8,7 +8,7 @@ use std::{
 use pi_rs_chord::{
     Error, Result,
     context::Context,
-    contracts::{Contract, LOCAL, schema},
+    contracts::{Contract, schema},
     data::ChordError,
     delta::Revision,
     documents::Definition,
@@ -359,11 +359,7 @@ fn job(
     name: &'static str,
 ) -> Result<LifecycleJob> {
     use schema::{arr, bool, nul, obj, required, str, union, unknown};
-    let variant = operations
-        .current()
-        .variants
-        .get(LOCAL)
-        .ok_or(Error::Closed)?;
+    let members = &operations.current().members;
     let args = match name {
         "fork" => obj([
             ("id", required(str())),
@@ -379,7 +375,7 @@ fn job(
                 required(wire(json!({"enum":["owner","agent"],"type":"string"}))),
             ),
         ]),
-        _ => variant
+        _ => members
             .methods
             .get(name)
             .ok_or(Error::Closed)?
@@ -561,7 +557,10 @@ impl Lifecycle {
                     context,
                 )
                 .await?;
-            let summary: Value = config.read("summary")?.to_serde()?;
+            let summary: Value =
+                crate::runtime::server::read_source_ready(&config.member("summary")?, context)
+                    .await?
+                    .to_serde()?;
             config.release();
             summary["defaultModel"].clone()
         } else if server.info.fake {

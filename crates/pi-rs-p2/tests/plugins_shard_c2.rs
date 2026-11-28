@@ -453,7 +453,7 @@ async fn subagents_server_facet_serves_child_store_and_strips_guest_detail() -> 
         &ctx,
     )?;
     owner_obj.wait(&ctx).await?;
-    assert_eq!(owner_obj.variant()?, "reader");
+    assert!(owner_obj.granted()?.contains("children"));
 
     let mut guest_sessions = IndexMap::new();
     guest_sessions.insert("sess-1".into(), GrantMode::View);
@@ -474,7 +474,7 @@ async fn subagents_server_facet_serves_child_store_and_strips_guest_detail() -> 
         &ctx,
     )?;
     guest_obj.wait(&ctx).await?;
-    assert_eq!(guest_obj.variant()?, "reader");
+    assert!(guest_obj.granted()?.contains("children"));
     assert_eq!(
         guest_obj
             .member("children")?
@@ -798,7 +798,7 @@ async fn voice_server_facet_and_routes() -> TestResult {
         &ctx,
     )?;
     owner_svc.wait(&ctx).await?;
-    assert_eq!(owner_svc.variant()?, "talker");
+    assert!(owner_svc.granted()?.is_empty());
 
     let mut view_sessions = IndexMap::new();
     view_sessions.insert("s1".into(), GrantMode::View);

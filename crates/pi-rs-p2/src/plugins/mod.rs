@@ -46,7 +46,6 @@ pub mod shard_e;
 pub mod shard_e2;
 pub mod status;
 pub mod subagents;
-pub mod sync;
 pub mod telemetry;
 pub mod terminals;
 pub mod tree;

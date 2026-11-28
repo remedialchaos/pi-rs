@@ -11,7 +11,7 @@ use indexmap::IndexMap;
 use pi_rs_chord::{
     Error, Result,
     context::Context,
-    contracts::{AcceptsTable, VersionMappings, schema},
+    contracts::schema,
     data::ChordError,
     documents::Definition,
     host::{Facet, Members, ServeOptions},
@@ -430,12 +430,6 @@ fn empty_response(status: u16) -> pi_rs_chord::node::http::HttpResult<HttpRespon
         .status(status)
         .body(axum::body::Body::empty())
         .map_err(|e| HttpError::new(500, e.to_string()))
-}
-
-fn discord_accepts() -> AcceptsTable {
-    let mut table = IndexMap::new();
-    table.insert(2, VersionMappings::default());
-    table
 }
 
 fn parse_principal(req: &HttpRequest) -> Option<Principal> {
@@ -1152,7 +1146,7 @@ pub fn server_facet() -> Result<Facet> {
                     store_ref_contract.clone(),
                     JsonValue::Object(IndexMap::new()),
                 )?;
-                let mut members = Members::variant("owner");
+                let mut members = Members::new();
                 members.state("bots", self_.follow_source(store.member("bots")?)?)?;
                 members.state("bindings", self_.follow_source(store.member("bindings")?)?)?;
                 for method in [
@@ -1179,10 +1173,7 @@ pub fn server_facet() -> Result<Facet> {
                 }
                 Ok(members)
             },
-            ServeOptions {
-                accepts: discord_accepts(),
-                ..Default::default()
-            },
+            ServeOptions::default(),
         )?;
 
         Ok(())

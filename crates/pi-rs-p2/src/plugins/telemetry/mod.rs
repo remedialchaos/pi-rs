@@ -8,9 +8,9 @@ use pi_rs_ai::{InputContent, Tool};
 use pi_rs_chord::{
     Error, Result,
     context::Context,
-    contracts::{Contract, HostKind, Member, read_params},
+    contracts::{Contract, HostKind, Member, read_params, schema},
     data::ChordError,
-    host::{Facet, Members, ServeOptions, define_facet},
+    host::{Facet, Members, ServeOptions, allow, define_facet, deny},
     json::JsonValue,
     sync::SyncFuture,
     telemetry::{IngestFacet, IngestOptions, IngestRegistry, SqliteTelemetry, worker_batch_schema},
@@ -168,34 +168,40 @@ impl TelemetryBackend for SqliteTelemetryBackend {
     }
 }
 
-fn ingest_contract(name: &str, variant: &str, batch_schema: Value) -> Result<Contract> {
+fn ingest_contract(name: &str, grantable_ingest: bool, batch_schema: Value) -> Result<Contract> {
     let host = HostKind::new("server", read_params(&[], "server")?)?;
+    let ingest = Member::Method {
+        args: JsonValue::from_serde(batch_schema),
+        result: JsonValue::from_serde(json!({
+            "type": "object",
+            "properties": {
+                "written": { "type": "number" },
+                "dropped": { "type": "number" },
+            },
+            "required": ["written", "dropped"],
+        })),
+    };
     let members = IndexMap::from([(
         "ingest".into(),
-        Member::Method {
-            args: JsonValue::from_serde(batch_schema),
-            result: JsonValue::from_serde(json!({
-                "type": "object",
-                "properties": {
-                    "written": { "type": "number" },
-                    "dropped": { "type": "number" },
-                },
-                "required": ["written", "dropped"],
-            })),
+        if grantable_ingest {
+            schema::grantable(ingest)
+        } else {
+            ingest
         },
     )]);
     Contract::remote(
         name,
         1,
         Vec::new(),
-        IndexMap::from([(variant.into(), members)]),
+        members,
+        IndexMap::new(),
         Arc::new(move |_| host.address(JsonValue::Object(IndexMap::new()))),
     )
 }
 
 /// Server-hosted remote contract used by workers to upload telemetry batches.
 pub fn worker_ingest_contract() -> Result<Contract> {
-    ingest_contract("chord.telemetry.worker", "worker", worker_batch_schema())
+    ingest_contract("chord.telemetry.worker", true, worker_batch_schema())
 }
 
 /// Builds the Chord facet serving `chord.telemetry.page` and `chord.telemetry.worker`
@@ -203,7 +209,7 @@ pub fn worker_ingest_contract() -> Result<Contract> {
 pub fn ingest_facet(sqlite: SqliteTelemetry) -> Result<Facet> {
     struct Entry {
         contract: Arc<Contract>,
-        variant: &'static str,
+        is_page: bool,
         ingest: IngestFacet,
     }
     struct Collector(Vec<Entry>);
@@ -211,19 +217,14 @@ pub fn ingest_facet(sqlite: SqliteTelemetry) -> Result<Facet> {
         fn register(
             &mut self,
             name: &str,
-            variant: &str,
+            grantable_ingest: bool,
             batch_schema: Value,
             facet: IngestFacet,
         ) -> Result<()> {
-            let variant_static = if variant == "worker" {
-                "worker"
-            } else {
-                "main"
-            };
-            let contract = Arc::new(ingest_contract(name, variant_static, batch_schema)?);
+            let contract = Arc::new(ingest_contract(name, grantable_ingest, batch_schema)?);
             self.0.push(Entry {
                 contract,
-                variant: variant_static,
+                is_page: name == "chord.telemetry.page",
                 ingest: facet,
             });
             Ok(())
@@ -268,16 +269,19 @@ pub fn ingest_facet(sqlite: SqliteTelemetry) -> Result<Facet> {
     let entries = Arc::new(collector.0);
 
     Ok(define_facet(move |host| {
+        let batch = host.host().batch();
         for entry in entries.iter() {
             let contract = entry.contract.clone();
-            let variant = entry.variant;
+            let is_page = entry.is_page;
             let facet = entry.ingest.clone();
+            let grantable_ingest = !contract.current().grantable.is_empty();
+            let page_batch = batch.clone();
             host.serve(
                 contract,
                 move |_, principal, object| {
                     let principal_val = principal.cloned().unwrap_or(Value::Null);
-                    let mut members = Members::variant(variant);
-                    if variant == "main" {
+                    let mut members = Members::new();
+                    if is_page {
                         let page = Arc::new(facet.page(principal_val)?);
                         let incarnation = object.host().incarnation().to_owned();
                         let recorder = target_recorder_clock();
@@ -305,7 +309,34 @@ pub fn ingest_facet(sqlite: SqliteTelemetry) -> Result<Facet> {
                     }
                     Ok(members)
                 },
-                ServeOptions::default(),
+                ServeOptions {
+                    admit: grantable_ingest.then(|| {
+                        crate::api::v1::static_admit(page_batch, move |_, principal| {
+                            let parsed = serde_json::from_value::<Principal>(principal.clone());
+                            let admitted = if is_page {
+                                matches!(
+                                    parsed,
+                                    Ok(Principal::Owner { .. } | Principal::Guest { .. })
+                                )
+                            } else {
+                                matches!(parsed, Ok(Principal::Worker { .. }))
+                            };
+                            if admitted {
+                                allow(JsonValue::Null, ["ingest"])
+                            } else {
+                                deny(
+                                    if is_page {
+                                        "chord.telemetry.page: not admitted"
+                                    } else {
+                                        "chord.telemetry.worker: workers only"
+                                    },
+                                    None,
+                                )
+                            }
+                        })
+                    }),
+                    ..Default::default()
+                },
             )?;
         }
         Ok(())
@@ -627,9 +658,9 @@ pub fn register(registry: &mut PluginRegistry) -> Result<()> {
                         .and_then(|v| Principal::deserialize(v).ok())
                         .ok_or_else(|| ChordError::new("forbidden", "Telemetry is the owner's."))?;
 
-                    let (variant, check_session): (&'static str, Option<String>) = match parsed {
-                        Principal::Owner { .. } => ("owner", None),
-                        Principal::Worker { session, .. } => ("agent", Some(session)),
+                    let check_session: Option<String> = match parsed {
+                        Principal::Owner { .. } => None,
+                        Principal::Worker { session, .. } => Some(session),
                         _ => {
                             return Err(
                                 ChordError::new("forbidden", "Telemetry is the owner's.").into()
@@ -706,7 +737,7 @@ pub fn register(registry: &mut PluginRegistry) -> Result<()> {
                         .map_err(|_| ChordError::new("unavailable", TELEMETRY_OFF).into())
                     });
 
-                    let mut members = Members::variant(variant);
+                    let mut members = Members::new();
 
                     {
                         let check = check_access.clone();

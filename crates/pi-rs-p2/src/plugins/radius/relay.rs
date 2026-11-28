@@ -19,6 +19,10 @@ pub const RELAY_ORIGIN_HEADER: &str = "x-p2-relay-origin";
 pub const RELAY_SHELL_HEADER: &str = "x-p2-relay-shell";
 /// A Radius user other than the owner: base64url JSON `{ id, email }`. Absent for the owner.
 pub const RELAY_USER_HEADER: &str = "x-p2-relay-user";
+/// A guest Radius admitted through an invite: base64url JSON `{ admission, invite }`. Never with the user header.
+pub const RELAY_GUEST_HEADER: &str = "x-p2-relay-guest";
+
+pub use crate::runtime::server::RelayGuest;
 
 /// A Radius user other than the owner.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -33,6 +37,7 @@ pub struct RelayedRequest {
     pub public_origin: String,
     pub shell_origin: Option<String>,
     pub user: Option<RelayUser>,
+    pub guest: Option<RelayGuest>,
 }
 
 /// The relay's access: the secret that marks its loopback requests.
@@ -82,33 +87,43 @@ impl RelayAccess {
         }
         let shell = headers.get(RELAY_SHELL_HEADER);
         let user = headers.get(RELAY_USER_HEADER);
+        let guest = headers.get(RELAY_GUEST_HEADER);
         let Some(shell_origin) = shell else {
-            // Clients are the owner's only; sharing admits people on the brain's UI.
-            return match user {
-                None => Some(RelayedRequest {
-                    public_origin: public_origin.to_owned(),
-                    shell_origin: None,
-                    user: None,
-                }),
-                Some(_) => None,
-            };
+            // Clients are the owner's only; sharing admits people and guests on the brain's UI.
+            return (user.is_none() && guest.is_none()).then(|| RelayedRequest {
+                public_origin: public_origin.to_owned(),
+                shell_origin: None,
+                user: None,
+                guest: None,
+            });
         };
         let shell_origin = shell_origin.to_str().ok()?;
-        if !is_origin(shell_origin) {
+        if !is_origin(shell_origin) || (user.is_some() && guest.is_some()) {
             return None;
+        }
+        if let Some(guest) = guest {
+            let guest = guest.to_str().ok()?;
+            return Some(RelayedRequest {
+                public_origin: public_origin.to_owned(),
+                shell_origin: Some(shell_origin.to_owned()),
+                user: None,
+                guest: Some(decode_relay_json(guest)?),
+            });
         }
         match user {
             None => Some(RelayedRequest {
                 public_origin: public_origin.to_owned(),
                 shell_origin: Some(shell_origin.to_owned()),
                 user: None,
+                guest: None,
             }),
             Some(user) => {
                 let user = user.to_str().ok()?;
                 Some(RelayedRequest {
                     public_origin: public_origin.to_owned(),
                     shell_origin: Some(shell_origin.to_owned()),
-                    user: Some(decode_relay_user(user)?),
+                    user: Some(decode_relay_json(user)?),
+                    guest: None,
                 })
             }
         }
@@ -121,8 +136,14 @@ pub fn encode_relay_user(user: &RelayUser) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(value.to_string())
 }
 
-/// The user a header carries.
-fn decode_relay_user(value: &str) -> Option<RelayUser> {
+/// The header value of a Radius guest admission; the brain writes it so it is plain ASCII.
+pub fn encode_relay_guest(guest: &RelayGuest) -> String {
+    let value = serde_json::json!({"admission": guest.admission, "invite": guest.invite});
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(value.to_string())
+}
+
+/// Decodes a base64url JSON relay header written by the brain.
+fn decode_relay_json<T: serde::de::DeserializeOwned>(value: &str) -> Option<T> {
     let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(value)
         .ok()?;

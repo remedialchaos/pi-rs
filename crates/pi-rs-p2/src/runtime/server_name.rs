@@ -113,7 +113,7 @@ impl ServerNames {
                     );
                 }
                 let source = object.get(local.clone(), JsonValue::Object(Default::default()))?;
-                let mut members = Members::variant("owner");
+                let mut members = Members::new();
                 for field in ["name", "chosen", "device"] {
                     members.state(field, source.member(field)?)?;
                 }

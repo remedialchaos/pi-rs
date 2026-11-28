@@ -286,7 +286,7 @@ pub fn register_with_store(registry: &mut PluginRegistry, store: LogStore) -> Re
                         })
                     })?;
 
-                    let mut members = Members::variant("owner");
+                    let mut members = Members::new();
                     members.state("notices", notices)?;
                     let dismiss_store = notice_store.clone();
                     members.method("dismiss", move |args, _| {
@@ -413,7 +413,7 @@ pub fn register_with_store(registry: &mut PluginRegistry, store: LogStore) -> Re
                         })
                     })?;
 
-                    let mut members = Members::variant("owner");
+                    let mut members = Members::new();
                     members.state("sources", sources)?;
                     members.state("lines", lines)?;
                     Ok(members)

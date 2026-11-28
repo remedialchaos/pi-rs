@@ -239,7 +239,7 @@ pub fn register(registry: &mut PluginRegistry) -> Result<()> {
                         JsonValue::from_serde(json!({ "conversation": conversation })),
                     )?;
                     let changes = object.follow_source(cache.member("changes")?)?;
-                    let mut members = Members::variant("reader");
+                    let mut members = Members::new();
                     members.state("changes", changes)?;
                     let complete_cache = cache.clone();
                     members.method("complete", move |args, ctx| {

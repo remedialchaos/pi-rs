@@ -273,6 +273,7 @@ async fn a_relay_resolver_can_admit_a_verified_remote_user() -> TestResult {
                     id: "relay-user".into(),
                     email: "test@example.com".into(),
                 }),
+                guest: None,
                 principal: None,
             }))
         }),

@@ -11,7 +11,7 @@ use indexmap::IndexMap;
 use pi_rs_chord::{
     Error, Result,
     data::ChordError,
-    host::{Members, ServeOptions, define_facet},
+    host::{Members, ServeOptions, allow, define_facet, deny},
     json::JsonValue,
     state::Source,
     watch::WatchCall,
@@ -323,7 +323,7 @@ pub fn register(registry: &mut PluginRegistry) -> Result<()> {
                         .ok_or_else(|| Error::Invalid("missing session param".into()))?
                         .to_owned();
                     let host_handle = object.host();
-                    let mut members = Members::variant("owner");
+                    let mut members = Members::new();
                     members.method("restart", move |_, _| {
                         let host_handle = host_handle.clone();
                         let session = session.clone();
@@ -414,7 +414,7 @@ pub fn register(registry: &mut PluginRegistry) -> Result<()> {
                             Ok(Box::new(move || drop(sub)) as Box<dyn FnOnce() + Send>)
                         })
                     })?;
-                    let mut members = Members::variant("reader");
+                    let mut members = Members::new();
                     members.state("clients", clients)?;
                     members.state("usage", usage)?;
                     Ok(members)
@@ -422,6 +422,7 @@ pub fn register(registry: &mut PluginRegistry) -> Result<()> {
                 ServeOptions::default(),
             )?;
 
+            let status_batch = host.host().batch();
             host.serve(
                 status_contract.clone(),
                 move |_, principal, object| {
@@ -435,7 +436,7 @@ pub fn register(registry: &mut PluginRegistry) -> Result<()> {
                             session,
                             generation,
                         } => {
-                            let mut members = Members::variant("reporter");
+                            let mut members = Members::new();
                             members.method("report", move |args, ctx| {
                                 let store = store.clone();
                                 let session = session.clone();
@@ -487,12 +488,12 @@ pub fn register(registry: &mut PluginRegistry) -> Result<()> {
                                     Ok(Box::new(move || drop(sub)) as Box<dyn FnOnce() + Send>)
                                 })
                             })?;
-                            let mut members = Members::variant("reader");
+                            let mut members = Members::new();
                             members.state("statuses", redacted)?;
                             Ok(members)
                         }
                         Principal::Owner { .. } => {
-                            let mut members = Members::variant("reader");
+                            let mut members = Members::new();
                             members.state(
                                 "statuses",
                                 object.follow_source(store.member("statuses")?)?,
@@ -502,7 +503,19 @@ pub fn register(registry: &mut PluginRegistry) -> Result<()> {
                         _ => Err(ChordError::new("forbidden", "owners and guests only").into()),
                     }
                 },
-                ServeOptions::default(),
+                ServeOptions {
+                    admit: Some(crate::api::v1::static_admit(
+                        status_batch,
+                        |_, principal| match Principal::deserialize(principal) {
+                            Ok(Principal::Worker { .. }) => allow(JsonValue::Null, ["report"]),
+                            Ok(Principal::Owner { .. } | Principal::Guest { .. }) => {
+                                allow(JsonValue::Null, ["statuses"])
+                            }
+                            _ => deny("owners and guests only", None),
+                        },
+                    )),
+                    ..Default::default()
+                },
             )
         }),
     )?;

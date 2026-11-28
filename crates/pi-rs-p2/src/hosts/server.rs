@@ -126,6 +126,7 @@ pub struct P2Server {
     telemetry_store: Option<pi_rs_chord::telemetry::SqliteTelemetry>,
     #[cfg(unix)]
     _reload: Option<Arc<Arc<crate::plugins::dev_tools::ReloadHandler>>>,
+    _worker_init_contributors: Arc<super::session_workers::WorkerInitContributors>,
     _lock: ProcessLock,
     #[cfg(unix)]
     dev: Option<(Arc<StandaloneDev>, channel::Channel)>,
@@ -248,6 +249,15 @@ impl StandaloneDev {
                         .reload_named(runtime, &reload_targets, &Context::background())
                         .await
                         .map_err(|error| error.to_string())?;
+                    if !update.refused.is_empty() {
+                        let first = &update.refused[0];
+                        let msg = if first.builtin {
+                            format!("Cannot reload unloaded p2 plugin: {}", first.plugin)
+                        } else {
+                            format!("Unknown p2 plugin: {}", first.plugin)
+                        };
+                        return Err(msg);
+                    }
                     update.log_problems();
                     let report = update.report;
                     let reserved: BTreeSet<String> = registry
@@ -313,6 +323,106 @@ impl StandaloneDev {
                 message: format!("Reload refused: {error}"),
                 plugins: None,
             },
+        }
+    }
+
+    async fn reload_for_tool(&self, plugins: Option<Vec<String>>) -> serde_json::Value {
+        let dirty = {
+            let loading = self.loading.lock().await;
+            loading
+                .sources
+                .dirty_plugins(&loading.runtime)
+                .unwrap_or_default()
+        };
+        let outcome = Arc::new(tokio::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let outcome_slot = outcome.clone();
+        let requested_non_empty = plugins.as_ref().is_some_and(|p| !p.is_empty());
+        let result = self
+            .control
+            .reload(
+                plugins,
+                dirty,
+                move |names| async move {
+                    if let Some(rebuild) = &self.rebuild {
+                        rebuild(DevRebuildRequest {
+                            data_dir: self.data_dir.clone(),
+                            plugins_dir: host_dirs::user_plugins_directory(&self.data_dir),
+                            plugins: names.clone(),
+                        })
+                        .await?;
+                    }
+                    let mut loading = self.loading.lock().await;
+                    let RunningPlugins {
+                        sources,
+                        runtime,
+                        registry,
+                    } = &mut *loading;
+                    let reload_targets = if requested_non_empty {
+                        names
+                    } else {
+                        Vec::new()
+                    };
+                    let update = sources
+                        .reload_named(runtime, &reload_targets, &Context::background())
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    update.log_problems();
+                    let report = update.report;
+                    let reserved: BTreeSet<String> = registry
+                        .select(None)
+                        .map_err(|error| error.to_string())?
+                        .into_iter()
+                        .collect();
+                    let next_bundles =
+                        super::tui_bundles::TuiBundleIndex::build(&self.data_dir, &reserved)
+                            .map_err(|error| error.to_string())?;
+                    *self.tui_bundles.write().unwrap_or_else(|e| e.into_inner()) = next_bundles;
+                    self.workers.update_authorizers(
+                        registry.session_authorizers(&update.selected),
+                        &report.failed,
+                    );
+                    let mut entries = Vec::new();
+                    for refusal in &update.refused {
+                        entries.push(json!({
+                            "plugin": refusal.plugin,
+                            "outcome": "refused",
+                            "errors": [refusal.error],
+                        }));
+                    }
+                    for failure in &report.failed {
+                        entries.push(json!({
+                            "plugin": failure.plugin,
+                            "outcome": "failed",
+                            "errors": [failure.error],
+                        }));
+                    }
+                    let mut changed = BTreeSet::new();
+                    for name in report.added.iter().chain(report.changed.iter()) {
+                        changed.insert(name.clone());
+                        entries.push(json!({ "plugin": name, "outcome": "applied" }));
+                    }
+                    for name in &report.removed {
+                        changed.insert(name.clone());
+                        entries.push(json!({ "plugin": name, "outcome": "removed" }));
+                    }
+                    *outcome_slot.lock().await = entries;
+                    let changed: Vec<String> = changed.into_iter().collect();
+                    Ok((changed.clone(), changed))
+                },
+                str::to_owned,
+            )
+            .await;
+        match result {
+            Ok(_) => json!({
+                "refused": serde_json::Value::Null,
+                "plugins": outcome.lock().await.clone(),
+                "logs": []
+            }),
+            Err(error) => json!({
+                "refused": error,
+                "plugins": [],
+                "logs": []
+            }),
         }
     }
 }
@@ -412,6 +522,8 @@ pub async fn start_server(options: ServerOptions) -> Result<P2Server> {
     host_dirs::assert_migrated(&options.data_dir)?;
     let directory = host_dirs::server_directory(&options.data_dir);
     let store = host_dirs::open_host_store(&directory).await?;
+    let protocol_errors = Arc::new(ProtocolErrorLog::default());
+    let host_protocol_errors = protocol_errors.clone();
     let host = create_host(HostOptions {
         principal_policy: Some(crate::runtime::principals::Principal::POLICY),
         address: Some(JsonValue::from_serde(
@@ -419,7 +531,17 @@ pub async fn start_server(options: ServerOptions) -> Result<P2Server> {
         )),
         principal: Some(json!({"kind":"server"})),
         store: Some(store.clone()),
-        on_error: Arc::new(|error| server_error(&error.error)),
+        on_error: Arc::new(move |error| {
+            if error.kind == "protocol_error" {
+                host_protocol_errors.log(&error);
+                return;
+            }
+            let text = host_error_text(&error);
+            if is_owner_notice(&error) {
+                crate::runtime::logs::process_logs().notice("server", &text);
+            }
+            server_error(&text);
+        }),
         ..Default::default()
     })?;
     let files = Files::open(
@@ -553,24 +675,36 @@ pub async fn start_server(options: ServerOptions) -> Result<P2Server> {
     } else {
         None
     };
+    let worker_init_contributors =
+        Arc::new(super::session_workers::WorkerInitContributors::default());
+    crate::runtime::server::install_service(
+        &host,
+        super::session_workers::WORKER_INIT_CONTRIBUTORS_SERVICE,
+        &worker_init_contributors,
+    )?;
+    let init_contributors = worker_init_contributors.clone();
     let workers = SessionWorkers::new(&host, process, move |session, generation, context| {
-        let (host, catalog, data_dir, app) = (
+        let (host, catalog, data_dir, app, contributors) = (
             catalog_host.clone(),
             catalog.clone(),
             data_dir.clone(),
             app.clone(),
+            init_contributors.clone(),
         );
         Box::pin(async move {
-            let values = if let Ok(provider) =
+            let mut values = if let Ok(provider) =
                 crate::api::v1::server::service_of::<super::session_workers::WorkerInitProvider>(
                     &host,
                     super::session_workers::WORKER_INIT_PROVIDER_SERVICE,
                 ) {
-                (*provider)(session, generation, context).await?
+                (*provider)(session.clone(), generation, context.clone()).await?
             } else {
                 let value = catalog_session(&host, catalog, &session, &context).await?;
                 Map::from_iter([("session".into(), value)])
             };
+            for (key, value) in contributors.collect(&session, &context).await? {
+                values.insert(key, value);
+            }
             Ok(WorkerInit {
                 app,
                 data_dir,
@@ -640,6 +774,7 @@ pub async fn start_server(options: ServerOptions) -> Result<P2Server> {
         telemetry_store: sqlite_telemetry.clone(),
         #[cfg(unix)]
         _reload: None,
+        _worker_init_contributors: worker_init_contributors,
         _lock: lock,
         #[cfg(unix)]
         dev: None,
@@ -733,19 +868,15 @@ pub async fn start_server(options: ServerOptions) -> Result<P2Server> {
                 .await?;
                 server.restart = Some(restart_rx);
                 let reload_dev = dev.clone();
-                let reload_handler: Arc<Arc<crate::plugins::dev_tools::ReloadHandler>> = Arc::new(
-                    Arc::new(move |plugins| {
+                let reload_handler: Arc<Arc<crate::plugins::dev_tools::ReloadHandler>> =
+                    Arc::new(Arc::new(move |plugins| {
                         let reload_dev = reload_dev.clone();
                         Box::pin(async move {
-                            let res = reload_dev.execute(DevCommand::Reload { plugins }).await;
-                            Ok(JsonValue::from_serde(json!({
-                                "refused": if res.ok { serde_json::Value::Null } else { json!(res.message) },
-                                "plugins": res.plugins.unwrap_or_default(),
-                                "logs": []
-                            })))
+                            Ok(JsonValue::from_serde(
+                                reload_dev.reload_for_tool(plugins).await,
+                            ))
                         })
-                    }),
-                );
+                    }));
                 crate::runtime::server::install_service(
                     &server.host,
                     crate::plugins::dev_tools::PLUGIN_RELOAD_SERVICE,
@@ -772,6 +903,62 @@ pub async fn start_server(options: ServerOptions) -> Result<P2Server> {
             }
             Err(error)
         }
+    }
+}
+
+pub const PROTOCOL_ERROR_LOG_MS: u64 = 60_000;
+
+pub fn host_error_text(error: &pi_rs_chord::host::HostError) -> String {
+    if error.kind == "link_closed"
+        && let Some(role) = error
+            .error
+            .strip_prefix("heartbeat (")
+            .and_then(|rest| rest.strip_suffix(')'))
+    {
+        return format!("a {role} link closed: its peer stayed silent (heartbeat)");
+    }
+    match (&error.plugin, &error.object) {
+        (Some(plugin), Some(object)) => {
+            format!("{} ({plugin} @ {object}): {}", error.kind, error.error)
+        }
+        (Some(plugin), None) => format!("{} ({plugin}): {}", error.kind, error.error),
+        (None, Some(object)) => format!("{} ({object}): {}", error.kind, error.error),
+        (None, None) => format!("{}: {}", error.kind, error.error),
+    }
+}
+
+pub fn is_owner_notice(error: &pi_rs_chord::host::HostError) -> bool {
+    if matches!(
+        error.kind.as_str(),
+        "resolve_failed" | "link_closed" | "protocol_error"
+    ) {
+        return false;
+    }
+    let lower = error.error.to_ascii_lowercase();
+    !lower.contains("released") && !lower.contains("forbidden")
+}
+
+#[derive(Default)]
+pub struct ProtocolErrorLog {
+    logged: std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
+}
+
+impl ProtocolErrorLog {
+    pub fn log(&self, error: &pi_rs_chord::host::HostError) -> bool {
+        self.log_at(error, std::time::Instant::now())
+    }
+
+    pub fn log_at(&self, error: &pi_rs_chord::host::HostError, now: std::time::Instant) -> bool {
+        let text = host_error_text(error);
+        let ttl = Duration::from_millis(PROTOCOL_ERROR_LOG_MS);
+        let mut logged = self.logged.lock().unwrap_or_else(|e| e.into_inner());
+        logged.retain(|_, at| now.saturating_duration_since(*at) < ttl);
+        if logged.contains_key(&text) {
+            return false;
+        }
+        logged.insert(text.clone(), now);
+        server_error(&text);
+        true
     }
 }
 

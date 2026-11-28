@@ -79,7 +79,7 @@ pub fn server_facet() -> Result<Facet> {
                     object.get(catalog_contract.clone(), JsonValue::Object(Default::default()))?;
                 let host = object.host();
 
-                let mut members = Members::variant("worker");
+                let mut members = Members::new();
 
                 {
                     let hosts = hosts.clone();

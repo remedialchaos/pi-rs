@@ -240,7 +240,7 @@ pub fn register(registry: &mut PluginRegistry) -> Result<()> {
                         })
                     })?;
 
-                    let mut members = Members::variant("author");
+                    let mut members = Members::new();
                     members.state("drafts", derived)?;
                     let claim_store = store.clone();
                     let claim_author = author_id.clone();

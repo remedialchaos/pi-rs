@@ -242,7 +242,7 @@ async fn artifacts_contracts_enforce_auth_persist_across_restart_and_stream_page
             &ctx,
         )?;
         worker.wait(&ctx).await?;
-        assert_eq!(worker.variant()?, "worker");
+        assert!(worker.granted()?.contains("write"));
 
         let written = worker
             .call(
@@ -395,7 +395,14 @@ async fn artifacts_contracts_enforce_auth_persist_across_restart_and_stream_page
             &ctx,
         )?;
         reader.wait(&ctx).await?;
-        assert_eq!(reader.variant()?, "reader");
+        assert_eq!(
+            reader
+                .granted()?
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            vec!["artifacts"]
+        );
         assert!(
             reader
                 .call(
@@ -417,7 +424,14 @@ async fn artifacts_contracts_enforce_auth_persist_across_restart_and_stream_page
             &ctx,
         )?;
         editor.wait(&ctx).await?;
-        assert_eq!(editor.variant()?, "editor");
+        assert_eq!(
+            editor
+                .granted()?
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            vec!["artifacts", "remove"]
+        );
 
         // Open ArtifactPage receives eval request event and answers back to worker.
         let page = host.hold_as(
@@ -430,7 +444,7 @@ async fn artifacts_contracts_enforce_auth_persist_across_restart_and_stream_page
             &ctx,
         )?;
         page.wait(&ctx).await?;
-        assert_eq!(page.variant()?, "editor");
+        assert!(page.granted()?.contains("setState"));
         assert_eq!(page.read("value")?.to_serde()?, json!({"count": 7}));
 
         let page_for_cb = page.clone();

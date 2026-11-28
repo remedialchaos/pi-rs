@@ -150,6 +150,14 @@ fn parse_result(result: &Value) -> Result<PutBatchResult> {
         Some("not_head") => Ok(PutBatchResult::NotHead {
             head: result["head"].as_u64().ok_or_else(invalid)?,
         }),
+        Some("refused") => Ok(PutBatchResult::Refused {
+            reason: match result["reason"].as_str() {
+                Some("content_mismatch") => pi_rs_chord::sync::RefusalReason::ContentMismatch,
+                Some("next_id_regression") => pi_rs_chord::sync::RefusalReason::NextIdRegression,
+                Some("protocol_too_old") => pi_rs_chord::sync::RefusalReason::ProtocolTooOld,
+                _ => return Err(invalid()),
+            },
+        }),
         _ => Err(invalid()),
     }
 }

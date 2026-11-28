@@ -79,7 +79,7 @@ pub(super) fn facet() -> Result<Facet> {
                 };
                 let weak = weak.clone();
                 let broker = broker.clone();
-                let mut methods = Members::variant("worker");
+                let mut methods = Members::new();
                 methods.method("query", move |args, ctx| {
                     let (weak, broker, session) = (weak.clone(), broker.clone(), session.clone());
                     Box::pin(async move {
@@ -182,7 +182,33 @@ impl Broker {
         let rows: Vec<Value> = serde_json::from_value(state(catalog, "sessions")?)?;
         let statuses = state(&statuses, "statuses")?;
         let memberships = state(&projects, "sessions")?;
-        let mut active = rows.iter().filter(|row| row["archivedAt"].is_null());
+        let coordinators = state(&projects, "coordinators")?;
+        let live: Vec<&Value> = rows
+            .iter()
+            .filter(|row| row["archivedAt"].is_null())
+            .collect();
+        let ordered: Vec<&Value> = if let Some(own) = coordinated_by(&coordinators, source) {
+            live.iter()
+                .copied()
+                .filter(|row| {
+                    row["id"]
+                        .as_str()
+                        .and_then(|id| memberships.get(id))
+                        .and_then(Value::as_str)
+                        == Some(own.as_str())
+                })
+                .chain(live.iter().copied().filter(|row| {
+                    row["id"]
+                        .as_str()
+                        .and_then(|id| memberships.get(id))
+                        .and_then(Value::as_str)
+                        != Some(own.as_str())
+                }))
+                .collect()
+        } else {
+            live
+        };
+        let mut active = ordered.into_iter();
         let peers = active.by_ref().take(200).map(|row| {
             let id = str_field(row, "id")?;
             let status = &statuses[id];
@@ -248,23 +274,49 @@ impl Broker {
     async fn create(&self, sender: &Value, request: &Request, ctx: &Ctx) -> Result<Value> {
         let query = &request.query;
         let project = query["project"].as_str();
-        let env = query["env"].as_str();
+        let env_arg = query["env"].as_str();
         if project.is_some() && query["cwd"].is_string() {
             return Err(Error::Invalid(
                 "create takes either a project or a cwd, not both".into(),
             ));
         }
-        let projects = if project.is_some() {
-            Some(self.hold(&self.projects, json!({}), ctx).await?)
+        let projects = self.hold(&self.projects, json!({}), ctx).await?;
+        let projects_val = state(&projects, "projects")?;
+        let (env, cwd) = if let Some(name) = project {
+            (
+                env_arg.map(str::to_owned),
+                place_of(&projects_val, name, env_arg)?,
+            )
+        } else if let Some(explicit_cwd) = query["cwd"].as_str() {
+            (env_arg.map(str::to_owned), explicit_cwd.to_owned())
         } else {
-            None
-        };
-        let cwd = match (project, &projects) {
-            (Some(name), Some(projects)) => place_of(&state(projects, "projects")?, name, env)?,
-            _ => query["cwd"]
-                .as_str()
-                .map(str::to_owned)
-                .ok_or_else(|| Error::Invalid("create needs either a project or a cwd".into()))?,
+            let coordinators = state(&projects, "coordinators")?;
+            let Some(coordinated) = coordinated_by(&coordinators, &request.source) else {
+                return Err(Error::Invalid(
+                    "create needs either a project or a cwd".into(),
+                ));
+            };
+            if env_arg.is_some() {
+                (
+                    env_arg.map(str::to_owned),
+                    place_of(&projects_val, &coordinated, env_arg)?,
+                )
+            } else {
+                let place = projects_val
+                    .as_array()
+                    .and_then(|arr| arr.iter().find(|p| p["name"] == coordinated))
+                    .and_then(|p| p["places"].as_array())
+                    .and_then(|places| places.first())
+                    .ok_or_else(|| {
+                        Error::Invalid(format!(
+                            "Project \"{coordinated}\" is archived; create needs either a project or a cwd"
+                        ))
+                    })?;
+                (
+                    place["env"].as_str().map(str::to_owned),
+                    str_field(place, "path")?.to_owned(),
+                )
+            }
         };
         let id = derived_id(&request.source, &request.request_id);
         let mut args = json!({"id":id,"env":env,"cwd":cwd});
@@ -304,7 +356,12 @@ impl Broker {
             .call("create", args.into(), &ctx.context)
             .await?
             .to_serde()?;
-        if let (Some(name), Some(projects)) = (project, projects) {
+        let assign_project = project.map(str::to_owned).or_else(|| {
+            state(&projects, "coordinators")
+                .ok()
+                .and_then(|coords| coordinated_by(&coords, &request.source))
+        });
+        if let Some(name) = assign_project {
             projects
                 .call(
                     "assign",
@@ -323,6 +380,14 @@ fn submission(request: &Request, sender: &Value) -> Value {
         args["followUp"] = value.clone();
     }
     args
+}
+
+fn coordinated_by(coordinators: &Value, session: &str) -> Option<String> {
+    coordinators.as_object().and_then(|map| {
+        map.iter()
+            .find(|(_, each)| each.as_str() == Some(session))
+            .map(|(project, _)| project.clone())
+    })
 }
 
 fn state(held: &Held, name: &str) -> Result<Value> {

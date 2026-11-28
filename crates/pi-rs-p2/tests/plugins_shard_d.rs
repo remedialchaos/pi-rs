@@ -1128,6 +1128,10 @@ async fn scope_prompt_send_file_files_sync_and_telemetry_behaviors() -> TestResu
         api::v1::server::install_service,
         plugins::{
             agent_plugins::remote_hint,
+            backup::radius_remote::{
+                self, PutBatchResult, RadiusSyncAccess, RadiusSyncError, RadiusSyncRemote,
+                is_terminal_sync_error,
+            },
             cache_warming::messages_start_with,
             codemode::build_codemode_extension,
             files::{ByteRange, image_type, parse_byte_range},
@@ -1135,10 +1139,6 @@ async fn scope_prompt_send_file_files_sync_and_telemetry_behaviors() -> TestResu
             quiet_tools::summarize_tool_call,
             scope_prompt::{SCOPE_STAGE_STORE_SERVICE, ScopeStageStore},
             send_file::{WORKER_FILES_SERVICE, preview_text},
-            sync::{
-                PutBatchResult, RadiusSyncAccess, RadiusSyncError, RadiusSyncRemote,
-                is_terminal_sync_error,
-            },
             telemetry::{InMemoryTelemetryBackend, TELEMETRY_STORE_SERVICE, TelemetryBackend},
         },
     };
@@ -1361,15 +1361,27 @@ async fn scope_prompt_send_file_files_sync_and_telemetry_behaviors() -> TestResu
                     )?;
                     m.state("emails", object.writable(JsonValue::from_serde(json!([])))?)?;
                     m.state("people", object.writable(JsonValue::from_serde(json!([])))?)?;
+                    m.state(
+                        "admissions",
+                        object.writable(JsonValue::from_serde(json!([])))?,
+                    )?;
+                    m.state(
+                        "invites",
+                        object.writable(JsonValue::from_serde(json!(false)))?,
+                    )?;
                     for name in [
                         "authenticate",
                         "authenticateEmail",
+                        "authenticateAdmission",
                         "grant",
                         "active",
+                        "invited",
                         "link",
                         "share",
                         "remove",
                         "join",
+                        "joinAdmission",
+                        "invite",
                     ] {
                         m.method(name, |_, _| Box::pin(async { Ok(JsonValue::Null) }))?;
                     }
@@ -1516,22 +1528,20 @@ async fn scope_prompt_send_file_files_sync_and_telemetry_behaviors() -> TestResu
 
     // Wire validation rejects malformed Radius listings and sessions pages.
     assert!(
-        pi_rs_p2::plugins::sync::listing_of(
+        radius_remote::listing_of(
             &json!({"batches": [{"after": "bad", "to": 1, "device": "d"}], "snapshots": []})
         )
         .is_err()
     );
+    assert!(radius_remote::listing_of(&json!({"batches": [], "snapshots": ["bad"]})).is_err());
     assert!(
-        pi_rs_p2::plugins::sync::listing_of(&json!({"batches": [], "snapshots": ["bad"]})).is_err()
+        radius_remote::listing_of(&json!({"batches": [{"after": 0, "to": 1, "device": "d", "archive": true}], "snapshots": [1]})).is_ok()
     );
     assert!(
-        pi_rs_p2::plugins::sync::listing_of(&json!({"batches": [{"after": 0, "to": 1, "device": "d", "archive": true}], "snapshots": [1]})).is_ok()
+        radius_remote::changes_of(&json!({"sessions": [{"id": "s", "head": 1, "meta": [1, 2]}], "cursor": 1, "more": false})).is_err()
     );
     assert!(
-        pi_rs_p2::plugins::sync::changes_of(&json!({"sessions": [{"id": "s", "head": 1, "meta": [1, 2]}], "cursor": 1, "more": false})).is_err()
-    );
-    assert!(
-        pi_rs_p2::plugins::sync::changes_of(
+        radius_remote::changes_of(
             &json!({"sessions": [{"id": "s", "head": 1, "meta": null}], "cursor": 1, "more": false})
         )
         .is_ok()

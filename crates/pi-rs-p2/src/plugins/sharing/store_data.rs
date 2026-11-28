@@ -214,12 +214,87 @@ pub(super) async fn share(
         .await
 }
 
+pub(super) async fn link_of(
+    store: &StoreEngine,
+    session: &str,
+    mode: GrantMode,
+) -> Result<Option<Link>> {
+    let session = session.to_owned();
+    store
+        .transact(move |step| {
+            let key = session_key(&session);
+            let mode_val = serde_json::to_value(mode)?;
+            let mode_name = mode_val
+                .as_str()
+                .ok_or_else(|| Error::Invalid("invalid mode".into()))?;
+            let existing = step.read(
+                r#"SELECT id, token FROM "p2.shares:links" WHERE session=? AND mode=?"#,
+                vec![text(&key), text(mode_name)],
+            )?;
+            let Some(row) = existing.first() else {
+                return Ok(None);
+            };
+            Ok(Some(Link {
+                id: string(&row[0])?.to_owned(),
+                session: session.clone(),
+                mode,
+                token: string(&row[1])?.to_owned(),
+            }))
+        })
+        .await
+}
+
+pub(super) async fn ensure_link(
+    store: &StoreEngine,
+    tables: Arc<Tables>,
+    session: String,
+    mode: GrantMode,
+) -> Result<Link> {
+    store
+        .transact(move |step| {
+            let address = session_address(&session);
+            let key = session_key(&session);
+            let mode_val = serde_json::to_value(mode)?;
+            let mode_name = mode_val
+                .as_str()
+                .ok_or_else(|| Error::Invalid("invalid mode".into()))?;
+            let existing = step.read(
+                r#"SELECT id, token FROM "p2.shares:links" WHERE session=? AND mode=?"#,
+                vec![text(&key), text(mode_name)],
+            )?;
+            if let Some(row) = existing.first() {
+                return Ok(Link {
+                    id: string(&row[0])?.to_owned(),
+                    session: session.clone(),
+                    mode,
+                    token: string(&row[1])?.to_owned(),
+                });
+            }
+            let id = Uuid::new_v4().to_string();
+            let token = URL_SAFE_NO_PAD.encode(secret());
+            step.apply(tables.links.put(
+                OWNER,
+                json!({
+                    "session": address, "mode": mode, "id": id, "token": token,
+                }),
+            )?)?;
+            Ok(Link {
+                id,
+                session,
+                mode,
+                token,
+            })
+        })
+        .await
+}
+
 pub(super) async fn join(
     store: &StoreEngine,
     tables: Arc<Tables>,
     link: Link,
     name: String,
     cookie: Option<String>,
+    admission: Option<String>,
 ) -> Result<(Joined, Vec<String>)> {
     store.transact(move |step| {
         let key = session_key(&link.session);
@@ -227,7 +302,20 @@ pub(super) async fn join(
             vec![text(&key), text(&link.id), text(&link.token)])?.is_empty() {
             return Err(join_error("This share has ended"));
         }
-        let existing = if let Some((id, digest)) = cookie.as_deref().and_then(cookie_hash) {
+        let existing = if let Some(ref adm_id) = admission {
+            let rows = step.read(
+                r#"SELECT secretHash, email FROM "p2.shares:guests" WHERE id=?"#,
+                vec![text(adm_id)],
+            )?;
+            if let Some(row) = rows.first() {
+                if row[0] != SqliteValue::Null || row[1] != SqliteValue::Null {
+                    return Err(join_error("Could not join this session."));
+                }
+                Some(adm_id.clone())
+            } else {
+                None
+            }
+        } else if let Some((id, digest)) = cookie.as_deref().and_then(cookie_hash) {
             let rows = step.read(r#"SELECT 1 FROM "p2.shares:guests" WHERE id=? AND secretHash=?"#, vec![text(id), text(&digest)])?;
             (!rows.is_empty()).then(|| id.to_owned())
         } else {
@@ -255,6 +343,12 @@ pub(super) async fn join(
             revise(step, &id)?;
             changed.push(id.clone());
             (id, None)
+        } else if let Some(adm_id) = admission {
+            let name = unique_name(step, &name)?;
+            step.apply(tables.guests.put(OWNER, json!({
+                "id": adm_id, "name": name, "revision": 1, "lastSeen": time_ms(),
+            }))?)?;
+            (adm_id, None)
         } else {
             let name = unique_name(step, &name)?;
             let id = Uuid::new_v4().to_string();

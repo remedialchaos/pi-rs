@@ -10,6 +10,7 @@ use std::{
 use pi_rs_ai::auth::{Credential, LoginOptions, OAuthCredential};
 use pi_rs_chord::{Error, Result};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use tokio::{
     sync::{Mutex, watch},
     task::JoinHandle,
@@ -110,6 +111,7 @@ pub enum Status {
 pub(super) struct Details {
     pub name: Option<String>,
     pub shares: Option<Vec<String>>,
+    pub guests: Vec<String>,
 }
 
 pub struct RadiusBrain {
@@ -192,12 +194,92 @@ impl RadiusBrain {
         });
     }
 
+    pub fn report_guests(&self, guests: Vec<String>) {
+        self.details.send_if_modified(|details| {
+            if details.guests == guests {
+                return false;
+            }
+            details.guests = guests;
+            true
+        });
+    }
+
+    pub fn subscribe_public_origin(&self) -> watch::Receiver<Option<String>> {
+        self.public_origin.subscribe()
+    }
+
     pub fn public_origin(&self) -> Option<String> {
         self.public_origin.borrow().clone()
     }
 
     pub fn shell_page(&self) -> Option<String> {
         self.shell_page.borrow().clone()
+    }
+
+    async fn post_server(&self, path: &str, body: &serde_json::Value) -> Result<reqwest::Response> {
+        let access = self.sync_access().await?;
+        let url = Url::parse(&access.gateway)
+            .map_err(invalid)?
+            .join(&format!("/v1/servers/{}/{path}", access.server_id))
+            .map_err(invalid)?;
+        let response = self
+            .http
+            .post(url)
+            .bearer_auth(&access.token)
+            .json(body)
+            .send()
+            .await
+            .map_err(invalid)?;
+        if !response.status().is_success() {
+            let status = response.status();
+            let text = response.text().await.unwrap_or_default();
+            return Err(Error::Invalid(format!(
+                "{status}: {}",
+                &text[..text.len().min(200)]
+            )));
+        }
+        Ok(response)
+    }
+
+    pub async fn invite(
+        &self,
+        link_ref: &str,
+        path: &str,
+        valid_for: u64,
+    ) -> Result<(String, Option<u64>)> {
+        let origin = self.public_origin();
+        let connected = matches!(&*self.status.borrow(), Status::Connected { .. });
+        let Some(origin) = origin.filter(|_| connected) else {
+            return Err(Error::Invalid(
+                "Radius is not connected; open Pi through Radius first".into(),
+            ));
+        };
+        #[derive(Deserialize)]
+        struct InviteResponse {
+            token: String,
+            expires_at: String,
+        }
+        let body = json!({
+            "ref": link_ref,
+            "path": path,
+            "ttl_seconds": valid_for,
+        });
+        let parsed: InviteResponse = self
+            .post_server("invites", &body)
+            .await?
+            .json()
+            .await
+            .map_err(invalid)?;
+        let expires_at =
+            crate::plugins::shard_a::sharing::durations::parse_rfc3339_ms(&parsed.expires_at);
+        Ok((format!("{origin}/__join#{}", parsed.token), expires_at))
+    }
+
+    pub async fn withdraw_invites(&self, link_ref: &str) -> Result<()> {
+        let _ = self
+            .post_server("invites/withdraw", &json!({ "ref": link_ref }))
+            .await?;
+        Ok(())
     }
 
     pub async fn sync_access(&self) -> Result<SyncAccess> {

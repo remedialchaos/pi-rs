@@ -20,10 +20,15 @@ use crate::{
         server::{install_service, server_of, service_of},
     },
     plugins::{
-        shard_a::PeopleUrl,
-        sync::{RadiusSyncAccess, RadiusSyncError, RadiusSyncRemote, is_terminal_sync_error},
+        backup::radius_remote::{
+            RadiusSyncAccess, RadiusSyncError, RadiusSyncRemote, is_terminal_sync_error,
+        },
+        shard_a::{
+            PeopleUrl,
+            sharing::{InviteLink, ShareInviter, ShareInviters, get_or_install_share_inviters},
+        },
     },
-    runtime::server::{RelayUser, ResolvedRequest, ServerServices},
+    runtime::server::{RelayGuest, RelayUser, ResolvedRequest, ServerServices},
 };
 
 use super::{
@@ -88,6 +93,7 @@ struct Service {
     connection: Arc<RadiusConnection>,
     _share: Arc<PeopleUrl>,
     _backup: Arc<RadiusBackupTarget>,
+    inviters: Option<Arc<ShareInviters>>,
     relay_task: Option<tokio::task::JoinHandle<()>>,
 }
 
@@ -100,15 +106,21 @@ pub(super) fn facet() -> Result<Facet> {
         "radius".into(),
         Arc::new(move |headers| {
             Ok(access.verify("127.0.0.1", headers).map(|relayed| {
-                let principal = relayed.user.is_none().then_some(Principal::Owner {
-                    access: OwnerAccess::Relay,
-                });
+                let principal = (relayed.user.is_none() && relayed.guest.is_none()).then_some(
+                    Principal::Owner {
+                        access: OwnerAccess::Relay,
+                    },
+                );
                 ResolvedRequest {
                     origin: relayed.public_origin,
                     shell_origin: relayed.shell_origin,
                     user: relayed.user.map(|user| RelayUser {
                         id: user.id,
                         email: user.email,
+                    }),
+                    guest: relayed.guest.map(|guest| RelayGuest {
+                        admission: guest.admission,
+                        invite: guest.invite,
                     }),
                     principal,
                 }
@@ -179,6 +191,7 @@ fn peer(object: &mut ObjectSelf, name: &str, member: &str) -> Result<Option<Sour
 fn members(object: &mut ObjectSelf, relay: RelayAccess) -> Result<Members> {
     let mut name = peer(object, "p2.server-name", "name")?;
     let mut shares = peer(object, "p2.shares", "emails")?;
+    let mut admissions = peer(object, "p2.shares", "admissions")?;
     let host = object.host().downgrade();
     let service = object.open(
         move |ctx| {
@@ -187,6 +200,7 @@ fn members(object: &mut ObjectSelf, relay: RelayAccess) -> Result<Members> {
                 for (source, contract_name, member) in [
                     (&mut name, "p2.server-name", "name"),
                     (&mut shares, "p2.shares", "emails"),
+                    (&mut admissions, "p2.shares", "admissions"),
                 ] {
                     if source.is_none()
                         && let Some(contract) = host.served_contract(contract_name)
@@ -238,28 +252,38 @@ fn members(object: &mut ObjectSelf, relay: RelayAccess) -> Result<Members> {
                                     account: Some(opened.account),
                                     device: opened.device,
                                     server: opened.server,
-                                    terminal: None,
+                                    terminal: Some(Arc::new(|error| {
+                                        matches!(error, Error::Chord(chord) if chord.code == "backup_terminal")
+                                    })),
                                 })
                             })
                         }),
                     );
                 }
+                let inviters = get_or_install_share_inviters(&host).ok();
                 let relay_task = if std::env::var("P2_RADIUS").as_deref() == Ok("0") {
                     None
                 } else {
                     let brain = brain.clone();
-                    Some(tokio::spawn(async move { run(brain, name, shares).await }))
+                    let inviters = inviters.clone();
+                    Some(tokio::spawn(async move {
+                        run(brain, name, shares, admissions, inviters).await;
+                    }))
                 };
                 Ok(Service {
                     connection,
                     _share: share,
                     _backup: backup,
+                    inviters,
                     relay_task,
                 })
             })
         },
         |service, _| {
             Box::pin(async move {
+                if let Some(inviters) = &service.inviters {
+                    inviters.remove("radius");
+                }
                 service.connection.brain.close();
                 if let Some(task) = &service.relay_task {
                     task.abort();
@@ -273,9 +297,15 @@ fn members(object: &mut ObjectSelf, relay: RelayAccess) -> Result<Members> {
     Ok(Members::new())
 }
 
-async fn run(brain: Arc<RadiusBrain>, name: Option<Source>, shares: Option<Source>) {
+async fn run(
+    brain: Arc<RadiusBrain>,
+    name: Option<Source>,
+    shares: Option<Source>,
+    admissions: Option<Source>,
+    inviters: Option<Arc<ShareInviters>>,
+) {
     let (updated, mut updates) = mpsc::channel::<()>(1);
-    let _subscriptions: Vec<_> = [&name, &shares]
+    let _subscriptions: Vec<_> = [&name, &shares, &admissions]
         .into_iter()
         .filter_map(Option::as_ref)
         .map(|source| {
@@ -289,7 +319,41 @@ async fn run(brain: Arc<RadiusBrain>, name: Option<Source>, shares: Option<Sourc
             )
         })
         .collect();
-    follow(&brain, name.as_ref(), shares.as_ref());
+    follow(&brain, name.as_ref(), shares.as_ref(), admissions.as_ref());
+    let mut origin_rx = brain.subscribe_public_origin();
+    let mut registered_inviter = false;
+    let register_if_ready = |origin_rx: &mut watch::Receiver<Option<String>>,
+                             registered: &mut bool| {
+        if !*registered
+            && origin_rx.borrow_and_update().is_some()
+            && let Some(inviters) = &inviters
+        {
+            let weak_invite = Arc::downgrade(&brain);
+            let weak_withdraw = Arc::downgrade(&brain);
+            inviters.insert(
+                "radius",
+                ShareInviter {
+                    invite: Arc::new(move |link, path, valid_for| {
+                        let weak = weak_invite.clone();
+                        Box::pin(async move {
+                            let brain = weak.upgrade().ok_or(Error::Closed)?;
+                            let (url, expires_at) = brain.invite(&link, &path, valid_for).await?;
+                            Ok(InviteLink { url, expires_at })
+                        })
+                    }),
+                    withdraw: Arc::new(move |link| {
+                        let weak = weak_withdraw.clone();
+                        Box::pin(async move {
+                            let brain = weak.upgrade().ok_or(Error::Closed)?;
+                            brain.withdraw_invites(&link).await
+                        })
+                    }),
+                },
+            );
+            *registered = true;
+        }
+    };
+    register_if_ready(&mut origin_rx, &mut registered_inviter);
     let mut status = brain.status();
     let task = brain.start();
     let mut last = String::new();
@@ -297,18 +361,27 @@ async fn run(brain: Arc<RadiusBrain>, name: Option<Source>, shares: Option<Sourc
         tokio::select! {
             result = updates.recv() => {
                 if result.is_none() { break; }
-                follow(&brain,name.as_ref(),shares.as_ref());
+                follow(&brain, name.as_ref(), shares.as_ref(), admissions.as_ref());
+            }
+            result = origin_rx.changed() => {
+                if result.is_err() { break; }
+                register_if_ready(&mut origin_rx, &mut registered_inviter);
             }
             result = status.changed() => {
                 if result.is_err() { break; }
-                print_status(&mut last,&mut status);
+                print_status(&mut last, &mut status);
             }
         }
     }
     task.abort();
 }
 
-fn follow(brain: &RadiusBrain, name: Option<&Source>, shares: Option<&Source>) {
+fn follow(
+    brain: &RadiusBrain,
+    name: Option<&Source>,
+    shares: Option<&Source>,
+    admissions: Option<&Source>,
+) {
     let read = |source: Option<&Source>| -> Option<Value> {
         source?.value().ok()?.to_json().to_serde().ok()
     };
@@ -317,6 +390,11 @@ fn follow(brain: &RadiusBrain, name: Option<&Source>, shares: Option<&Source>) {
         read(shares).and_then(|value| serde_json::from_value::<Vec<String>>(value).ok())
     {
         brain.report_shares(shares);
+    }
+    if let Some(admissions) =
+        read(admissions).and_then(|value| serde_json::from_value::<Vec<String>>(value).ok())
+    {
+        brain.report_guests(admissions);
     }
 }
 

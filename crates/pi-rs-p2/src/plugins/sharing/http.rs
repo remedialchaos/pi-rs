@@ -66,7 +66,7 @@ async fn dispatch(
     if access.origin.relay_user.is_some() {
         return text_response(
             403,
-            "Share links do not work through Radius. Ask the owner to share the session with your email.\n",
+            "This link does not work through Radius. Ask the owner for a new link or to share the session with your email.\n",
         );
     }
     let context = Context::background();
@@ -78,12 +78,27 @@ async fn dispatch(
         }
         let result = match request.json(2048).await {
             Ok(mut input) if input["token"].is_string() && input["name"].is_string() => {
-                if let Some(value) = cookie(&request, access.origin.port) {
-                    input["cookie"] = json!(value);
-                } else if let Some(input) = input.as_object_mut() {
-                    input.remove("cookie");
+                if let Some(guest) = &access.origin.relay_guest {
+                    call(
+                        &host,
+                        shares,
+                        "joinAdmission",
+                        json!({
+                            "link": guest.invite,
+                            "admission": guest.admission,
+                            "name": input["name"],
+                        }),
+                        &context,
+                    )
+                    .await
+                } else {
+                    if let Some(value) = cookie(&request, access.origin.port) {
+                        input["cookie"] = json!(value);
+                    } else if let Some(input) = input.as_object_mut() {
+                        input.remove("cookie");
+                    }
+                    call(&host, shares, "join", input, &context).await
                 }
-                call(&host, shares, "join", input, &context).await
             }
             _ => Err(super::store_data::join_error("Invalid join")),
         };
@@ -102,7 +117,9 @@ async fn dispatch(
             }
         };
         let mut response = json_response(&json!({"session":joined["session"]}))?;
-        if let Some(cookie) = joined["cookie"].as_str() {
+        if access.origin.relay_guest.is_none()
+            && let Some(cookie) = joined["cookie"].as_str()
+        {
             let secure = if access.origin.remote { "; Secure" } else { "" };
             response.headers_mut().insert(header::SET_COOKIE, HeaderValue::from_str(&format!(
                 "p2_guest_{}={cookie}; HttpOnly; SameSite=Strict; Path=/; Max-Age=2592000{secure}", access.origin.port
@@ -110,8 +127,19 @@ async fn dispatch(
         }
         return Ok(response);
     }
-    let token = request.path.strip_prefix("/join/").unwrap_or_default();
-    let link = call(&host, shares, "active", json!({"token":token}), &context).await?;
+    let link = if let Some(guest) = &access.origin.relay_guest {
+        call(
+            &host,
+            shares,
+            "invited",
+            json!({"id":guest.invite}),
+            &context,
+        )
+        .await?
+    } else {
+        let token = request.path.strip_prefix("/join/").unwrap_or_default();
+        call(&host, shares, "active", json!({"token":token}), &context).await?
+    };
     let Some(session) = link["session"].as_str() else {
         return page(
             &request,
@@ -199,6 +227,11 @@ pub(super) fn routes(
             let access = server_of(&host)?.request_access(&request)?;
             let (method, args) = if let Some(user) = access.origin.relay_user {
                 ("authenticateEmail", json!({"email":user.email}))
+            } else if let Some(guest) = access.origin.relay_guest {
+                (
+                    "authenticateAdmission",
+                    json!({"admission":guest.admission}),
+                )
             } else if let Some(value) = cookie(&request, access.origin.port) {
                 ("authenticate", json!({"cookie":value}))
             } else {

@@ -802,7 +802,7 @@ pub fn register(registry: &mut PluginRegistry) -> Result<()> {
                         return Err(ChordError::new("forbidden", "server only").into());
                     }
                     let host_handle = object.host();
-                    let mut members = Members::variant("server");
+                    let mut members = Members::new();
 
                     {
                         let hh = host_handle.clone();

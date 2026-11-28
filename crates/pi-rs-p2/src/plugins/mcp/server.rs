@@ -6,11 +6,15 @@ use indexmap::{IndexMap, IndexSet};
 use pi_rs_chord::{
     Error, Result,
     context::Context,
-    contracts::{AcceptsTable, Contract, ValueAdapter, ValueMapping, VersionMappings},
+    contracts::Contract,
     data::ChordError,
     delta::{Revision, Segment},
     documents::Definition,
-    host::{Ctx, Facet, Held, Members, ObjectDocument, ObjectSelf, ServeOptions, define_facet},
+    host::{
+        Ctx, Facet, Held, Members, ObjectDocument, ObjectSelf, ServeOptions, allow, define_facet,
+        deny,
+    },
+    json::JsonValue,
     state::Source,
 };
 use pi_rs_mcp::oauth::OAuthCallback;
@@ -117,11 +121,32 @@ pub(super) fn facet() -> Result<Facet> {
             ServeOptions::default(),
         )?;
         let (service, hosts) = (service.clone(), hosts.clone());
+        let batch = host.host().batch();
         host.serve(
             public.clone(),
             move |_, principal, object| view(object, principal, &service, &hosts),
             ServeOptions {
-                accepts: accepts(),
+                admit: Some(crate::api::v1::static_admit(batch, |_, principal| {
+                    match Principal::deserialize(principal) {
+                        Ok(Principal::Owner { .. }) => allow(
+                            JsonValue::Null,
+                            [
+                                "instances",
+                                "signIns",
+                                "restart",
+                                "signIn",
+                                "paste",
+                                "cancelSignIn",
+                                "signOut",
+                            ],
+                        ),
+                        Ok(Principal::Worker { .. }) => allow(
+                            JsonValue::Null,
+                            ["servers", "leases", "setLocations", "call"],
+                        ),
+                        _ => deny("MCP servers are for the owner and session workers", None),
+                    }
+                })),
                 linger: Duration::from_secs(30),
                 ..Default::default()
             },
@@ -560,7 +585,7 @@ fn view(
             .member("workers")?;
         return worker_view(object, &manager, hosts, session, generation);
     }
-    let mut members = Members::variant("owner");
+    let mut members = Members::new();
     for key in ["instances", "signIns"] {
         members.state(key, manager.member(key)?)?;
     }
@@ -616,7 +641,7 @@ fn worker_view(
     session: String,
     generation: u64,
 ) -> Result<Members> {
-    let mut members = Members::variant("worker");
+    let mut members = Members::new();
     for key in ["servers", "leases", "errors"] {
         let session = session.clone();
         members.state(key, derived(object, vec![manager.member("instances")?, manager.member("leases")?], move |values| {
@@ -717,43 +742,6 @@ fn derived(
         },
         |_| {},
     )
-}
-
-fn accepts() -> AcceptsTable {
-    (2..=3)
-        .map(|version| {
-            let adapter: ValueAdapter = Arc::new(move |value| {
-                let pi_rs_schema::Value::Array(mut instances) = value else {
-                    return Err(Error::Invalid("Expected MCP instances".into()));
-                };
-                for instance in &mut instances {
-                    if let pi_rs_schema::Value::Object(fields) = instance {
-                        fields.shift_remove("description");
-                        if version == 2 {
-                            fields.shift_remove("instructions");
-                        }
-                    }
-                }
-                Ok(pi_rs_schema::Value::Array(instances))
-            });
-            (
-                version,
-                VersionMappings {
-                    state: IndexMap::from([
-                        (
-                            ("worker".into(), "servers".into()),
-                            ValueMapping::Map(adapter.clone()),
-                        ),
-                        (
-                            ("owner".into(), "instances".into()),
-                            ValueMapping::Map(adapter),
-                        ),
-                    ]),
-                    ..Default::default()
-                },
-            )
-        })
-        .collect()
 }
 
 fn entries(value: &Value) -> impl Iterator<Item = &Value> {

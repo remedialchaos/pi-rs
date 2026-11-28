@@ -27,8 +27,8 @@ use super::{
     brain::{Details, RadiusBrain, Status, SyncAccess},
     login::invalid,
     relay::{
-        RELAY_ORIGIN_HEADER, RELAY_SECRET_HEADER, RELAY_SHELL_HEADER, RELAY_USER_HEADER, RelayUser,
-        encode_relay_user,
+        RELAY_GUEST_HEADER, RELAY_ORIGIN_HEADER, RELAY_SECRET_HEADER, RELAY_SHELL_HEADER,
+        RELAY_USER_HEADER, RelayGuest, RelayUser, encode_relay_guest, encode_relay_user,
     },
 };
 
@@ -48,6 +48,7 @@ const END: u8 = 3;
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 const OUTPUT_BUDGET: usize = 1024 * 1024;
 const INPUT_BUDGET: usize = 8 * 1024 * 1024;
+const GUEST_RENEW: Duration = Duration::from_secs(3 * 60);
 
 #[derive(Clone)]
 struct Output {
@@ -79,13 +80,16 @@ fn weight(size: usize, budget: usize) -> u32 {
 struct Identity {
     kind: String,
     id: String,
+    #[serde(default)]
     organization_id: String,
     email: Option<String>,
+    invite: Option<String>,
 }
 
 impl Identity {
     fn is_owner(&self, owner: &Self) -> bool {
-        self.kind == owner.kind
+        self.kind != "guest"
+            && self.kind == owner.kind
             && self.id == owner.id
             && self.organization_id == owner.organization_id
     }
@@ -221,9 +225,12 @@ impl Relay<'_> {
                     .is_some_and(|email| !email.is_empty())
                 && open.forward.is_none()
         });
+        let guest = open.principal.as_ref().filter(|identity| {
+            identity.kind == "guest" && identity.invite.is_some() && open.forward.is_none()
+        });
         let anonymous = open.principal.is_none() && open.forward.is_some();
         if matches!(open.kind, Kind::Stream)
-            || !(owner || member.is_some() || anonymous)
+            || !(owner || member.is_some() || guest.is_some() || anonymous)
             || open.request.is_none()
             || open.public_origin.is_none()
         {
@@ -298,6 +305,7 @@ impl Relay<'_> {
                 &origin,
                 Some(&shell),
                 member,
+                guest,
             )?;
             ("127.0.0.1", self.brain.port, None)
         };
@@ -381,6 +389,7 @@ pub(super) async fn connect(
         id: context.actor.principal_id,
         organization_id: context.organization.id,
         email: None,
+        invite: None,
     };
     let name = details.borrow().name.clone();
     let mut url = server_url(&identity, "connect")?;
@@ -529,6 +538,9 @@ async fn report(
     mut name: Option<String>,
 ) {
     let mut shares = None;
+    let mut guests: Option<Vec<String>> = None;
+    let mut renew_tick = tokio::time::interval(GUEST_RENEW);
+    renew_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         let wanted = details.borrow_and_update().clone();
         for (resource, update) in [
@@ -573,8 +585,37 @@ async fn report(
                 }
             }
         }
-        if details.changed().await.is_err() {
-            return;
+        if !wanted.guests.is_empty() && guests.as_ref() != Some(&wanted.guests) {
+            let result: Result<()> = async {
+                let access = current_access(brain, connection).await?;
+                let url = server_url(&access, "admissions")?;
+                brain
+                    .http
+                    .post(url)
+                    .bearer_auth(access.token)
+                    .json(&json!({"ids": wanted.guests}))
+                    .send()
+                    .await
+                    .map_err(invalid)?
+                    .error_for_status()
+                    .map_err(invalid)?;
+                Ok(())
+            }
+            .await;
+            match result {
+                Ok(()) => guests = Some(wanted.guests.clone()),
+                Err(error) => tracing_error("Radius renewing guests", error),
+            }
+        }
+        tokio::select! {
+            changed = details.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+            }
+            _ = renew_tick.tick() => {
+                guests = None;
+            }
         }
     }
 }
@@ -641,7 +682,8 @@ fn request_headers(pairs: Vec<(String, String)>) -> Result<(HeaderMap, Option<St
             | RELAY_SECRET_HEADER
             | RELAY_ORIGIN_HEADER
             | RELAY_SHELL_HEADER
-            | RELAY_USER_HEADER => {}
+            | RELAY_USER_HEADER
+            | RELAY_GUEST_HEADER => {}
             _ => {
                 headers.append(name, header_value(&value)?);
             }
@@ -656,6 +698,7 @@ fn mark(
     origin: &str,
     shell: Option<&str>,
     member: Option<&Identity>,
+    guest: Option<&Identity>,
 ) -> Result<()> {
     let public =
         parse_origin(origin).ok_or_else(|| Error::Invalid("Invalid Radius relay origin".into()))?;
@@ -681,6 +724,17 @@ fn mark(
             header_value(&encode_relay_user(&RelayUser {
                 id: identity.id.clone(),
                 email: email.clone(),
+            }))?,
+        );
+    }
+    if let Some(identity) = guest
+        && let Some(invite) = &identity.invite
+    {
+        headers.insert(
+            RELAY_GUEST_HEADER,
+            header_value(&encode_relay_guest(&RelayGuest {
+                admission: identity.id.clone(),
+                invite: invite.clone(),
             }))?,
         );
     }
@@ -1054,7 +1108,7 @@ async fn relay_client(
         .filter(|origin| parse_origin(origin).is_some())
         .unwrap_or_else(|| "https://radius.invalid".into());
     let (mut headers, _) = request_headers(request.headers.into_iter().collect())?;
-    mark(&mut headers, secret, &origin, None, None)?;
+    mark(&mut headers, secret, &origin, None, None, None)?;
     headers.insert(header::ORIGIN, header_value(&origin)?);
     let method = if matches!(request.kind, ClientKind::Websocket) {
         Method::GET

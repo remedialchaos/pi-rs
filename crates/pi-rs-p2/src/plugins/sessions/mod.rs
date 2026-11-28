@@ -143,10 +143,7 @@ fn catalog_accepts() -> AcceptsTable {
             (
                 version,
                 VersionMappings {
-                    state: IndexMap::from([(
-                        ("members".into(), "sessions".into()),
-                        ValueMapping::Map(rows),
-                    )]),
+                    state: IndexMap::from([("sessions".into(), ValueMapping::Map(rows))]),
                     methods: ["get", "create", "update"]
                         .into_iter()
                         .map(|method| {

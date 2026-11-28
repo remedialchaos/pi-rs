@@ -1,11 +1,1 @@
-{
-  "version": 2,
-  "params": [],
-  "route": null,
-  "variants": [
-    ["members", []]
-  ],
-  "history": [],
-  "admission": null,
-  "schemas": []
-}
+{"version":2,"params":[],"route":null,"members":[],"history":[],"admission":null,"schemas":[]}

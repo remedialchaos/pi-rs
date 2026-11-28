@@ -1,6 +1,6 @@
 //! Running a rollup's script in `CodemodeSandbox`, tracking reads, and fingerprinting inputs.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Duration;
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -46,6 +46,7 @@ pub struct RollupFacts {
     pub projects: Vec<Value>,
     pub memberships: Value,
     pub familiar: Option<String>,
+    pub coordinators: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -87,12 +88,13 @@ pub fn preview_to_json(preview: &PreviewResult) -> Value {
 }
 
 pub fn input_of(facts: &RollupFacts, now: u64) -> RollupInput {
+    let apart: HashSet<&str> = facts.coordinators.values().map(String::as_str).collect();
     let mut sessions: Vec<RollupSession> = facts
         .sessions
         .iter()
         .filter(|session| {
             let id = session.get("id").and_then(Value::as_str);
-            id.is_some() && id != facts.familiar.as_deref()
+            id.is_some_and(|id| Some(id) != facts.familiar.as_deref() && !apart.contains(id))
         })
         .map(|session| {
             let id = session["id"].as_str().unwrap_or_default().to_owned();

@@ -47,7 +47,7 @@ pub(super) fn facet() -> Result<Facet> {
                 if principal.map(Principal::deserialize).transpose()? != Some(Principal::Server) {
                     return Err(ChordError::new("forbidden", "server broker only").into());
                 }
-                let mut members = Members::variant("broker");
+                let mut members = Members::new();
                 let sending_worker = worker.clone();
                 let status = status.clone();
                 members.method("send", move |args, ctx| {

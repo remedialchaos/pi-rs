@@ -227,7 +227,7 @@ pub fn register(registry: &mut PluginRegistry) -> Result<()> {
                         return Err(ChordError::new("forbidden", "session workers only").into());
                     }
                     let host_handle = object.host();
-                    let mut members = Members::variant("worker");
+                    let mut members = Members::new();
                     members.method("reload", move |args, _| {
                         let host_handle = host_handle.clone();
                         Box::pin(async move {

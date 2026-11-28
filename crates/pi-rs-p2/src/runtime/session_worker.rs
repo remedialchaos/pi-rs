@@ -58,39 +58,37 @@ pub fn worker_boundary_contract() -> Result<Arc<Contract>> {
     ]);
     Ok(Arc::new(Contract::remote(
         "p2.worker-boundary",
-        2,
+        3,
         vec![("session".into(), s::str())],
-        IndexMap::from([(
-            "server".into(),
-            IndexMap::from([
-                (
-                    "prepare".into(),
-                    Member::Method {
-                        args: s::union([s::nul(), s::obj([("to", s::required(location.clone()))])]),
-                        result: s::obj([
-                            ("accepted", s::required(s::bool())),
-                            ("tasks", s::required(s::num())),
-                            ("busy", s::required(s::arr(s::num()))),
-                            ("refusal", s::opt(s::str())),
-                        ]),
-                    },
-                ),
-                (
-                    "cancel".into(),
-                    Member::Method {
-                        args: s::nul(),
-                        result: s::nul(),
-                    },
-                ),
-                (
-                    "relocate".into(),
-                    Member::Method {
-                        args: location,
-                        result: s::nul(),
-                    },
-                ),
-            ]),
-        )]),
+        IndexMap::from([
+            (
+                "prepare".into(),
+                Member::Method {
+                    args: s::union([s::nul(), s::obj([("to", s::required(location.clone()))])]),
+                    result: s::obj([
+                        ("accepted", s::required(s::bool())),
+                        ("tasks", s::required(s::num())),
+                        ("busy", s::required(s::arr(s::num()))),
+                        ("refusal", s::opt(s::str())),
+                    ]),
+                },
+            ),
+            (
+                "cancel".into(),
+                Member::Method {
+                    args: s::nul(),
+                    result: s::nul(),
+                },
+            ),
+            (
+                "relocate".into(),
+                Member::Method {
+                    args: location,
+                    result: s::nul(),
+                },
+            ),
+        ]),
+        IndexMap::new(),
         Arc::new(|params| {
             let value = params.to_serde()?;
             let id = value
@@ -296,7 +294,7 @@ impl WorkerBoundary {
                         return Err(Error::Invalid("worker lifecycle address mismatch".into()));
                     }
 
-                    let mut members = Members::variant("server");
+                    let mut members = Members::new();
                     let prepare = boundary.clone();
                     members.method("prepare", move |args, ctx| {
                         let prepare = prepare.clone();

@@ -8,7 +8,7 @@ use pi_rs_chord::{
     Error, Result,
     contracts::Contract,
     data::ChordError,
-    host::{Facet, Members, ObjectSelf, ServeOptions, WeakHost, define_facet},
+    host::{Facet, Members, ObjectSelf, ServeOptions, WeakHost, allow, define_facet, deny},
     json::JsonValue,
 };
 use serde::{Deserialize, Serialize};
@@ -131,17 +131,28 @@ pub(crate) fn info_facet(natives: &Arc<ServerNatives>, server: WeakHost) -> Resu
             },
             ServeOptions::default(),
         )?;
+        let access_batch = host.host().batch();
         host.serve(
             access.clone(),
             |_, principal, object| access_members(principal, object),
-            ServeOptions::default(),
+            ServeOptions {
+                admit: Some(crate::api::v1::static_admit(
+                    access_batch,
+                    |_, principal| match Principal::deserialize(principal) {
+                        Ok(Principal::Guest { .. }) => allow(JsonValue::Null, ["grant"]),
+                        Ok(Principal::Owner { .. }) => allow(JsonValue::Null, Vec::<&str>::new()),
+                        _ => deny("owners and guests only", None),
+                    },
+                )),
+                ..Default::default()
+            },
         )
     }))
 }
 
 fn access_members(principal: Option<&serde_json::Value>, object: &ObjectSelf) -> Result<Members> {
     match principal.and_then(|value| Principal::deserialize(value).ok()) {
-        Some(Principal::Owner { .. }) => Ok(Members::variant("owner")),
+        Some(Principal::Owner { .. }) => Ok(Members::new()),
         Some(Principal::Guest {
             id,
             name,
@@ -157,7 +168,7 @@ fn access_members(principal: Option<&serde_json::Value>, object: &ObjectSelf) ->
             if let Some(email) = email {
                 grant["email"] = email.into();
             }
-            let mut members = Members::variant("guest");
+            let mut members = Members::new();
             members.state("grant", object.writable(JsonValue::from_serde(grant))?)?;
             Ok(members)
         }
@@ -167,4 +178,37 @@ fn access_members(principal: Option<&serde_json::Value>, object: &ObjectSelf) ->
 
 pub fn hosts_contract() -> Result<Contract> {
     lookup("p2.hosts")
+}
+
+/// Reads a live state `Source`, waiting reactively if another thread's `Batch` commit still has
+/// its initial value deferred in `state.later`.
+pub async fn read_source_ready(
+    source: &pi_rs_chord::state::Source,
+    context: &pi_rs_chord::context::Context,
+) -> Result<JsonValue> {
+    let (tx, mut rx) = tokio::sync::watch::channel(());
+    let tx_end = tx.clone();
+    let _sub = source.subscribe(
+        move |_, _| {
+            tx.send_replace(());
+            Ok(())
+        },
+        move |_| {
+            tx_end.send_replace(());
+        },
+    );
+    loop {
+        rx.borrow_and_update();
+        match source.value() {
+            Ok(rev) => return Ok(rev.to_json()),
+            Err(Error::Chord(err)) if err.code == "not_ready" => {}
+            Err(Error::Invalid(msg)) if msg.starts_with("not_ready:") => {}
+            Err(err) => return Err(err),
+        }
+        context
+            .await_with(rx.changed())
+            .await
+            .map_err(|e| Error::Invalid(e.to_string()))?
+            .map_err(|_| Error::Closed)?;
+    }
 }

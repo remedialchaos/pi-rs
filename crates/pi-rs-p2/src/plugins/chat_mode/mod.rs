@@ -15,7 +15,7 @@ use pi_rs_chord::{
     context::Context,
     contracts::Contract,
     data::ChordError,
-    host::{Facet, Host, Members, ServeOptions, define_facet},
+    host::{Facet, Host, Members, ServeOptions, allow, define_facet, deny},
     json::JsonValue,
     state::Source,
     sync::SyncFuture,
@@ -747,6 +747,7 @@ pub fn worker_facet() -> Result<Facet> {
         )?;
 
         let setting_for_remote = setting_contract.clone();
+        let mode_batch = host.host().batch();
         host.serve(
             mode_contract.clone(),
             move |params, principal, object| {
@@ -764,7 +765,7 @@ pub fn worker_facet() -> Result<Facet> {
                     JsonValue::from_serde(json!({ "conversation": conversation })),
                 )?;
                 let owner = is_owner(principal);
-                let mut members = Members::variant(if owner { "owner" } else { "reader" });
+                let mut members = Members::new();
                 members.state("enabled", setting.member("enabled")?)?;
                 members.state("waiting", setting.member("waiting")?)?;
                 members.state("name", setting.member("name")?)?;
@@ -782,7 +783,27 @@ pub fn worker_facet() -> Result<Facet> {
                 }
                 Ok(members)
             },
-            ServeOptions::default(),
+            ServeOptions {
+                admit: Some(crate::api::v1::static_admit(
+                    mode_batch,
+                    |params, principal| {
+                        let Ok(p) = params.to_serde() else {
+                            return deny("missing session", None);
+                        };
+                        let Some(session) = p.get("session").and_then(Value::as_str) else {
+                            return deny("missing session", None);
+                        };
+                        if !can_view(Some(principal), session) {
+                            deny("viewers only", None)
+                        } else if is_owner(Some(principal)) {
+                            allow(JsonValue::Null, ["set", "rename"])
+                        } else {
+                            allow(JsonValue::Null, Vec::<&str>::new())
+                        }
+                    },
+                )),
+                ..Default::default()
+            },
         )?;
 
         Ok(())

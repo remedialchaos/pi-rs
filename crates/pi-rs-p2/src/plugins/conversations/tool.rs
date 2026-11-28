@@ -54,7 +54,7 @@ pub(super) fn install(worker: &Arc<WorkerProcess>, host: WeakHost) -> Result<()>
                         "list: IDs, titles, models, working/idle/stopped state, location (env:cwd) and project of each session (excludes archived ones), and the projects with their places.\n",
                         "send (to = stable session ID, message; optional followUp): deliver an attributed message; steering by default, followUp queues after current work.\n",
                         "answer (to): read the latest completed answer without sending input or waiting for current work.\n",
-                        "create (message, and project or cwd; optional env, title, model 'provider/modelId': a signed-in one, default your own): start a new session there with message as its first input, from you. Returns its ID.\n",
+                        "create (message, and project or cwd, a project's coordinator defaults to its project; optional env, title, model 'provider/modelId': a signed-in one, default your own): start a new session there with message as its first input, from you. Returns its ID.\n",
                         "stop (to): abort the session's current run; queued messages from people go back to their authors' composers, those from agents and sessions stay queued for its next input.\n",
                         "archive (to) / restore (to): archive a session (its worker stops, its history stays) or bring it back.\n",
                         "Replies arrive only when the peer explicitly uses send back to your ID. No automatic reports. Do not poll or create reply loops.",
@@ -140,9 +140,9 @@ fn query_of(action: &str, args: &Value) -> Result<Value> {
                 "create needs a message: the new session's first input.".into(),
             ));
         }
-        if args.get("project").is_some() == args.get("cwd").is_some() {
+        if args.get("project").is_some() && args.get("cwd").is_some() {
             return Err(Error::Invalid(
-                "create needs either a project or a cwd.".into(),
+                "create takes either a project or a cwd.".into(),
             ));
         }
         for field in ["message", "project", "cwd", "env", "model", "title"] {

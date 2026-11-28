@@ -15,7 +15,7 @@ use pi_rs_chord::{
     Error, Result,
     data::ChordError,
     delta::Revision,
-    host::{Facet, Members, ServeOptions, define_facet},
+    host::{Facet, Members, ServeOptions, allow, define_facet, deny},
     json::JsonValue,
     state::Source,
     watch::WatchCall,
@@ -355,7 +355,7 @@ pub fn worker_facet() -> Result<Facet> {
                     && matches!(person, Principal::Owner { .. } | Principal::Guest { .. });
 
                 if !can_edit {
-                    let mut members = Members::variant("reader");
+                    let mut members = Members::new();
                     members.state("views", views_state)?;
                     members.state("annotations", annotations_state)?;
                     members.state("arrangement", arrangement_state)?;
@@ -363,7 +363,7 @@ pub fn worker_facet() -> Result<Facet> {
                     return Ok(members);
                 }
 
-                let mut members = Members::variant("editor");
+                let mut members = Members::new();
                 members.state("views", views_state)?;
                 members.state("annotations", annotations_state)?;
                 members.state("arrangement", arrangement_state)?;
@@ -664,7 +664,43 @@ pub fn worker_facet() -> Result<Facet> {
 
                 Ok(members)
             },
-            ServeOptions::default(),
+            ServeOptions {
+                admit: Some(crate::api::v1::static_admit(
+                    host.host().batch(),
+                    |params, principal| {
+                        let Ok(params) = params.to_serde() else {
+                            return deny("missing session param", None);
+                        };
+                        let Some(session) = params.get("session").and_then(Value::as_str) else {
+                            return deny("missing session param", None);
+                        };
+                        let Ok(parsed) = serde_json::from_value::<Principal>(principal.clone())
+                        else {
+                            return deny("viewers only", None);
+                        };
+                        if !parsed.can_view(session) {
+                            return deny("viewers only", None);
+                        }
+                        let granted: &[&str] = if parsed.can_send(session)
+                            && matches!(parsed, Principal::Owner { .. } | Principal::Guest { .. })
+                        {
+                            &[
+                                "open",
+                                "close",
+                                "select",
+                                "selectInline",
+                                "annotate",
+                                "unannotate",
+                                "discard",
+                            ]
+                        } else {
+                            &[]
+                        };
+                        allow(JsonValue::Null, granted.iter().copied())
+                    },
+                )),
+                ..Default::default()
+            },
         )?;
 
         Ok(())

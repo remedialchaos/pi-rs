@@ -17,6 +17,7 @@ use pi_rs_chord::{
     data::ChordError,
     host::{
         Ctx, EventChannel, Facet, FacetHost, Host, Members, ObjectSelf, ServeOptions, WeakHost,
+        allow, deny,
     },
     json::JsonValue,
     node::http::{HttpError, HttpRequest, HttpResponse, HttpResult, RouteOptions, text_response},
@@ -141,21 +142,90 @@ pub fn server_facet() -> Result<Facet> {
         )?;
 
         let store_dep = Arc::clone(&store_c);
+        let artifacts_batch = host.host().batch();
         host.serve(
             artifacts_c,
             move |params, principal, object| {
                 artifacts_members(params, principal, object, Arc::clone(&store_dep))
             },
-            ServeOptions::default(),
+            ServeOptions {
+                admit: Some(crate::api::v1::static_admit(
+                    artifacts_batch,
+                    |params, principal| {
+                        let Ok(params) = params.to_serde() else {
+                            return deny("missing session param", None);
+                        };
+                        let Some(session) = params["session"].as_str() else {
+                            return deny("missing session param", None);
+                        };
+                        let Ok(parsed) = Principal::deserialize(principal) else {
+                            return deny("the session's viewers and worker only", None);
+                        };
+                        if matches!(&parsed, Principal::Worker { session: s, .. } if s == session) {
+                            allow(
+                                JsonValue::Null,
+                                [
+                                    "list",
+                                    "write",
+                                    "edit",
+                                    "remove",
+                                    "readState",
+                                    "setState",
+                                    "errors",
+                                    "logs",
+                                    "eval",
+                                    "newErrors",
+                                    "carried",
+                                ],
+                            )
+                        } else if !parsed.can_view(session) {
+                            deny("the session's viewers and worker only", None)
+                        } else if parsed.can_send(session)
+                            && matches!(parsed, Principal::Owner { .. } | Principal::Guest { .. })
+                        {
+                            allow(JsonValue::Null, ["artifacts", "remove"])
+                        } else {
+                            allow(JsonValue::Null, ["artifacts"])
+                        }
+                    },
+                )),
+                ..Default::default()
+            },
         )?;
 
         let store_dep = Arc::clone(&store_c);
+        let page_batch = host.host().batch();
         host.serve(
             page_c,
             move |params, principal, object| {
                 artifact_page_members(params, principal, object, Arc::clone(&store_dep))
             },
-            ServeOptions::default(),
+            ServeOptions {
+                admit: Some(crate::api::v1::static_admit(
+                    page_batch,
+                    |params, principal| {
+                        let Ok(params) = params.to_serde() else {
+                            return deny("missing session param", None);
+                        };
+                        let Some(session) = params["session"].as_str() else {
+                            return deny("missing session param", None);
+                        };
+                        let Ok(parsed) = Principal::deserialize(principal) else {
+                            return deny("the session's viewers only", None);
+                        };
+                        if !parsed.can_view(session) {
+                            deny("the session's viewers only", None)
+                        } else if parsed.can_send(session)
+                            && matches!(parsed, Principal::Owner { .. } | Principal::Guest { .. })
+                        {
+                            allow(JsonValue::Null, ["setState"])
+                        } else {
+                            allow(JsonValue::Null, Vec::<&str>::new())
+                        }
+                    },
+                )),
+                ..Default::default()
+            },
         )?;
 
         Ok(())
@@ -378,7 +448,7 @@ fn artifacts_members(
     let artifacts_source = follow_session_summaries(object, host_handle.clone(), session.clone())?;
 
     if is_worker {
-        let mut members = Members::variant("worker");
+        let mut members = Members::new();
         {
             let host_handle = host_handle.clone();
             let session = session.clone();
@@ -606,7 +676,7 @@ fn artifacts_members(
 
     let can_edit = parsed.can_send(&session)
         && matches!(parsed, Principal::Owner { .. } | Principal::Guest { .. });
-    let mut members = Members::variant(if can_edit { "editor" } else { "reader" });
+    let mut members = Members::new();
     members.state("artifacts", artifacts_source)?;
     {
         let store_held = store_held.clone();
@@ -702,7 +772,7 @@ fn artifact_page_members(
 
     let can_edit = parsed.can_send(&session)
         && matches!(parsed, Principal::Owner { .. } | Principal::Guest { .. });
-    let mut members = Members::variant(if can_edit { "editor" } else { "viewer" });
+    let mut members = Members::new();
     members.state("summary", summary_source)?;
     members.state("value", value_source)?;
     members.event("request", request_channel)?;

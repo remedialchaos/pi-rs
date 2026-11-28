@@ -725,7 +725,7 @@ pub fn worker_facet() -> Result<Facet> {
                 if !is_owner(principal) {
                     return Err(ChordError::new("forbidden", "the tree is the owner's").into());
                 }
-                let mut members = Members::variant("owner");
+                let mut members = Members::new();
 
                 let host_t = host_handle.clone();
                 members.method("tree", move |_, ctx| {

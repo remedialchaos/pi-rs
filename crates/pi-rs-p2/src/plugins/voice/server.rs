@@ -543,7 +543,7 @@ pub fn server_facet() -> Result<pi_rs_chord::host::Facet> {
                     })
                 });
 
-                let mut members = Members::variant("talker");
+                let mut members = Members::new();
                 members.state("voices", self_.follow_source(voices_src)?)?;
                 members.state("failure", self_.follow_source(failure_src)?)?;
                 Ok(members)

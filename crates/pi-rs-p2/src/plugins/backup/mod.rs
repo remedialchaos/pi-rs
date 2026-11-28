@@ -1,4 +1,5 @@
 mod backup_store;
+pub mod radius_remote;
 mod upload;
 mod worker;
 
@@ -282,6 +283,14 @@ struct UploadId {
     upload: String,
 }
 
+fn refusal_label(reason: pi_rs_chord::sync::RefusalReason) -> &'static str {
+    match reason {
+        pi_rs_chord::sync::RefusalReason::ContentMismatch => "content_mismatch",
+        pi_rs_chord::sync::RefusalReason::NextIdRegression => "next_id_regression",
+        pi_rs_chord::sync::RefusalReason::ProtocolTooOld => "protocol_too_old",
+    }
+}
+
 fn put_result(result: PutBatchResult) -> Value {
     match result {
         PutBatchResult::Created => json!({"type": "created"}),
@@ -289,6 +298,9 @@ fn put_result(result: PutBatchResult) -> Value {
             json!({"type": "exists", "to": to, "device": device})
         }
         PutBatchResult::NotHead { head } => json!({"type": "not_head", "head": head}),
+        PutBatchResult::Refused { reason } => {
+            json!({"type": "refused", "reason": refusal_label(reason)})
+        }
     }
 }
 
@@ -469,7 +481,7 @@ pub fn register(registry: &mut PluginRegistry) -> Result<()> {
                     let store = format!("session-{session}");
                     check_session_id(&store)?;
                     let local = object.get(local.clone(), json!({}).into())?;
-                    let mut members = Members::variant("worker");
+                    let mut members = Members::new();
                     members.state("device", device.clone())?;
                     members.method("report", move |args, ctx| {
                         let local = local.clone();

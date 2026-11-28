@@ -6,9 +6,8 @@ use indexmap::IndexMap;
 use pi_rs_chord::{
     Error, Result,
     context::Context,
-    contracts::{MethodMapping, ValueMapping, VersionMappings},
     data::ChordError,
-    host::{Facet, Members, ServeOptions, define_facet},
+    host::{Facet, Members, ServeOptions, allow, define_facet, deny},
     json::JsonValue,
     state::Source,
     store::{Bindings, LiveShape, Projection, Query, ReadPlan, ReadRange, StoreEngine},
@@ -105,54 +104,6 @@ pub fn subagent_locations_for_session(children_map: &Value, session: &str) -> Ma
     out
 }
 
-fn strip_children_map_v3_args(
-    value: pi_rs_chord::data::args::Value,
-) -> pi_rs_chord::data::args::Value {
-    use pi_rs_chord::data::args::Value as ArgValue;
-    let ArgValue::Object(map) = value else {
-        return value;
-    };
-    let mut out = IndexMap::with_capacity(map.len());
-    for (session, list) in map {
-        let stripped = match list {
-            ArgValue::Array(items) => ArgValue::Array(
-                items
-                    .into_iter()
-                    .map(|item| match item {
-                        ArgValue::Object(mut obj) => {
-                            obj.shift_remove("updatedAt");
-                            obj.shift_remove("failure");
-                            ArgValue::Object(obj)
-                        }
-                        other => other,
-                    })
-                    .collect(),
-            ),
-            other => other,
-        };
-        out.insert(session, stripped);
-    }
-    ArgValue::Object(out)
-}
-
-fn subagents_accepts() -> pi_rs_chord::contracts::AcceptsTable {
-    let mut v2 = VersionMappings::default();
-    v2.state.insert(
-        ("reader".into(), "children".into()),
-        ValueMapping::Map(Arc::new(|value| Ok(strip_children_map_v3_args(value)))),
-    );
-    v2.methods.insert(
-        "report".into(),
-        MethodMapping::Adapt {
-            args: Some(Arc::new(Ok)),
-            result: None,
-        },
-    );
-    let mut table = IndexMap::new();
-    table.insert(2, v2);
-    table
-}
-
 /// Builds the server facet for the `subagents` plugin.
 pub fn server_facet() -> Result<Facet> {
     let child_store = Arc::new(child_store_contract()?);
@@ -161,6 +112,7 @@ pub fn server_facet() -> Result<Facet> {
 
     Ok(define_facet(move |host| {
         let host_handle = host.host();
+        let batch = host_handle.batch();
         let child_store_contract = child_store.clone();
         let table_def = table.clone();
 
@@ -283,7 +235,7 @@ pub fn server_facet() -> Result<Facet> {
                         session,
                         generation,
                     } => {
-                        let mut members = Members::variant("reporter");
+                        let mut members = Members::new();
                         members.method("report", move |args, ctx| {
                             let store_ref = store_ref.clone();
                             let session = session.clone();
@@ -336,14 +288,14 @@ pub fn server_facet() -> Result<Facet> {
                                     as Box<dyn FnOnce() + Send>)
                             })
                         })?;
-                        let mut members = Members::variant("reader");
+                        let mut members = Members::new();
                         members.state("children", filtered)?;
                         Ok(members)
                     }
                     Principal::Owner { .. } => {
                         let source = store_ref.member("children")?;
                         let followed = self_.follow_source(source)?;
-                        let mut members = Members::variant("reader");
+                        let mut members = Members::new();
                         members.state("children", followed)?;
                         Ok(members)
                     }
@@ -351,7 +303,15 @@ pub fn server_facet() -> Result<Facet> {
                 }
             },
             ServeOptions {
-                accepts: subagents_accepts(),
+                admit: Some(crate::api::v1::static_admit(batch, |_, principal| {
+                    match serde_json::from_value::<Principal>(principal.clone()).ok() {
+                        Some(Principal::Worker { .. }) => allow(JsonValue::Null, ["report"]),
+                        Some(Principal::Owner { .. } | Principal::Guest { .. }) => {
+                            allow(JsonValue::Null, ["children"])
+                        }
+                        _ => deny("owners and guests only", None),
+                    }
+                })),
                 ..Default::default()
             },
         )?;

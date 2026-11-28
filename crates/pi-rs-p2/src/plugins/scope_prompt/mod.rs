@@ -149,7 +149,7 @@ pub fn register(registry: &mut PluginRegistry) -> Result<()> {
                         .into());
                     }
                     let store = store.clone();
-                    let mut members = Members::variant("sender");
+                    let mut members = Members::new();
                     members.method("stage", move |args, _| {
                         let store = store.clone();
                         Box::pin(async move {

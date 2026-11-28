@@ -325,7 +325,7 @@ pub fn worker_facet() -> Result<Facet> {
                     })
                 });
 
-                let mut members = Members::variant("participant");
+                let mut members = Members::new();
                 members.state("templates", templates_state)?;
                 members.state("skills", skills_state)?;
                 members.method("expand", move |args, ctx| {

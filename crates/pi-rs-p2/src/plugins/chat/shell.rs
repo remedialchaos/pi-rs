@@ -6,7 +6,7 @@ use std::{
 use indexmap::IndexMap;
 use pi_rs_chord::{
     Error, Result,
-    contracts::{Contract, LOCAL, schema},
+    contracts::{Contract, schema},
     documents::Definition,
     host::{FacetHost, Members, ServeOptions},
     jobs::{JobContext, JobImplementation, JobOptions, Phase, RunningEntry, define_job},
@@ -43,9 +43,9 @@ pub(super) fn serve(
 ) -> Result<()> {
     let args = contract
         .current()
-        .variants
-        .get(LOCAL)
-        .and_then(|variant| variant.methods.get("start"))
+        .members
+        .methods
+        .get("start")
         .ok_or_else(|| Error::Invalid("Missing shell command schema".into()))?
         .args
         .schema
