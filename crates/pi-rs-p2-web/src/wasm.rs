@@ -9,34 +9,37 @@ mod wire;
 use crate::activity::model::default_tool_activities;
 use crate::browser_plugins::extra_indexes;
 use crate::browser_plugins::{
-    ArtifactsView, ChatModeView, ComposerAttachments, ContractSpec, DRAFT_STORAGE_KEY, DevicesView,
-    DiscordView, EnvsView, FamiliarView, HoldTracker, LogNoticeView, LoginView, LogsView,
-    McpServersView, ModelsView, P2_ACCESS, P2_ARTIFACTS, P2_CHAT, P2_CHAT_COSTS, P2_CHAT_MODE,
-    P2_DEVICES, P2_DISCORD, P2_ENVS, P2_FAMILIAR, P2_FILE_INDEX, P2_LOG_NOTICES, P2_LOGS, P2_MCP,
-    P2_MODELS, P2_PORTS, P2_PROJECTS, P2_PROMPT_RESOURCES, P2_PROVIDER_LOGIN, P2_SCOPE_STAGE,
+    ArtifactsView, CHAT_PARTICIPANT, ChatModeView, ComposerAttachments, ContractSpec,
+    DRAFT_STORAGE_KEY, DevicesView, DiscordView, EnvsView, FamiliarView, HoldTracker,
+    LogNoticeView, LoginView, LogsView, MCP_OWNER, McpServersView, ModelsView, P2_ACCESS,
+    P2_ARTIFACTS, P2_CHAT, P2_CHAT_COSTS, P2_CHAT_MODE, P2_DEVICES, P2_DISCORD, P2_ENVS,
+    P2_FAMILIAR, P2_FILE_INDEX, P2_LOG_NOTICES, P2_LOGS, P2_MCP, P2_MODELS, P2_PORTS,
+    P2_PROJECT_COORDINATORS, P2_PROJECTS, P2_PROMPT_RESOURCES, P2_PROVIDER_LOGIN, P2_SCOPE_STAGE,
     P2_SEARCH, P2_SENT_FILES, P2_SESSION_FILES, P2_SESSION_METRICS, P2_SESSION_STATUS, P2_SESSIONS,
-    P2_SETTINGS, P2_SHARING, P2_SIDEBAR_ROLLUPS, P2_SUBAGENT_CONTROL, P2_SUBAGENTS, P2_TERMINALS,
-    P2_TRACES, P2_TREE, P2_VIEWS, P2_VOICE_MODE, P2_VOICE_SERVICE, P2_WORKSPACE,
-    PLUGIN_RELOAD_EVENT, PluginRegistryState, PortsView, ProjectedMessage, ProjectedRole,
-    ProjectsView, PromptResourcesView, RELOAD_STATE_STORAGE_KEY, ReloadSnapshot, ReloadTrigger,
-    RollupView, SearchHitView, SessionMetricsView, SessionStatusView, SettingsView, SharingView,
-    SidePanel, SubagentsView, TerminalsView, TracesView, TreeView, ViewsLayoutView, VoiceView,
-    WorkspaceView, decode_artifact_content, decode_artifacts_view, decode_chat_mode_view,
-    decode_costs_view, decode_devices_view, decode_discord_view, decode_envs_view,
-    decode_familiar_view, decode_log_notices_view, decode_login_view, decode_logs_view,
-    decode_mcp_view, decode_models_view, decode_plugin_manifest, decode_ports_view,
-    decode_projects_view, decode_prompt_resources_view, decode_reload_snapshot,
-    decode_rollups_view, decode_search_results, decode_session_metrics_view,
-    decode_session_status_view, decode_settings_view, decode_sharing_view, decode_subagents_view,
+    P2_SETTINGS, P2_SHARE_INVITE, P2_SHARING, P2_SIDEBAR_ROLLUPS, P2_SUBAGENT_CONTROL,
+    P2_SUBAGENTS, P2_TERMINALS, P2_TRACES, P2_TREE, P2_VIEWS, P2_VOICE_MODE, P2_VOICE_SERVICE,
+    P2_WORKSPACE, PLUGIN_RELOAD_EVENT, PluginRegistryState, PortsView, ProjectedMessage,
+    ProjectedRole, ProjectsView, PromptResourcesView, RELOAD_STATE_STORAGE_KEY, ReloadSnapshot,
+    ReloadTrigger, RollupView, SESSIONS_OWNER, SearchHitView, SessionMetricsView,
+    SessionStatusView, SettingsView, SharingView, SidePanel, SubagentsView, TerminalsView,
+    TracesView, TreeView, VIEWS_EDITING, ViewsLayoutView, VoiceView, WorkspaceView,
+    clear_invite_expiry, contract_spec, decode_artifact_content, decode_artifacts_view,
+    decode_chat_mode_view, decode_costs_view, decode_devices_view, decode_discord_view,
+    decode_envs_view, decode_familiar_view, decode_log_notices_view, decode_login_view,
+    decode_logs_view, decode_mcp_view, decode_models_view, decode_plugin_manifest,
+    decode_ports_view, decode_project_coordinators_view, decode_projects_view,
+    decode_prompt_resources_view, decode_reload_snapshot, decode_rollups_view,
+    decode_search_results, decode_session_metrics_view, decode_session_status_view,
+    decode_settings_view, decode_share_invite_result, decode_sharing_view, decode_subagents_view,
     decode_terminals_list, decode_traces_result, decode_tree_view, decode_views_state,
     decode_voice_view, decode_workspace_changes, detect_asset_revision_change, detect_close_reload,
     draft_key_for, encode_release_frame, encode_reload_snapshot, format_draft_storage,
     hold_for_contract, indexes, project_chat_transcript, restore_draft_for_conversation,
 };
 use crate::chord_bridge::{
-    HOST_MENU_EVENT, HOST_THEME_EVENT, HostAnswer, HostMenuEvent, HtmlThemeAttributes,
-    PI_HOST_HANDLER, ShellBridgeMessage, THEME_STORAGE_KEY, ThemeBridgeState, ThemePreference,
-    format_document_title, is_native_host,
+    GrantedBinding, HOST_MENU_EVENT, HOST_THEME_EVENT, HostAnswer, HostMenuEvent,
+    HtmlThemeAttributes, PI_HOST_HANDLER, ShellBridgeMessage, THEME_STORAGE_KEY, ThemeBridgeState,
+    ThemePreference, WireError, check_peer_protocol, format_document_title, is_native_host,
 };
 use crate::command_menu::keys::{ModifierTapTracker, Modifiers, ShortcutAction, resolve_shortcut};
 use crate::command_menu::recents::{KEY as RECENTS_STORAGE_KEY, Recents};
@@ -62,7 +65,7 @@ use crate::state::navigation::{
     path_route, route_path,
 };
 use crate::ui::{
-    app::{AppLayout, MainPane},
+    app::{AppLayout, MainPane, PageOutdated},
     chat::{
         Chat, ChatMessage, MessageRole, OneShotSubagentBar, SubagentChromeState,
         SubagentOptionsButton, SubagentOptionsSheet,
@@ -80,7 +83,8 @@ use crate::ui::{
     },
     session_stats::SessionStats,
     sessions_sidebar::{
-        ListPageView, NewSessionView, RichSessionsControls, SessionSummary, next_cycle_session,
+        ListPageView, NewSessionView, RichSessionsControls, SessionSummary,
+        filter_rolled_up_sessions, next_cycle_session,
     },
     terminal::{Terminal, Voice},
     views::ViewsPanel,
@@ -143,8 +147,11 @@ enum Command {
     McpPasteRedirect(String, String),
     McpCancelSignIn(String),
     ShareCreateLink(String, bool),
+    ShareInvite(String, u64),
+    ShareResetLink(String),
     ShareEmail(String, String),
     ShareRemoveGuest(String),
+    OpenProjectCoordinator(String),
     RefreshTree,
     SelectBranch(u64),
     TreeNavigate(u64),
@@ -309,6 +316,7 @@ struct Ui {
     asset_revision: StoredValue<String>,
     theme: StoredValue<ThemeBridgeState>,
     theme_label: RwSignal<&'static str>,
+    outdated: RwSignal<bool>,
 }
 
 impl Ui {
@@ -579,16 +587,18 @@ fn transcript(view: &Value) -> Vec<ProjectedMessage> {
 
 struct Link {
     ui: Ui,
-    catalog_member: u64,
+    cloud: bool,
     chat: u64,
     next_hold: u64,
     hold_contracts: HashMap<u64, &'static str>,
     contract_holds: HashMap<&'static str, u64>,
+    bindings: HashMap<u64, GrantedBinding>,
     tracker: HoldTracker,
     members: HashMap<(u64, u64), crate::chord_bridge::replica::Replica>,
     next_call: u64,
     pending_primary: Option<(u64, Command)>,
     pending_plugin: HashMap<u64, Command>,
+    pending_coordinator_origin: HashMap<String, Option<(String, u64)>>,
     pending_uploads: HashMap<u64, UploadRpc>,
     active_uploads: HashMap<String, ActiveUpload>,
     greeted: bool,
@@ -624,6 +634,7 @@ impl Link {
     fn release_contract(&mut self, name: &'static str, out: &mut Vec<Vec<u8>>) {
         if let Some(id) = self.contract_holds.remove(name) {
             self.hold_contracts.remove(&id);
+            self.bindings.remove(&id);
             self.tracker.unregister(id);
             self.members.retain(|(h, _), _| *h != id);
             out.push(encode_release_frame(id));
@@ -638,6 +649,7 @@ impl Link {
             P2_TERMINALS.name,
             P2_VOICE_MODE.name,
             P2_SHARING.name,
+            P2_SHARE_INVITE.name,
             P2_SESSION_FILES.name,
             P2_WORKSPACE.name,
             P2_VIEWS.name,
@@ -652,6 +664,32 @@ impl Link {
         }
         self.active_uploads.clear();
         self.pending_uploads.clear();
+    }
+
+    fn method_index(&self, hold_id: u64, method_name: &str) -> Option<u64> {
+        if let Some(binding) = self.bindings.get(&hold_id) {
+            return binding.method_index(method_name);
+        }
+        let contract = self.hold_contracts.get(&hold_id)?;
+        let spec = contract_spec(contract)?;
+        if spec.grantable.is_empty() {
+            spec.resolve_binding(&[]).ok()?.method_index(method_name)
+        } else {
+            None
+        }
+    }
+
+    fn send_named_plugin_call(
+        &mut self,
+        hold_id: u64,
+        method_name: &str,
+        args: Value,
+        cmd: Command,
+        out: &mut Vec<Vec<u8>>,
+    ) {
+        if let Some(method) = self.method_index(hold_id, method_name) {
+            self.send_plugin_call(hold_id, method, args, cmd, out);
+        }
     }
 
     fn send_plugin_call(
@@ -708,6 +746,7 @@ impl Link {
             SidePanel::Sharing => {
                 if let Some(sid) = sid {
                     self.hold_contract(&P2_SHARING, false, Some(&sid), None, out);
+                    self.hold_contract(&P2_SHARE_INVITE, false, Some(&sid), None, out);
                 }
             }
             SidePanel::Login => {
@@ -780,6 +819,7 @@ impl Link {
             out.push(encode_release_frame(self.chat));
             self.hold_contracts.remove(&self.chat);
             self.contract_holds.remove(P2_CHAT.name);
+            self.bindings.remove(&self.chat);
             self.tracker.unregister(self.chat);
         }
         self.release_session_plugins(out);
@@ -835,18 +875,22 @@ impl Link {
         }
     }
 
-    fn state_val(&self, contract: &str, member: u64) -> Option<&Value> {
+    fn state_val_by_name(&self, contract: &str, member_name: &str) -> Option<&Value> {
         let h = *self.contract_holds.get(contract)?;
-        self.members.get(&(h, member)).map(|r| &r.value)
+        let idx = self.bindings.get(&h)?.state_index(member_name)?;
+        self.members.get(&(h, idx)).map(|r| &r.value)
     }
 
     fn publish(&mut self, h: u64, m: u64, out: &mut Vec<Vec<u8>>) {
         let Some(&contract) = self.hold_contracts.get(&h) else {
             return;
         };
-        let value = &self.members[&(h, m)].value;
-        match contract {
-            "p2.sessions" if m == self.catalog_member => {
+        let Some(value) = self.members.get(&(h, m)).map(|r| &r.value) else {
+            return;
+        };
+        let member_name = self.bindings.get(&h).and_then(|b| b.state_name(m));
+        match (contract, member_name) {
+            ("p2.sessions", Some("sessions")) => {
                 let rows: Vec<_> = value
                     .as_array()
                     .into_iter()
@@ -884,15 +928,15 @@ impl Link {
                     self.ui.write.set(false);
                 }
             }
-            "p2.sessions" if m == indexes::sessions::STATE_OWNER_DEFAULT_CWD => {
+            ("p2.sessions", Some("defaultCwd")) => {
                 if let Some(cwd) = value.as_str() {
                     self.ui.default_cwd.set(cwd.to_owned());
                 }
             }
-            "p2.sessions" if m == indexes::sessions::STATE_OWNER_DEFAULT_ENV => {
+            ("p2.sessions", Some("defaultEnv")) => {
                 self.ui.default_env.set(value.as_str().map(str::to_owned));
             }
-            "p2.chat" if h == self.chat && m == indexes::chat::STATE_VIEW => {
+            ("p2.chat", Some("view")) if h == self.chat => {
                 let live_rows = transcript(value);
                 let is_streaming = value["docs"]["pi.live"]["generation"]["message"]["role"]
                     .as_str()
@@ -931,103 +975,112 @@ impl Link {
                     .messages
                     .set(chat_messages_from_projected(reconciled));
             }
-            "p2.models" => {
+            ("p2.models", _) => {
                 let view = decode_models_view(
-                    self.state_val(P2_MODELS.name, indexes::models::STATE_MODELS),
-                    self.state_val(P2_MODELS.name, indexes::models::STATE_DEFAULT_MODEL),
-                    self.state_val(P2_MODELS.name, indexes::models::STATE_ENABLED_MODELS),
-                    self.state_val(P2_MODELS.name, indexes::models::STATE_ERRORS),
+                    self.state_val_by_name(P2_MODELS.name, "models"),
+                    self.state_val_by_name(P2_MODELS.name, "defaultModel"),
+                    self.state_val_by_name(P2_MODELS.name, "enabledModels"),
+                    self.state_val_by_name(P2_MODELS.name, "errors"),
                 );
                 self.ui.models.set(view);
             }
-            "p2.settings" => {
+            ("p2.settings", _) => {
                 let view = decode_settings_view(
-                    self.state_val(P2_SETTINGS.name, indexes::settings::STATE_SETTINGS),
-                    self.state_val(P2_SETTINGS.name, indexes::settings::STATE_ERROR),
+                    self.state_val_by_name(P2_SETTINGS.name, "settings"),
+                    self.state_val_by_name(P2_SETTINGS.name, "error"),
                 );
                 self.ui.settings.set(view);
             }
-            "p2.mcp" => {
-                let view = decode_mcp_view(
-                    self.state_val(P2_MCP.name, indexes::mcp::STATE_INSTANCES),
-                    self.state_val(P2_MCP.name, indexes::mcp::STATE_ERRORS),
-                    self.state_val(P2_MCP.name, indexes::mcp::STATE_SIGN_INS),
+            ("p2.mcp", _) => {
+                let mut view = decode_mcp_view(
+                    self.state_val_by_name(P2_MCP.name, "instances"),
+                    self.state_val_by_name(P2_MCP.name, "errors"),
+                    self.state_val_by_name(P2_MCP.name, "signIns"),
                 );
+                view.can_manage = self
+                    .bindings
+                    .get(&h)
+                    .is_some_and(|b| b.has_all_grants(MCP_OWNER));
                 self.ui.mcp.set(view);
             }
-            "p2.sharing" => {
-                let view = decode_sharing_view(
-                    self.state_val(P2_SHARING.name, indexes::sharing::STATE_ENV),
-                    self.state_val(P2_SHARING.name, indexes::sharing::STATE_LINKS),
-                    self.state_val(P2_SHARING.name, indexes::sharing::STATE_GUESTS),
-                    self.state_val(P2_SHARING.name, indexes::sharing::STATE_PEOPLE_URL),
+            ("p2.sharing", _) => {
+                let mut view = decode_sharing_view(
+                    self.state_val_by_name(P2_SHARING.name, "env"),
+                    self.state_val_by_name(P2_SHARING.name, "links"),
+                    self.state_val_by_name(P2_SHARING.name, "guests"),
+                    self.state_val_by_name(P2_SHARING.name, "peopleUrl"),
                 );
+                let prev = self.ui.sharing.get_untracked();
+                view.invites_enabled = prev.invites_enabled;
+                view.invite_expires_at = prev.invite_expires_at;
+                view.last_copied_url = prev.last_copied_url;
                 self.ui.sharing.set(view);
             }
-            "p2.session-status" => {
-                let view = decode_session_status_view(self.state_val(
-                    P2_SESSION_STATUS.name,
-                    indexes::session_status::STATE_STATUSES,
-                ));
+            ("p2.share-invite", Some("invites")) => {
+                let enabled = value.as_bool().unwrap_or(false);
+                self.ui.sharing.update(|s| s.invites_enabled = enabled);
+            }
+            ("p2.session-status", _) => {
+                let view = decode_session_status_view(
+                    self.state_val_by_name(P2_SESSION_STATUS.name, "statuses"),
+                );
                 self.ui.session_status.set(view);
             }
-            "p2.artifacts" if m == indexes::artifacts::STATE_ARTIFACTS => {
+            ("p2.artifacts", Some("artifacts")) => {
                 let items = decode_artifacts_view(Some(value));
                 self.ui.artifacts.update(|a| a.items = items);
             }
-            "p2.voice-mode" | "p2.voice-service" => {
-                let view = decode_voice_view(
-                    self.state_val(P2_VOICE_MODE.name, indexes::voice_mode::STATE_ENABLED),
-                    self.state_val(P2_VOICE_MODE.name, indexes::voice_mode::STATE_VOICE),
-                    self.state_val(P2_VOICE_SERVICE.name, indexes::voice_service::STATE_VOICES),
-                    self.state_val(P2_VOICE_SERVICE.name, indexes::voice_service::STATE_FAILURE),
+            ("p2.voice-mode" | "p2.voice-service", _) => {
+                let mut view = decode_voice_view(
+                    self.state_val_by_name(P2_VOICE_MODE.name, "enabled"),
+                    self.state_val_by_name(P2_VOICE_MODE.name, "voice"),
+                    self.state_val_by_name(P2_VOICE_SERVICE.name, "voices"),
+                    self.state_val_by_name(P2_VOICE_SERVICE.name, "failure"),
                 );
+                view.can_choose = self
+                    .contract_holds
+                    .get(P2_VOICE_MODE.name)
+                    .and_then(|vh| self.bindings.get(vh))
+                    .is_some_and(|b| b.has_grant("choose"));
                 self.ui.voice_rt.state.set(view.state);
                 self.ui.voice.set(view);
             }
-            "p2.provider-login" => {
+            ("p2.provider-login", _) => {
                 let view = decode_login_view(
-                    self.state_val(
-                        P2_PROVIDER_LOGIN.name,
-                        extra_indexes::provider_login::STATE_PROVIDERS,
-                    ),
-                    self.state_val(
-                        P2_PROVIDER_LOGIN.name,
-                        extra_indexes::provider_login::STATE_LOGIN,
-                    ),
+                    self.state_val_by_name(P2_PROVIDER_LOGIN.name, "providers"),
+                    self.state_val_by_name(P2_PROVIDER_LOGIN.name, "login"),
                 );
                 self.ui.login.set(view);
             }
-            "p2.devices" => {
-                let mut view = decode_devices_view(
-                    self.state_val(P2_DEVICES.name, extra_indexes::devices::STATE_CAN_MINT),
-                );
+            ("p2.devices", _) => {
+                let mut view =
+                    decode_devices_view(self.state_val_by_name(P2_DEVICES.name, "canMint"));
                 view.minted_token = self.ui.devices.get_untracked().minted_token;
                 view.minted_url = self.ui.devices.get_untracked().minted_url;
                 self.ui.devices.set(view);
             }
-            "p2.discord" => {
+            ("p2.discord", _) => {
                 let view = decode_discord_view(
-                    self.state_val(P2_DISCORD.name, extra_indexes::discord::STATE_BOTS),
-                    self.state_val(P2_DISCORD.name, extra_indexes::discord::STATE_BINDINGS),
+                    self.state_val_by_name(P2_DISCORD.name, "bots"),
+                    self.state_val_by_name(P2_DISCORD.name, "bindings"),
                 );
                 self.ui.discord.set(view);
             }
-            "p2.envs" => {
+            ("p2.envs", _) => {
                 let view = decode_envs_view(
-                    self.state_val(P2_ENVS.name, extra_indexes::envs::STATE_ENVS),
-                    self.state_val(P2_ENVS.name, extra_indexes::envs::STATE_FAILURE),
+                    self.state_val_by_name(P2_ENVS.name, "envs"),
+                    self.state_val_by_name(P2_ENVS.name, "failure"),
                 );
                 self.ui.envs.set(view);
             }
-            "p2.ports" => {
+            ("p2.ports", _) => {
                 let view = decode_ports_view(
-                    self.state_val(P2_PORTS.name, extra_indexes::ports::STATE_FORWARDS),
-                    self.state_val(P2_PORTS.name, extra_indexes::ports::STATE_RADIUS_ORIGIN),
+                    self.state_val_by_name(P2_PORTS.name, "forwards"),
+                    self.state_val_by_name(P2_PORTS.name, "radiusOrigin"),
                 );
                 self.ui.ports.set(view);
             }
-            "p2.logs" => {
+            ("p2.logs", _) => {
                 let current_src = self.ui.logs.get_untracked().source;
                 let src = if current_src.is_empty() {
                     "server".to_owned()
@@ -1036,90 +1089,92 @@ impl Link {
                 };
                 let view = decode_logs_view(
                     &src,
-                    self.state_val(P2_LOGS.name, extra_indexes::logs::STATE_SOURCES),
-                    self.state_val(P2_LOGS.name, extra_indexes::logs::STATE_LINES),
+                    self.state_val_by_name(P2_LOGS.name, "sources"),
+                    self.state_val_by_name(P2_LOGS.name, "lines"),
                 );
                 self.ui.logs.set(view);
             }
-            "p2.log-notices" => {
-                let notices = decode_log_notices_view(self.state_val(
-                    P2_LOG_NOTICES.name,
-                    extra_indexes::log_notices::STATE_NOTICES,
-                ));
+            ("p2.log-notices", _) => {
+                let notices =
+                    decode_log_notices_view(self.state_val_by_name(P2_LOG_NOTICES.name, "notices"));
                 self.ui.log_notices.set(notices);
             }
-            "p2.workspace" => {
-                let changes = decode_workspace_changes(
-                    self.state_val(P2_WORKSPACE.name, extra_indexes::workspace::STATE_CHANGES),
-                );
+            ("p2.workspace", _) => {
+                let changes =
+                    decode_workspace_changes(self.state_val_by_name(P2_WORKSPACE.name, "changes"));
                 self.ui.workspace.update(|ws| ws.changes = changes);
             }
-            "p2.views" => {
-                let view = decode_views_state(
-                    self.state_val(P2_VIEWS.name, extra_indexes::views::STATE_VIEWS),
-                    self.state_val(P2_VIEWS.name, extra_indexes::views::STATE_ARRANGEMENT),
-                    self.state_val(P2_VIEWS.name, extra_indexes::views::STATE_INLINE),
-                    self.state_val(P2_VIEWS.name, extra_indexes::views::STATE_ANNOTATIONS),
+            ("p2.views", _) => {
+                let mut view = decode_views_state(
+                    self.state_val_by_name(P2_VIEWS.name, "views"),
+                    self.state_val_by_name(P2_VIEWS.name, "arrangement"),
+                    self.state_val_by_name(P2_VIEWS.name, "inline"),
+                    self.state_val_by_name(P2_VIEWS.name, "annotations"),
                 );
+                view.can_edit = self
+                    .bindings
+                    .get(&h)
+                    .is_some_and(|b| b.has_all_grants(VIEWS_EDITING));
                 self.ui.views_state.set(view);
             }
-            "p2.subagents" => {
-                let view = decode_subagents_view(
-                    self.state_val(P2_SUBAGENTS.name, extra_indexes::subagents::STATE_CHILDREN),
-                );
+            ("p2.subagents", _) => {
+                let view =
+                    decode_subagents_view(self.state_val_by_name(P2_SUBAGENTS.name, "children"));
                 self.ui.subagents.set(view);
             }
-            "p2.chat-mode" => {
-                let view = decode_chat_mode_view(
-                    self.state_val(P2_CHAT_MODE.name, extra_indexes::chat_mode::STATE_ENABLED),
-                    self.state_val(P2_CHAT_MODE.name, extra_indexes::chat_mode::STATE_NAME),
-                    self.state_val(P2_CHAT_MODE.name, extra_indexes::chat_mode::STATE_WAITING),
+            ("p2.chat-mode", _) => {
+                let mut view = decode_chat_mode_view(
+                    self.state_val_by_name(P2_CHAT_MODE.name, "enabled"),
+                    self.state_val_by_name(P2_CHAT_MODE.name, "name"),
+                    self.state_val_by_name(P2_CHAT_MODE.name, "waiting"),
                 );
+                view.can_edit = self
+                    .bindings
+                    .get(&h)
+                    .is_some_and(|b| b.has_all_grants(&["set", "rename"]));
                 self.ui.chat_mode.set(view);
             }
-            "p2.familiar" => {
-                let view = decode_familiar_view(
-                    self.state_val(P2_FAMILIAR.name, extra_indexes::familiar::STATE_SESSION),
-                );
+            ("p2.familiar", _) => {
+                let view =
+                    decode_familiar_view(self.state_val_by_name(P2_FAMILIAR.name, "session"));
                 self.ui.familiar.set(view);
             }
-            "p2.prompt-resources" => {
+            ("p2.prompt-resources", _) => {
                 let view = decode_prompt_resources_view(
-                    self.state_val(
-                        P2_PROMPT_RESOURCES.name,
-                        extra_indexes::prompt_resources::STATE_SKILLS,
-                    ),
-                    self.state_val(
-                        P2_PROMPT_RESOURCES.name,
-                        extra_indexes::prompt_resources::STATE_TEMPLATES,
-                    ),
+                    self.state_val_by_name(P2_PROMPT_RESOURCES.name, "skills"),
+                    self.state_val_by_name(P2_PROMPT_RESOURCES.name, "templates"),
                 );
                 self.ui.prompt_res.set(view);
             }
-            "p2.projects" => {
-                let view = decode_projects_view(
-                    self.state_val(P2_PROJECTS.name, extra_indexes::projects::STATE_PROJECTS),
-                    self.state_val(P2_PROJECTS.name, extra_indexes::projects::STATE_SESSIONS),
+            ("p2.projects", _) => {
+                let mut view = decode_projects_view(
+                    self.state_val_by_name(P2_PROJECTS.name, "projects"),
+                    self.state_val_by_name(P2_PROJECTS.name, "sessions"),
                 );
+                let prev = self.ui.projects.get_untracked();
+                view.coordinators = prev.coordinators;
+                view.opening_coordinators = prev.opening_coordinators;
+                view.coordinators_loaded = prev.coordinators_loaded;
                 self.ui.projects.set(view);
             }
-            "p2.sidebar-rollups" => {
-                let rollups = decode_rollups_view(self.state_val(
-                    P2_SIDEBAR_ROLLUPS.name,
-                    extra_indexes::sidebar_rollups::STATE_ROLLUPS,
-                ));
+            ("p2.project-coordinators", _) => {
+                let coordinators = decode_project_coordinators_view(
+                    self.state_val_by_name(P2_PROJECT_COORDINATORS.name, "sessions"),
+                );
+                self.ui.projects.update(|p| {
+                    p.coordinators = coordinators;
+                    p.coordinators_loaded = true;
+                });
+            }
+            ("p2.sidebar-rollups", _) => {
+                let rollups =
+                    decode_rollups_view(self.state_val_by_name(P2_SIDEBAR_ROLLUPS.name, "rollups"));
                 self.ui.rollups.set(rollups);
             }
-            "p2.session-metrics" => {
+            ("p2.session-metrics", _) => {
                 let view = decode_session_metrics_view(
-                    self.state_val(
-                        P2_SESSION_METRICS.name,
-                        extra_indexes::session_metrics::STATE_CLIENTS,
-                    ),
-                    self.state_val(
-                        P2_SESSION_METRICS.name,
-                        extra_indexes::session_metrics::STATE_USAGE,
-                    ),
+                    self.state_val_by_name(P2_SESSION_METRICS.name, "clients"),
+                    self.state_val_by_name(P2_SESSION_METRICS.name, "usage"),
                 );
                 self.ui.session_metrics.set(view);
             }
@@ -1304,8 +1359,15 @@ impl Link {
         let mut out = vec![];
         match kind {
             0 => {
-                if self.greeted || r.number()? != 1 {
+                let peer_protocol = r.number()?;
+                if self.greeted {
                     return Err("incompatible Chord hello".into());
+                }
+                if let Err(mismatch) = check_peer_protocol(peer_protocol) {
+                    if self.cloud && mismatch.is_peer_newer() {
+                        self.ui.outdated.set(true);
+                    }
+                    return Err(mismatch.to_string());
                 }
                 r.take(16)?;
                 r.number()?;
@@ -1327,6 +1389,7 @@ impl Link {
                     &P2_MCP,
                     &P2_LOG_NOTICES,
                     &P2_PROJECTS,
+                    &P2_PROJECT_COORDINATORS,
                     &P2_SIDEBAR_ROLLUPS,
                     &P2_SEARCH,
                 ] {
@@ -1337,34 +1400,46 @@ impl Link {
                 for _ in 0..r.number()? {
                     let h = r.number()?;
                     if kind == 5 {
-                        let variant = r.number()?;
+                        let granted_indexes = r.granted()?;
                         self.members.retain(|(id, _), _| *id != h);
                         self.tracker.mark_live(h);
                         if let Some(&contract) = self.hold_contracts.get(&h) {
+                            let binding = contract_spec(contract)
+                                .ok_or_else(|| format!("unknown contract {contract}"))?
+                                .resolve_binding(&granted_indexes)
+                                .map_err(|_| format!("invalid granted indexes for {contract}"))?;
                             self.ui.plugin_errors.update(|errs| {
                                 errs.remove(contract);
                             });
                             if contract == P2_ACCESS.name {
-                                self.ui.guest.set(variant == 0);
+                                self.ui.guest.set(binding.has_grant("grant"));
                                 self.ui.status.set("Connected".into());
                             } else if contract == P2_SESSIONS.name {
-                                self.catalog_member = if variant == indexes::sessions::VARIANT_OWNER
-                                {
-                                    indexes::sessions::STATE_OWNER_SESSIONS
-                                } else {
-                                    indexes::sessions::STATE_GUEST_SESSIONS
-                                };
-                                self.ui
-                                    .create
-                                    .set(variant == indexes::sessions::VARIANT_OWNER);
+                                self.ui.create.set(binding.has_all_grants(SESSIONS_OWNER));
                                 self.ui.status.set("Connected".into());
                             } else if h == self.chat {
                                 self.ui.write.set(
-                                    variant == indexes::chat::VARIANT_PARTICIPANT
+                                    binding.has_all_grants(CHAT_PARTICIPANT)
                                         && self.ui.selected.get_untracked().is_some(),
                                 );
                                 self.ui.status.set("Connected".into());
+                            } else if contract == P2_CHAT_MODE.name {
+                                let can_edit = binding.has_all_grants(&["set", "rename"]);
+                                self.ui.chat_mode.update(|v| v.can_edit = can_edit);
+                            } else if contract == P2_VOICE_MODE.name {
+                                let can_choose = binding.has_grant("choose");
+                                self.ui.voice.update(|v| v.can_choose = can_choose);
+                            } else if contract == P2_ARTIFACTS.name {
+                                let can_remove = binding.has_grant("remove");
+                                self.ui.artifacts.update(|v| v.can_remove = can_remove);
+                            } else if contract == P2_MCP.name {
+                                let can_manage = binding.has_all_grants(MCP_OWNER);
+                                self.ui.mcp.update(|v| v.can_manage = can_manage);
+                            } else if contract == P2_VIEWS.name {
+                                let can_edit = binding.has_all_grants(VIEWS_EDITING);
+                                self.ui.views_state.update(|v| v.can_edit = can_edit);
                             }
+                            self.bindings.insert(h, binding);
                         }
                     }
                     for _ in 0..r.number()? {
@@ -1447,7 +1522,9 @@ impl Link {
                         _ => {}
                     }
                     self.ui.status.set(if kind == 9 {
-                        value.to_string()
+                        WireError::from_value(&value)
+                            .map(|w| w.display_text())
+                            .unwrap_or_else(|| value.to_string())
                     } else {
                         "Connected".into()
                     });
@@ -1463,7 +1540,10 @@ impl Link {
                 let reason = if kind == 12 {
                     "Loading".into()
                 } else {
-                    r.json()?.to_string()
+                    let err_json = r.json()?;
+                    WireError::from_value(&err_json)
+                        .map(|w| w.display_text())
+                        .unwrap_or_else(|| err_json.to_string())
                 };
                 if kind == 7 {
                     r.number()?;
@@ -1497,6 +1577,17 @@ impl Link {
         out: &mut Vec<Vec<u8>>,
     ) {
         if !ok {
+            let msg = WireError::from_value(value)
+                .map(|w| w.display_text())
+                .unwrap_or_else(|| value.to_string());
+            if let Command::OpenProjectCoordinator(project) = &cmd {
+                self.pending_coordinator_origin.remove(project);
+                self.ui.projects.update(|p| {
+                    p.opening_coordinators.remove(project);
+                });
+                self.ui.status.set(msg);
+                return;
+            }
             if let Some(contract) = match cmd {
                 Command::RefreshCosts => Some(P2_CHAT_COSTS.name),
                 Command::ReadArtifact(_) | Command::RemoveArtifact(_) => Some(P2_ARTIFACTS.name),
@@ -1517,12 +1608,14 @@ impl Link {
                 | Command::McpPasteRedirect(_, _)
                 | Command::McpCancelSignIn(_) => Some(P2_MCP.name),
                 Command::ShareCreateLink(_, _)
+                | Command::ShareInvite(_, _)
+                | Command::ShareResetLink(_)
                 | Command::ShareEmail(_, _)
                 | Command::ShareRemoveGuest(_) => Some(P2_SHARING.name),
                 _ => None,
             } {
                 self.ui.plugin_errors.update(|errs| {
-                    errs.insert(contract.to_owned(), value.to_string());
+                    errs.insert(contract.to_owned(), msg);
                 });
             }
             return;
@@ -1661,6 +1754,36 @@ impl Link {
                 self.ui
                     .envs
                     .update(|e| e.last_result = Some(value.to_string()));
+            }
+            Command::ShareInvite(mode, _) => {
+                if let Some((url, expires_at)) = decode_share_invite_result(value) {
+                    let clip = window().navigator().clipboard();
+                    let url_copy = url.clone();
+                    wasm_bindgen_futures::spawn_local(async move {
+                        let _ =
+                            wasm_bindgen_futures::JsFuture::from(clip.write_text(&url_copy)).await;
+                    });
+                    self.ui.sharing.update(|s| {
+                        s.last_copied_url = Some((mode.clone(), url));
+                        if let Some(exp) = expires_at {
+                            s.invite_expires_at.insert(mode, exp);
+                        }
+                    });
+                }
+            }
+            Command::ShareResetLink(mode) => {
+                self.ui.sharing.update(|s| clear_invite_expiry(s, &mode));
+            }
+            Command::OpenProjectCoordinator(project) => {
+                self.ui.projects.update(|p| {
+                    p.opening_coordinators.remove(&project);
+                });
+                let origin = self.pending_coordinator_origin.remove(&project).flatten();
+                if let Some(coord_id) = value["id"].as_str()
+                    && self.ui.selected.get_untracked() == origin
+                {
+                    self.select(coord_id.to_owned(), 1, out);
+                }
             }
             _ => {}
         }
@@ -1898,9 +2021,9 @@ impl Link {
             }
             Command::ShareCreateLink(mode, reset) => {
                 if let Some(&h) = self.contract_holds.get(P2_SHARING.name) {
-                    self.send_plugin_call(
+                    self.send_named_plugin_call(
                         h,
-                        indexes::sharing::METHOD_LINK,
+                        "link",
                         json!({ "mode": mode, "reset": reset, "remoteConfirmed": true }),
                         Command::ShareCreateLink(mode, reset),
                         &mut out,
@@ -1908,11 +2031,35 @@ impl Link {
                 }
                 return Ok(out);
             }
+            Command::ShareInvite(mode, valid_for) => {
+                if let Some(&h) = self.contract_holds.get(P2_SHARE_INVITE.name) {
+                    self.send_named_plugin_call(
+                        h,
+                        "invite",
+                        json!({ "mode": mode, "validFor": valid_for, "remoteConfirmed": true }),
+                        Command::ShareInvite(mode, valid_for),
+                        &mut out,
+                    );
+                }
+                return Ok(out);
+            }
+            Command::ShareResetLink(mode) => {
+                if let Some(&h) = self.contract_holds.get(P2_SHARING.name) {
+                    self.send_named_plugin_call(
+                        h,
+                        "link",
+                        json!({ "mode": mode, "reset": true, "remoteConfirmed": true }),
+                        Command::ShareResetLink(mode),
+                        &mut out,
+                    );
+                }
+                return Ok(out);
+            }
             Command::ShareEmail(email, mode) => {
                 if let Some(&h) = self.contract_holds.get(P2_SHARING.name) {
-                    self.send_plugin_call(
+                    self.send_named_plugin_call(
                         h,
-                        indexes::sharing::METHOD_SHARE,
+                        "share",
                         json!({ "email": email, "mode": mode, "remoteConfirmed": true }),
                         Command::ShareEmail(email, mode),
                         &mut out,
@@ -1922,11 +2069,50 @@ impl Link {
             }
             Command::ShareRemoveGuest(guest_id) => {
                 if let Some(&h) = self.contract_holds.get(P2_SHARING.name) {
-                    self.send_plugin_call(
+                    self.send_named_plugin_call(
                         h,
-                        indexes::sharing::METHOD_REMOVE,
+                        "remove",
                         json!({ "guestId": guest_id }),
                         Command::ShareRemoveGuest(guest_id),
+                        &mut out,
+                    );
+                }
+                return Ok(out);
+            }
+            Command::OpenProjectCoordinator(project) => {
+                let existing = self.ui.projects.with_untracked(|p| {
+                    p.coordinators.get(&project).cloned().and_then(|cid| {
+                        self.ui.sessions.with_untracked(|rows| {
+                            rows.iter()
+                                .find(|s| s.id == cid && !s.archived)
+                                .map(|s| (s.id.clone(), s.main))
+                        })
+                    })
+                });
+                if let Some((cid, main)) = existing {
+                    self.ui.route_new.set(false);
+                    self.ui.route_page.set(None);
+                    self.select(cid, main, &mut out);
+                    return Ok(out);
+                }
+                let already_opening = self
+                    .ui
+                    .projects
+                    .with_untracked(|p| p.opening_coordinators.contains(&project));
+                if !already_opening
+                    && let Some(&h) = self.contract_holds.get(P2_PROJECT_COORDINATORS.name)
+                {
+                    let origin = self.ui.selected.get_untracked();
+                    self.pending_coordinator_origin
+                        .insert(project.clone(), origin);
+                    self.ui.projects.update(|p| {
+                        p.opening_coordinators.insert(project.clone());
+                    });
+                    self.send_named_plugin_call(
+                        h,
+                        "open",
+                        json!({ "name": project }),
+                        Command::OpenProjectCoordinator(project),
                         &mut out,
                     );
                 }
@@ -2803,16 +2989,23 @@ impl Link {
             }
             Command::Create if self.ui.create.get_untracked() => {
                 let cwd = self
-                    .members
-                    .get(&(2, indexes::sessions::STATE_OWNER_DEFAULT_CWD))
-                    .and_then(|m| m.value.as_str())
-                    .ok_or("missing default working directory")?;
+                    .state_val_by_name(P2_SESSIONS.name, "defaultCwd")
+                    .and_then(Value::as_str)
+                    .ok_or("missing default working directory")?
+                    .to_owned();
+                let env_val = self
+                    .state_val_by_name(P2_SESSIONS.name, "defaultEnv")
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                let create_method = self
+                    .method_index(2, "create")
+                    .unwrap_or(indexes::sessions::METHOD_CREATE);
                 (
                     2,
-                    indexes::sessions::METHOD_CREATE,
+                    create_method,
                     json!({
                         "cwd": cwd,
-                        "env": self.members.get(&(2, indexes::sessions::STATE_OWNER_DEFAULT_ENV)).map(|m| &m.value)
+                        "env": env_val
                     }),
                     Command::Create,
                 )
@@ -2826,12 +3019,10 @@ impl Link {
                 if let Some(t) = title {
                     obj.insert("title".into(), json!(t));
                 }
-                (
-                    2,
-                    indexes::sessions::METHOD_CREATE,
-                    Value::Object(obj),
-                    Command::Create,
-                )
+                let create_method = self
+                    .method_index(2, "create")
+                    .unwrap_or(indexes::sessions::METHOD_CREATE);
+                (2, create_method, Value::Object(obj), Command::Create)
             }
             _ => return Ok(out),
         };
@@ -2843,32 +3034,37 @@ impl Link {
     }
 }
 
-async fn connected(url: &str, ui: Ui, mut commands: UnboundedReceiver<Command>) -> Result<()> {
+async fn connected(
+    url: &str,
+    cloud: bool,
+    ui: Ui,
+    mut commands: UnboundedReceiver<Command>,
+) -> Result<()> {
     let mut socket = WebSocket::open(url).map_err(|e| e.to_string())?;
-    let mut hello = vec![0, 1];
     let mut incarnation = [0; 16];
     window()
         .crypto()
         .map_err(js_error)?
         .get_random_values_with_u8_array(&mut incarnation)
         .map_err(js_error)?;
-    hello.extend(incarnation);
-    hello.push(0);
+    let hello = wire::hello(incarnation);
     socket
         .send(Message::Bytes(hello))
         .await
         .map_err(|e| e.to_string())?;
     let mut link = Link {
         ui,
-        catalog_member: indexes::sessions::STATE_OWNER_SESSIONS,
+        cloud,
         chat: 0,
         next_hold: 3,
         hold_contracts: HashMap::new(),
         contract_holds: HashMap::new(),
+        bindings: HashMap::new(),
         tracker: HoldTracker::default(),
         next_call: 0,
         pending_primary: None,
         pending_plugin: HashMap::new(),
+        pending_coordinator_origin: HashMap::new(),
         pending_uploads: HashMap::new(),
         active_uploads: HashMap::new(),
         greeted: false,
@@ -2919,12 +3115,16 @@ async fn run(root: HtmlElement, ui: Ui) -> Result<()> {
         let (tx, rx) = unbounded();
         ui.commands.set_value(Some(tx));
         let start = js_sys::Date::now();
-        let ended = connected(&url, ui, rx).await;
+        let ended = connected(&url, cloud, ui, rx).await;
         ui.commands.set_value(None);
         ui.write.set(false);
         ui.create.set(false);
         ui.busy.set(false);
         ui.streaming.set(false);
+        if ui.outdated.get_untracked() {
+            ui.status.set("Outdated page".into());
+            return Ok(());
+        }
         ui.status
             .set(ended.err().unwrap_or_else(|| "Disconnected".into()));
         if ui.guest.get_untracked() {
@@ -3073,6 +3273,8 @@ fn render_side_panel(ui: Ui) -> AnyView {
                             err=errs.get(P2_SHARING.name).cloned()
                             on_close=close
                             on_create_link=Callback::new(move |(m, r)| ui.command(Command::ShareCreateLink(m, r)))
+                            on_create_invite=Callback::new(move |(m, vf)| ui.command(Command::ShareInvite(m, vf)))
+                            on_reset_link=Callback::new(move |m| ui.command(Command::ShareResetLink(m)))
                             on_share_email=Callback::new(move |(e, m)| ui.command(Command::ShareEmail(e, m)))
                             on_remove_guest=Callback::new(move |id| ui.command(Command::ShareRemoveGuest(id)))
                         />
@@ -3434,6 +3636,7 @@ pub fn mount_app() -> std::result::Result<(), JsValue> {
             asset_revision: StoredValue::new(String::new()),
             theme: StoredValue::new(initial_theme_state),
             theme_label: RwSignal::new(initial_label),
+            outdated: RwSignal::new(false),
         };
 
         // Hydrate transcripts asynchronously from IndexedDB `p2-conversations`.
@@ -3783,18 +3986,44 @@ pub fn mount_app() -> std::result::Result<(), JsValue> {
                     rollups=Signal::derive(move || ui.rollups.get())
                     search_hits=Signal::derive(move || ui.search_hits.get())
                     show_archived=show_archived
+                    active_session=Signal::derive(move || ui.selected.get().map(|(s, _)| s))
                     on_search=Callback::new(move |(q, arch)| ui.command(Command::SearchSessions(q, arch)))
                     on_open_list=Callback::new(move |page| ui.command(Command::Navigate(Route::list_page(page), true)))
                     on_open_session=Callback::new(move |(id, c)| ui.command(Command::Open(id, c)))
+                    on_open_coordinator=Callback::new(move |project| ui.command(Command::OpenProjectCoordinator(project)))
                 />
                 {move || {
                     let statuses = ui.session_status.get();
                     let include_archived = show_archived.get();
-                    ui.sessions
+                    let proj_view = ui.projects.get();
+                    let apart = ui
+                        .familiar
+                        .get()
+                        .session_id
+                        .into_iter()
+                        .collect::<HashSet<_>>();
+                    let summaries: Vec<SessionSummary> = ui
+                        .sessions
                         .get()
                         .into_iter()
                         .filter(|s| include_archived || !s.archived)
-                        .map(|session| {
+                        .map(|s| SessionSummary {
+                            id: s.id,
+                            title: s.title,
+                            main: s.main,
+                            pinned: s.pinned,
+                            archived: s.archived,
+                            badge: None,
+                        })
+                        .collect();
+                    filter_rolled_up_sessions(
+                        &summaries,
+                        &proj_view.projects,
+                        &proj_view.coordinators,
+                        &apart,
+                    )
+                    .into_iter()
+                    .map(|session| {
                             let sid_open = session.id.clone();
                             let sid_pin = session.id.clone();
                             let sid_ren = session.id.clone();
@@ -4186,21 +4415,32 @@ pub fn mount_app() -> std::result::Result<(), JsValue> {
         let _ = MAINS_STORAGE_KEY;
         let panel = Some(render_side_panel(ui));
         view! {
-            <AppLayout
-                sidebar=sidebar
-                main=main
-                panel=panel
-                pane_signal=ui.pane
-                sidebar_collapsed=ui.sidebar_collapsed
-                sidebar_width=ui.sidebar_width
-                panel_width=ui.panel_width
-                on_resize_sidebar=Callback::new(move |w: u32| {
-                    let _ = local_set(SIDEBAR_WIDTH_KEY, &w.to_string());
+            <div style:display=move || if ui.outdated.get() { "none" } else { "contents" }>
+                <AppLayout
+                    sidebar=sidebar
+                    main=main
+                    panel=panel
+                    pane_signal=ui.pane
+                    sidebar_collapsed=ui.sidebar_collapsed
+                    sidebar_width=ui.sidebar_width
+                    panel_width=ui.panel_width
+                    on_resize_sidebar=Callback::new(move |w: u32| {
+                        let _ = local_set(SIDEBAR_WIDTH_KEY, &w.to_string());
+                    })
+                    on_resize_panel=Callback::new(move |w: u32| {
+                        let _ = local_set(PANEL_WIDTH_KEY, &w.to_string());
+                    })
+                />
+            </div>
+            {move || {
+                ui.outdated.get().then(|| {
+                    view! {
+                        <PageOutdated on_reload=Callback::new(|_| {
+                            let _ = window().location().reload();
+                        }) />
+                    }
                 })
-                on_resize_panel=Callback::new(move |w: u32| {
-                    let _ = local_set(PANEL_WIDTH_KEY, &w.to_string());
-                })
-            />
+            }}
         }
     };
     mount_to(parent, app).forget();

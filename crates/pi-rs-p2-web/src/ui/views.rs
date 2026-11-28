@@ -59,13 +59,16 @@ pub fn ViewsPanel(
     on_close_view: Callback<String>,
     on_unannotate: Callback<Vec<String>>,
 ) -> impl IntoView {
+    let can_edit = view_state.can_edit;
     view! {
         <div class="sheet" role="dialog" aria-label="Views" data-testid="panel-views">
             <button type="button" class="sheet-head" data-testid="side-panel-close" on:click=move |_| on_close.run(())>"Views ×"</button>
             {err.map(|e| view! { <p class="muted small">{format!("Unavailable: {e}")}</p> })}
-            <div class="row-actions">
-                <button type="button" class="button small" on:click=move |_| on_open_view.run(())>"Open Workbench View"</button>
-            </div>
+            {can_edit.then(|| view! {
+                <div class="row-actions">
+                    <button type="button" class="button small" on:click=move |_| on_open_view.run(())>"Open Workbench View"</button>
+                </div>
+            })}
             {view_state.arrangement.map(|arr| render_arrangement(arr, on_select_view, on_close_view))}
             <ul class="plugin-list">
                 {view_state.views.into_iter().map(|v| {
@@ -77,7 +80,9 @@ pub fn ViewsPanel(
                             <button type="button" on:click=move |_| on_select_view.run((id_sel.clone(), target.clone()))>
                                 {format!("{} ({})", if v.title.is_empty() { &v.id } else { &v.title }, v.kind)}
                             </button>
-                            <button type="button" class="button small" on:click=move |_| on_close_view.run(id_cls.clone())>"Close"</button>
+                            {can_edit.then(|| view! {
+                                <button type="button" class="button small" on:click=move |_| on_close_view.run(id_cls.clone())>"Close"</button>
+                            })}
                         </li>
                     }
                 }).collect_view()}
@@ -91,7 +96,9 @@ pub fn ViewsPanel(
                             view! {
                                 <li class="row-actions">
                                     <span class="small">{text}</span>
-                                    <button type="button" class="button small" on:click=move |_| on_unannotate.run(vec![id_del.clone()])>"Clear"</button>
+                                    {can_edit.then(|| view! {
+                                        <button type="button" class="button small" on:click=move |_| on_unannotate.run(vec![id_del.clone()])>"Clear"</button>
+                                    })}
                                 </li>
                             }
                         }).collect_view()}

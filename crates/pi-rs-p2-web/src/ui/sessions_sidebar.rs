@@ -1,8 +1,10 @@
 //! Rich sessions UI: `/new` session screen, `/list/:page` rollup list screen,
 //! search, projects, rollups, and session actions (pin, rename, archive, clone, fork).
 
-use crate::browser_plugins::{ProjectsView, RollupView, SearchHitView};
+use crate::browser_plugins::{ProjectView, ProjectsView, RollupView, SearchHitView};
+use indexmap::IndexMap;
 use leptos::prelude::*;
+use std::collections::HashSet;
 
 /// Minimal session metadata shared with `SessionsSidebar`, `/new`, and `/list/:page`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -13,6 +15,82 @@ pub struct SessionSummary {
     pub pinned: bool,
     pub archived: bool,
     pub badge: Option<String>,
+}
+
+/// Returns the coordinator session IDs that stand behind live (non-archived) projects.
+/// A coordinator restored while its project is archived is excluded here so it shows in No project (`ac77ee3f6`).
+pub fn standing_coordinator_ids(
+    projects: &[ProjectView],
+    coordinators: &IndexMap<String, String>,
+) -> HashSet<String> {
+    projects
+        .iter()
+        .filter(|proj| !proj.archived)
+        .filter_map(|proj| coordinators.get(&proj.name).cloned())
+        .collect()
+}
+
+/// Filters out sessions listed apart (e.g. Familiar) and standing coordinators of live projects.
+pub fn filter_rolled_up_sessions(
+    sessions: &[SessionSummary],
+    projects: &[ProjectView],
+    coordinators: &IndexMap<String, String>,
+    apart: &HashSet<String>,
+) -> Vec<SessionSummary> {
+    let standing = standing_coordinator_ids(projects, coordinators);
+    sessions
+        .iter()
+        .filter(|row| !apart.contains(&row.id) && !standing.contains(&row.id))
+        .cloned()
+        .collect()
+}
+
+/// Owner sidebar/lists wait until both projects and coordinators are loaded so coordinators do not flash in rollups.
+pub const fn projects_and_coordinators_ready(
+    is_owner: bool,
+    projects_loaded: bool,
+    coordinators_loaded: bool,
+) -> bool {
+    !is_owner || (projects_loaded && coordinators_loaded)
+}
+
+/// Returns a project's coordinator session row when known.
+pub fn project_coordinator_row<'a>(
+    project_name: &str,
+    sessions: &'a [SessionSummary],
+    coordinators: &IndexMap<String, String>,
+) -> Option<&'a SessionSummary> {
+    let id = coordinators.get(project_name)?;
+    sessions.iter().find(|s| &s.id == id)
+}
+
+/// Formats the Delete project confirmation suffix (`apps/p2/plugins/sessions/project-commands.tsx`).
+pub fn delete_project_summary(
+    project_name: &str,
+    memberships: &[(String, String)],
+    sessions: &[SessionSummary],
+    coordinators: &IndexMap<String, String>,
+) -> String {
+    let coordinator = coordinators.get(project_name).map(String::as_str);
+    let count = memberships
+        .iter()
+        .filter(|(session, project)| {
+            project == project_name && Some(session.as_str()) != coordinator
+        })
+        .count();
+    let moved = match count {
+        0 => "No sessions".to_owned(),
+        1 => "1 session moves to No project".to_owned(),
+        n => format!("{n} sessions move to No project"),
+    };
+    let coordinator_live = coordinator
+        .and_then(|cid| sessions.iter().find(|row| row.id == cid))
+        .is_some_and(|row| !row.archived);
+    if coordinator_live {
+        format!("{moved}; its coordinator is archived")
+    } else {
+        moved
+    }
 }
 
 /// Returns the next visible session in sidebar order, wrapping around from the last to the first.
@@ -166,9 +244,11 @@ pub fn RichSessionsControls(
     rollups: Signal<Vec<RollupView>>,
     search_hits: Signal<Vec<SearchHitView>>,
     show_archived: RwSignal<bool>,
+    active_session: Signal<Option<String>>,
     on_search: Callback<(String, bool)>,
     on_open_list: Callback<String>,
     on_open_session: Callback<(String, u64)>,
+    on_open_coordinator: Callback<String>,
 ) -> impl IntoView {
     let query = RwSignal::new(String::new());
     view! {
@@ -230,10 +310,30 @@ pub fn RichSessionsControls(
             </div>
             {move || {
                 let p = projects.get();
-                (!p.projects.is_empty()).then(|| view! {
+                let active = active_session.get();
+                let live_projects: Vec<_> = p.projects.into_iter().filter(|proj| !proj.archived).collect();
+                (!live_projects.is_empty()).then(|| view! {
                     <div class="sidebar-projects small muted">
-                        {p.projects.into_iter().map(|proj| view! {
-                            <span class="project-pill">{proj.name}</span>
+                        {live_projects.into_iter().map(|proj| {
+                            let pname = proj.name.clone();
+                            let pname_click = proj.name.clone();
+                            let opening = p.opening_coordinators.contains(&pname);
+                            let coord_id = p.coordinators.get(&pname);
+                            let selected = coord_id.is_some() && active.as_ref() == coord_id;
+                            let testid = format!("project-coordinator-{pname}");
+                            let title = if opening { "Opening…".to_owned() } else { proj.path.unwrap_or_else(|| pname.clone()) };
+                            view! {
+                                <button
+                                    type="button"
+                                    class="project-pill"
+                                    data-testid=testid
+                                    data-selected=selected.to_string()
+                                    title=title
+                                    on:click=move |_| on_open_coordinator.run(pname_click.clone())
+                                >
+                                    {pname}
+                                </button>
+                            }
                         }).collect_view()}
                     </div>
                 })
@@ -272,6 +372,70 @@ mod tests {
         assert_eq!(
             next_cycle_session(&list, Some("missing")).map(|s| s.id.as_str()),
             Some("a")
+        );
+    }
+
+    #[test]
+    fn standing_coordinator_hidden_for_live_project_and_shown_when_project_archived() {
+        let projects = vec![
+            ProjectView {
+                id: "alpha".into(),
+                name: "alpha".into(),
+                path: Some("/tmp/alpha".into()),
+                archived: false,
+            },
+            ProjectView {
+                id: "beta".into(),
+                name: "beta".into(),
+                path: Some("/tmp/beta".into()),
+                archived: true,
+            },
+        ];
+        let mut coordinators = IndexMap::new();
+        coordinators.insert("alpha".into(), "coord-alpha".into());
+        coordinators.insert("beta".into(), "coord-beta".into());
+
+        let sessions = vec![sess("coord-alpha"), sess("coord-beta"), sess("normal-1")];
+        let apart = HashSet::new();
+        let rolled_up = filter_rolled_up_sessions(&sessions, &projects, &coordinators, &apart);
+        let ids: Vec<&str> = rolled_up.iter().map(|s| s.id.as_str()).collect();
+        // Live project's coordinator is hidden behind its project row; archived project's restored coordinator shows.
+        assert_eq!(ids, vec!["coord-beta", "normal-1"]);
+
+        assert_eq!(
+            project_coordinator_row("alpha", &sessions, &coordinators).map(|s| s.id.as_str()),
+            Some("coord-alpha")
+        );
+    }
+
+    #[test]
+    fn projects_and_coordinators_ready_waits_for_both_for_owner() {
+        assert!(projects_and_coordinators_ready(false, false, false));
+        assert!(!projects_and_coordinators_ready(true, true, false));
+        assert!(!projects_and_coordinators_ready(true, false, true));
+        assert!(projects_and_coordinators_ready(true, true, true));
+    }
+
+    #[test]
+    fn delete_project_summary_excludes_coordinator_and_notes_live_coordinator_archived() {
+        let mut coordinators = IndexMap::new();
+        coordinators.insert("alpha".into(), "coord-alpha".into());
+        let memberships = vec![
+            ("coord-alpha".into(), "alpha".into()),
+            ("s1".into(), "alpha".into()),
+            ("s2".into(), "beta".into()),
+        ];
+        let sessions = vec![sess("coord-alpha"), sess("s1")];
+        assert_eq!(
+            delete_project_summary("alpha", &memberships, &sessions, &coordinators),
+            "1 session moves to No project; its coordinator is archived"
+        );
+
+        let mut archived_coord = sess("coord-alpha");
+        archived_coord.archived = true;
+        assert_eq!(
+            delete_project_summary("alpha", &[], &[archived_coord], &coordinators),
+            "No sessions"
         );
     }
 }

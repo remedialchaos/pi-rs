@@ -10,7 +10,7 @@ pub use extra::*;
 use crate::activity::detail::describe;
 use crate::activity::label::Described;
 use crate::activity::model::{Step, StepStatus, ToolActivityTable, call_status};
-use crate::chord_bridge::{encode_part, encode_string, encode_varint};
+use crate::chord_bridge::{FrameError, GrantedBinding, encode_part, encode_string, encode_varint};
 use crate::cost::AssistantCost;
 use crate::state::attachments::UploadEntry;
 use crate::state::composer_state::{
@@ -47,118 +47,390 @@ pub struct ContractSpec {
     pub version: u64,
     pub fingerprint: u64,
     pub address_kind: ContractAddressKind,
+    pub state: &'static [&'static str],
+    pub methods: &'static [&'static str],
+    pub grantable: &'static [&'static str],
+    pub flags: &'static [&'static str],
 }
+
+impl ContractSpec {
+    /// Resolves a Phase 3 `Bound` frame's `granted` index list into a `GrantedBinding`.
+    pub fn resolve_binding(&self, granted_indexes: &[u64]) -> Result<GrantedBinding, FrameError> {
+        GrantedBinding::resolve(
+            self.state,
+            self.methods,
+            &[],
+            self.grantable,
+            self.flags,
+            granted_indexes,
+        )
+    }
+}
+
+/// Canonical owner grants on `p2.sessions` (`apps/p2/plugins/sessions/contract.ts`).
+pub const SESSIONS_OWNER: &[&str] = &[
+    "sessions",
+    "defaultCwd",
+    "defaultEnv",
+    "operations",
+    "create",
+    "relocate",
+    "rename",
+    "pin",
+    "archive",
+    "restore",
+    "clone",
+    "fork",
+    "dismissOperation",
+];
+
+/// Canonical participant grants on `p2.chat` (`apps/p2/plugins/chat/contract.ts`).
+pub const CHAT_PARTICIPANT: &[&str] = &[
+    "send",
+    "stop",
+    "dequeue",
+    "configure",
+    "compact",
+    "abortCompaction",
+    "reset",
+    "dequeueOwn",
+    "shell",
+    "abortShell",
+];
+
+/// Canonical owner grants on `p2.mcp` (`apps/p2/plugins/mcp/contract.ts`).
+pub const MCP_OWNER: &[&str] = &[
+    "instances",
+    "signIns",
+    "restart",
+    "signIn",
+    "paste",
+    "cancelSignIn",
+    "signOut",
+];
+
+/// Canonical owner grants on `p2.ports` (`apps/p2/plugins/ports/contract.ts`).
+pub const PORTS_OWNER: &[&str] = &["forwards", "radiusOrigin", "add", "remove", "setPublic"];
+
+/// Canonical editing grants on `p2.views` (`apps/p2/plugins/views/contract.ts`).
+pub const VIEWS_EDITING: &[&str] = &[
+    "open",
+    "close",
+    "select",
+    "selectInline",
+    "annotate",
+    "unannotate",
+    "discard",
+];
 
 pub const P2_ACCESS: ContractSpec = ContractSpec {
     name: "p2.access",
-    version: 1,
-    fingerprint: 0x2435548bc2ca4912,
+    version: 2,
+    fingerprint: 0xa2307df2cff28ae5,
     address_kind: ContractAddressKind::Server,
+    state: &["grant"],
+    methods: &[],
+    grantable: &["grant"],
+    flags: &[],
 };
 
 pub const P2_SESSIONS: ContractSpec = ContractSpec {
     name: "p2.sessions",
-    version: 7,
-    fingerprint: 0x1e273ec42b804553,
+    version: 8,
+    fingerprint: 0xeb0831b0d850a741,
     address_kind: ContractAddressKind::Server,
+    state: &[
+        "defaultCwd",
+        "defaultEnv",
+        "operations",
+        "session",
+        "sessions",
+    ],
+    methods: &[
+        "archive",
+        "clone",
+        "configureSelf",
+        "create",
+        "dismissOperation",
+        "fork",
+        "pin",
+        "relocate",
+        "rename",
+        "renameSelf",
+        "restore",
+        "treeSelf",
+    ],
+    grantable: &[
+        "archive",
+        "clone",
+        "configureSelf",
+        "create",
+        "defaultCwd",
+        "defaultEnv",
+        "dismissOperation",
+        "fork",
+        "operations",
+        "pin",
+        "relocate",
+        "rename",
+        "renameSelf",
+        "restore",
+        "session",
+        "sessions",
+        "treeSelf",
+    ],
+    flags: &[],
 };
 
 pub const P2_MODELS: ContractSpec = ContractSpec {
     name: "p2.models",
-    version: 2,
-    fingerprint: 0xb53f30ff1090f182,
+    version: 3,
+    fingerprint: 0xf8879b86d5538099,
     address_kind: ContractAddressKind::Server,
+    state: &[
+        "defaultModel",
+        "enabledModels",
+        "errors",
+        "models",
+        "resources",
+        "scopedModels",
+    ],
+    methods: &["setDefault", "setEnabledModels"],
+    grantable: &[],
+    flags: &[],
 };
 
 pub const P2_SETTINGS: ContractSpec = ContractSpec {
     name: "p2.settings",
-    version: 1,
-    fingerprint: 0x0cf6e665070c59ea,
+    version: 2,
+    fingerprint: 0xcecbe886ad1f911b,
     address_kind: ContractAddressKind::Server,
+    state: &["error", "settings"],
+    methods: &["update"],
+    grantable: &[],
+    flags: &[],
 };
 
 pub const P2_MCP: ContractSpec = ContractSpec {
     name: "p2.mcp",
-    version: 4,
-    fingerprint: 0x736667f26edb49b9,
+    version: 5,
+    fingerprint: 0xf91a68f2acd1acad,
     address_kind: ContractAddressKind::Server,
+    state: &["errors", "instances", "leases", "servers", "signIns"],
+    methods: &[
+        "call",
+        "cancelSignIn",
+        "paste",
+        "restart",
+        "setLocations",
+        "signIn",
+        "signOut",
+    ],
+    grantable: &[
+        "call",
+        "cancelSignIn",
+        "instances",
+        "leases",
+        "paste",
+        "restart",
+        "servers",
+        "setLocations",
+        "signIn",
+        "signIns",
+        "signOut",
+    ],
+    flags: &[],
 };
 
 pub const P2_SHARING: ContractSpec = ContractSpec {
     name: "p2.sharing",
-    version: 1,
-    fingerprint: 0x6a0799ca459aa381,
+    version: 2,
+    fingerprint: 0x9dd53dd9a331b7d8,
     address_kind: ContractAddressKind::Server,
+    state: &["env", "guests", "links", "people", "peopleUrl"],
+    methods: &["link", "remove", "share"],
+    grantable: &[],
+    flags: &[],
+};
+
+pub const P2_SHARE_INVITE: ContractSpec = ContractSpec {
+    name: "p2.share-invite",
+    version: 3,
+    fingerprint: 0x8454e5bfb06d619a,
+    address_kind: ContractAddressKind::Server,
+    state: &["invites"],
+    methods: &["invite"],
+    grantable: &[],
+    flags: &[],
 };
 
 pub const P2_SESSION_STATUS: ContractSpec = ContractSpec {
     name: "p2.session-status",
-    version: 3,
-    fingerprint: 0x16ce3275b261a4dc,
+    version: 4,
+    fingerprint: 0xf373d9df30d789f6,
     address_kind: ContractAddressKind::Server,
+    state: &["statuses"],
+    methods: &["report"],
+    grantable: &["report", "statuses"],
+    flags: &[],
 };
 
 pub const P2_VOICE_SERVICE: ContractSpec = ContractSpec {
     name: "p2.voice-service",
-    version: 2,
-    fingerprint: 0x70b2ca3fc8b19e9e,
+    version: 3,
+    fingerprint: 0x28036134e135849d,
     address_kind: ContractAddressKind::Server,
+    state: &["failure", "voices"],
+    methods: &[],
+    grantable: &[],
+    flags: &[],
 };
 
 pub const P2_CHAT: ContractSpec = ContractSpec {
     name: "p2.chat",
-    version: 6,
-    fingerprint: 0x15b5fd3b4b340eca,
+    version: 7,
+    fingerprint: 0xc9050899f2980c76,
     address_kind: ContractAddressKind::Session,
+    state: &["liveShell", "model", "stats", "view"],
+    methods: &[
+        "abortCompaction",
+        "abortShell",
+        "compact",
+        "configure",
+        "dequeue",
+        "dequeueOwn",
+        "entries",
+        "reset",
+        "send",
+        "shell",
+        "stop",
+    ],
+    grantable: &[
+        "abortCompaction",
+        "abortShell",
+        "compact",
+        "configure",
+        "dequeue",
+        "dequeueOwn",
+        "reset",
+        "send",
+        "shell",
+        "stop",
+    ],
+    flags: &[],
 };
 
 pub const P2_CHAT_COSTS: ContractSpec = ContractSpec {
     name: "p2.chat-costs",
-    version: 1,
-    fingerprint: 0x28d677748ecc338f,
+    version: 2,
+    fingerprint: 0xb1095eca8b462729,
     address_kind: ContractAddressKind::Session,
+    state: &[],
+    methods: &["costs"],
+    grantable: &[],
+    flags: &[],
 };
 
 pub const P2_ARTIFACTS: ContractSpec = ContractSpec {
     name: "p2.artifacts",
-    version: 1,
-    fingerprint: 0xcc0d576c70f3171d,
+    version: 2,
+    fingerprint: 0x2ce60cb05132f525,
     address_kind: ContractAddressKind::Server,
+    state: &["artifacts"],
+    methods: &[
+        "carried",
+        "edit",
+        "errors",
+        "eval",
+        "list",
+        "logs",
+        "newErrors",
+        "read",
+        "readState",
+        "remove",
+        "setState",
+        "write",
+    ],
+    grantable: &[
+        "artifacts",
+        "carried",
+        "edit",
+        "errors",
+        "eval",
+        "list",
+        "logs",
+        "newErrors",
+        "readState",
+        "remove",
+        "setState",
+        "write",
+    ],
+    flags: &[],
 };
 
 pub const P2_TREE: ContractSpec = ContractSpec {
     name: "p2.tree",
-    version: 3,
-    fingerprint: 0xe22b01fefbe3b897,
+    version: 4,
+    fingerprint: 0x2d22621725b019b0,
     address_kind: ContractAddressKind::Session,
+    state: &[],
+    methods: &["branch", "navigate", "rename", "select", "tree"],
+    grantable: &[],
+    flags: &[],
 };
 
 pub const P2_TERMINALS: ContractSpec = ContractSpec {
     name: "p2.terminals",
-    version: 2,
-    fingerprint: 0x90491c5c0969575f,
+    version: 3,
+    fingerprint: 0xbabd92c9e9b34d98,
     address_kind: ContractAddressKind::Server,
+    state: &[],
+    methods: &[
+        "ack",
+        "attach",
+        "channel",
+        "close",
+        "list",
+        "open",
+        "resize",
+        "restartHost",
+        "theme",
+    ],
+    grantable: &[],
+    flags: &[],
 };
 
 pub const P2_VOICE_MODE: ContractSpec = ContractSpec {
     name: "p2.voice-mode",
-    version: 3,
-    fingerprint: 0xa5d7dfc72666a042,
+    version: 4,
+    fingerprint: 0x7613932b28446c2a,
     address_kind: ContractAddressKind::Session,
+    state: &["enabled", "voice"],
+    methods: &["choose", "set"],
+    grantable: &["choose"],
+    flags: &[],
 };
 
 pub const P2_SESSION_FILES: ContractSpec = ContractSpec {
     name: "p2.session-files",
-    version: 1,
-    fingerprint: 0x19375d910d567914,
+    version: 2,
+    fingerprint: 0xab76f11c692d5e09,
     address_kind: ContractAddressKind::Session,
+    state: &[],
+    methods: &["append", "begin", "cancel", "download", "finish", "read"],
+    grantable: &[],
+    flags: &[],
 };
 
 pub const P2_PLUGIN_RELOAD: ContractSpec = ContractSpec {
     name: "p2.plugin-reload",
-    version: 1,
-    fingerprint: 0xea4fb3b08c01ee95,
+    version: 2,
+    fingerprint: 0x08a2ae8243904e9f,
     address_kind: ContractAddressKind::Server,
+    state: &[],
+    methods: &["reload"],
+    grantable: &[],
+    flags: &[],
 };
 
 /// Local worker contract descriptor for `p2.attachments`.
@@ -167,6 +439,10 @@ pub const P2_ATTACHMENTS: ContractSpec = ContractSpec {
     version: 3,
     fingerprint: 0xee56778497e803af,
     address_kind: ContractAddressKind::Server,
+    state: &[],
+    methods: &["resolve"],
+    grantable: &[],
+    flags: &[],
 };
 
 /// All built-in contracts used by the browser host.
@@ -177,6 +453,7 @@ pub const ALL_CONTRACTS: &[ContractSpec] = &[
     P2_SETTINGS,
     P2_MCP,
     P2_SHARING,
+    P2_SHARE_INVITE,
     P2_SESSION_STATUS,
     P2_VOICE_SERVICE,
     P2_CHAT,
@@ -204,6 +481,7 @@ pub const ALL_CONTRACTS: &[ContractSpec] = &[
     P2_FAMILIAR,
     P2_PROMPT_RESOURCES,
     P2_PROJECTS,
+    P2_PROJECT_COORDINATORS,
     P2_SIDEBAR_ROLLUPS,
     P2_SIDEBAR_SETTINGS,
     P2_SEARCH,
@@ -220,8 +498,6 @@ pub fn contract_spec(name: &str) -> Option<&'static ContractSpec> {
 /// Sorted state and method member indexes verified against `p2_contracts/*.json`.
 pub mod indexes {
     pub mod sessions {
-        pub const VARIANT_GUEST: u64 = 0;
-        pub const VARIANT_OWNER: u64 = 1;
         pub const STATE_OWNER_DEFAULT_CWD: u64 = 0;
         pub const STATE_OWNER_DEFAULT_ENV: u64 = 1;
         pub const STATE_OWNER_OPERATIONS: u64 = 2;
@@ -239,7 +515,6 @@ pub mod indexes {
     }
 
     pub mod chat {
-        pub const VARIANT_PARTICIPANT: u64 = 0;
         pub const STATE_LIVE_SHELL: u64 = 0;
         pub const STATE_MODEL: u64 = 1;
         pub const STATE_STATS: u64 = 2;
@@ -291,6 +566,11 @@ pub mod indexes {
         pub const METHOD_SHARE: u64 = 2;
     }
 
+    pub mod share_invite {
+        pub const STATE_INVITES: u64 = 0;
+        pub const METHOD_INVITE: u64 = 0;
+    }
+
     pub mod session_status {
         pub const STATE_STATUSES: u64 = 0;
     }
@@ -338,7 +618,6 @@ pub mod indexes {
     }
 
     pub mod session_files {
-        pub const VARIANT_SERVER: u64 = 0;
         pub const METHOD_APPEND: u64 = 0;
         pub const METHOD_BEGIN: u64 = 1;
         pub const METHOD_CANCEL: u64 = 2;
@@ -445,7 +724,7 @@ pub fn hold_for_contract(
             let sid = session.unwrap_or("");
             (json!({ "session": sid }), json!({ "id": sid }))
         }
-        "p2.sharing" | "p2.artifacts" => {
+        "p2.sharing" | "p2.share-invite" | "p2.artifacts" => {
             let sid = session.unwrap_or("");
             (json!({ "session": sid }), json!({}))
         }
@@ -894,11 +1173,23 @@ pub struct McpInstanceView {
     pub error: Option<String>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct McpServersView {
     pub instances: Vec<McpInstanceView>,
     pub errors: Vec<String>,
     pub sign_ins: Vec<String>,
+    pub can_manage: bool,
+}
+
+impl Default for McpServersView {
+    fn default() -> Self {
+        Self {
+            instances: Vec::new(),
+            errors: Vec::new(),
+            sign_ins: Vec::new(),
+            can_manage: true,
+        }
+    }
 }
 
 pub fn decode_mcp_view(
@@ -937,10 +1228,63 @@ pub fn decode_mcp_view(
         instances,
         errors,
         sign_ins,
+        can_manage: true,
     }
 }
 
-/// Decoded `p2.sharing` view.
+/// Radius short-lived invite duration bounds and presets (upstream `apps/p2/plugins/sharing/durations.ts`).
+pub const MAX_INVITE_SECONDS: u64 = 7 * 24 * 60 * 60;
+pub const DEFAULT_INVITE_SECONDS: u64 = 60 * 60;
+pub const INVITE_DURATIONS: &[(u64, &str)] = &[
+    (15 * 60, "15 minutes"),
+    (60 * 60, "1 hour"),
+    (24 * 60 * 60, "1 day"),
+    (MAX_INVITE_SECONDS, "7 days"),
+];
+
+/// Whether `seconds` falls within `[60, MAX_INVITE_SECONDS]` (`ValidForSchema`).
+pub const fn is_valid_invite_duration(seconds: u64) -> bool {
+    seconds >= 60 && seconds <= MAX_INVITE_SECONDS
+}
+
+/// Formats an invite expiry timestamp (epoch ms) in UTC as `"HH:MM"` when on the same UTC day
+/// as `now_ms`, or `"Weekday, DD Mon HH:MM"` otherwise.
+pub fn format_valid_until_utc(expires_at_ms: u64, now_ms: u64) -> String {
+    const MS_PER_MIN: u64 = 60_000;
+    const MINS_PER_DAY: u64 = 24 * 60;
+    let exp_mins = expires_at_ms / MS_PER_MIN;
+    let now_mins = now_ms / MS_PER_MIN;
+    let exp_day = exp_mins / MINS_PER_DAY;
+    let now_day = now_mins / MINS_PER_DAY;
+    let minute = (exp_mins % 60) as u32;
+    let hour = ((exp_mins / 60) % 24) as u32;
+    if exp_day == now_day && now_ms > 0 {
+        return format!("{hour:02}:{minute:02}");
+    }
+    // 1970-01-01 was a Thursday (index 4 where Sun=0..Sat=6).
+    let weekday_idx = ((exp_day + 4) % 7) as usize;
+    let weekdays = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    let weekday = weekdays[weekday_idx];
+    // Howard Hinnant's civil_from_days (days since 1970-01-01).
+    let z = exp_day as i64 + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month_idx = (if mp < 10 { mp + 3 } else { mp - 9 }) as usize;
+    let months = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let month = months
+        .get(month_idx.saturating_sub(1))
+        .copied()
+        .unwrap_or("Jan");
+    format!("{weekday}, {day} {month} {hour:02}:{minute:02}")
+}
+
+/// Decoded `p2.sharing` + `p2.share-invite` view.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ShareLinkView {
     pub mode: String,
@@ -961,6 +1305,21 @@ pub struct SharingView {
     pub links: Vec<ShareLinkView>,
     pub guests: Vec<ShareGuestView>,
     pub people_url: Option<String>,
+    pub invites_enabled: bool,
+    pub invite_expires_at: HashMap<String, u64>,
+    pub last_copied_url: Option<(String, String)>,
+}
+
+/// Decodes a `p2.share-invite.invite` RPC response (`{ url, expiresAt }`).
+pub fn decode_share_invite_result(val: &Value) -> Option<(String, Option<u64>)> {
+    let url = val["url"].as_str()?.to_owned();
+    let expires_at = val["expiresAt"].as_u64();
+    Some((url, expires_at))
+}
+
+/// Clears any tracked invite expiry for `mode` when a link is reset (`10a1a4d6a`).
+pub fn clear_invite_expiry(view: &mut SharingView, mode: &str) {
+    view.invite_expires_at.remove(mode);
 }
 
 pub fn decode_sharing_view(
@@ -1000,6 +1359,9 @@ pub fn decode_sharing_view(
         links,
         guests,
         people_url,
+        invites_enabled: false,
+        invite_expires_at: HashMap::new(),
+        last_copied_url: None,
     }
 }
 
@@ -1071,11 +1433,23 @@ pub struct ArtifactSummaryView {
     pub version: u64,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ArtifactsView {
     pub items: Vec<ArtifactSummaryView>,
     pub selected_id: Option<String>,
     pub selected_content: Option<String>,
+    pub can_remove: bool,
+}
+
+impl Default for ArtifactsView {
+    fn default() -> Self {
+        Self {
+            items: Vec::new(),
+            selected_id: None,
+            selected_content: None,
+            can_remove: true,
+        }
+    }
 }
 
 pub fn decode_artifacts_view(artifacts_val: Option<&Value>) -> Vec<ArtifactSummaryView> {
@@ -1204,6 +1578,7 @@ pub struct VoiceView {
     pub available_engines: Vec<String>,
     pub failure: Option<String>,
     pub state: VoiceState,
+    pub can_choose: bool,
 }
 
 impl Default for VoiceView {
@@ -1216,6 +1591,7 @@ impl Default for VoiceView {
             available_engines: Vec::new(),
             failure: None,
             state: VoiceState::Idle,
+            can_choose: true,
         }
     }
 }
@@ -1254,6 +1630,7 @@ pub fn decode_voice_view(
         available_engines,
         failure,
         state,
+        can_choose: true,
     }
 }
 
@@ -1890,10 +2267,10 @@ mod tests {
         assert_eq!(&frame[pos..pos + name_len as usize], b"p2.models");
         pos += name_len as usize;
         let (ver, n3) = decode_varint(&frame[pos..]).expect("version");
-        assert_eq!(ver, 2);
+        assert_eq!(ver, 3);
         pos += n3;
         let fp = u64::from_be_bytes(frame[pos..pos + 8].try_into().expect("fp bytes"));
-        assert_eq!(fp, 0xb53f30ff1090f182);
+        assert_eq!(fp, 0xf8879b86d5538099);
         pos += 8;
         let (part_flags, n4) = decode_varint(&frame[pos..]).expect("part_flags");
         let part_len = (part_flags / 2) as usize;
@@ -2192,5 +2569,76 @@ mod tests {
         let (rev, parsed) = decode_plugin_manifest(&manifest).expect("manifest");
         assert_eq!(rev, "rev-4");
         assert_eq!(parsed.len(), 1);
+    }
+
+    #[test]
+    fn all_contracts_resolve_empty_and_full_grants_in_utf16_order() {
+        assert_eq!(ALL_CONTRACTS.len(), 41);
+        for spec in ALL_CONTRACTS {
+            let empty = spec.resolve_binding(&[]).expect("empty grants");
+            for w in empty.state_names().windows(2) {
+                assert!(
+                    crate::chord_bridge::cmp_utf16(w[0], w[1]).is_lt(),
+                    "{}: state not sorted",
+                    spec.name
+                );
+            }
+            for w in empty.method_names().windows(2) {
+                assert!(
+                    crate::chord_bridge::cmp_utf16(w[0], w[1]).is_lt(),
+                    "{}: methods not sorted",
+                    spec.name
+                );
+            }
+            let full_idxs: Vec<u64> =
+                (0..(spec.grantable.len() + spec.flags.len()) as u64).collect();
+            let full = spec.resolve_binding(&full_idxs).expect("full grants");
+            assert_eq!(full.state_names().len(), spec.state.len(), "{}", spec.name);
+            assert_eq!(
+                full.method_names().len(),
+                spec.methods.len(),
+                "{}",
+                spec.name
+            );
+        }
+        assert_eq!(
+            P2_SHARE_INVITE.fingerprint, 0x8454e5bfb06d619a,
+            "p2.share-invite fingerprint"
+        );
+        assert_eq!(
+            P2_PROJECT_COORDINATORS.fingerprint, 0x6d2600426bc82f59,
+            "p2.project-coordinators fingerprint"
+        );
+    }
+
+    #[test]
+    fn radius_invite_durations_formatting_and_reset_clearing() {
+        assert_eq!(DEFAULT_INVITE_SECONDS, 3_600);
+        assert_eq!(MAX_INVITE_SECONDS, 604_800);
+        assert_eq!(INVITE_DURATIONS.len(), 4);
+        assert!(!is_valid_invite_duration(59));
+        assert!(is_valid_invite_duration(60));
+        assert!(is_valid_invite_duration(MAX_INVITE_SECONDS));
+        assert!(!is_valid_invite_duration(MAX_INVITE_SECONDS + 1));
+
+        let same_day = format_valid_until_utc(1_700_050_200_000, 1_700_040_000_000);
+        assert_eq!(same_day, "12:10");
+        let next_day = format_valid_until_utc(1_700_136_600_000, 1_700_040_000_000);
+        assert_eq!(next_day, "Thu, 16 Nov 12:10");
+
+        let (url, exp) = decode_share_invite_result(&json!({
+            "url": "https://radius.example/i/abc",
+            "expiresAt": 1_700_050_200_000u64
+        }))
+        .unwrap();
+        assert_eq!(url, "https://radius.example/i/abc");
+        assert_eq!(exp, Some(1_700_050_200_000));
+
+        let mut sharing = SharingView::default();
+        sharing.invite_expires_at.insert("view".into(), 12345);
+        sharing.invite_expires_at.insert("full".into(), 67890);
+        clear_invite_expiry(&mut sharing, "view");
+        assert!(!sharing.invite_expires_at.contains_key("view"));
+        assert_eq!(sharing.invite_expires_at.get("full"), Some(&67890));
     }
 }

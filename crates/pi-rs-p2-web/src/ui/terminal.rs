@@ -288,7 +288,7 @@ pub fn Voice(
                             on:input=move |ev| custom_voice.set(event_target_value(&ev))
                         />
                         <div class="voice-action-row">
-                            {on_choose_voice.map(|cb| view! {
+                            {v.can_choose.then(|| on_choose_voice.map(|cb| view! {
                                 <button
                                     type="button"
                                     class="button small"
@@ -300,7 +300,7 @@ pub fn Voice(
                                         ));
                                     }
                                 >"Apply Voice"</button>
-                            })}
+                            }))}
                             {on_test_sample.map(|cb| view! {
                                 <button
                                     type="button"
