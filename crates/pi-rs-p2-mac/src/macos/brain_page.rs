@@ -48,6 +48,7 @@ pub(super) struct Page {
     _hooks: Retained<PageHooks>,
     connecting: Cell<bool>,
     loaded: Cell<bool>,
+    handed_off: Cell<bool>,
     fallback: Cell<bool>,
     pub renewal: RefCell<Option<tokio::task::JoinHandle<()>>>,
 }
@@ -115,6 +116,7 @@ impl Page {
             _hooks: hooks,
             connecting: Cell::new(false),
             loaded: Cell::new(false),
+            handed_off: Cell::new(false),
             fallback: Cell::new(false),
             renewal: RefCell::new(None),
         });
@@ -324,7 +326,14 @@ impl Page {
         let Some(url) = url else {
             return WKNavigationActionPolicy::Cancel;
         };
+        // SAFETY: WebKit supplied the retained target frame for this callback.
+        let main_frame = target
+            .as_ref()
+            .is_some_and(|frame| unsafe { frame.isMainFrame() });
         if download {
+            if main_frame {
+                self.handed_off.set(true);
+            }
             return WKNavigationActionPolicy::Download;
         }
         // SAFETY: the retained frame is valid; only the main frame is subject to native link handling.
@@ -346,6 +355,9 @@ impl Page {
             return WKNavigationActionPolicy::Cancel;
         }
         if !self.owns(&url) {
+            if main_frame {
+                self.handed_off.set(true);
+            }
             let _ = open_url(&url);
             return WKNavigationActionPolicy::Cancel;
         }
@@ -458,7 +470,22 @@ define_class!(
             let attachment=unsafe {response.response()}.downcast::<NSHTTPURLResponse>().ok()
                 .and_then(|res| res.valueForHTTPHeaderField(&NSString::from_str("Content-Disposition")))
                 .is_some_and(|h|h.to_string().to_ascii_lowercase().starts_with("attachment"));
-            reply.call((if can_show&&!attachment {WKNavigationResponsePolicy::Allow}else{WKNavigationResponsePolicy::Download},));
+            let policy = if can_show && !attachment {
+                WKNavigationResponsePolicy::Allow
+            } else {
+                // SAFETY: WebKit supplied a live navigation response for this callback.
+                if unsafe { response.isForMainFrame() } && let Some(page) = self.page() {
+                    page.handed_off.set(true);
+                }
+                WKNavigationResponsePolicy::Download
+            };
+            reply.call((policy,));
+        }
+        #[unsafe(method(webView:didStartProvisionalNavigation:))]
+        fn started(&self, _web: &WKWebView, _navigation: Option<&WKNavigation>) {
+            if let Some(page) = self.page() {
+                page.handed_off.set(false);
+            }
         }
         #[unsafe(method(webView:didCommitNavigation:))]
         fn committed(&self,_web:&WKWebView,_navigation:Option<&WKNavigation>) {
@@ -469,8 +496,27 @@ define_class!(
             if let Some(page)=self.page() && let Some(app)=page.app.load() { app.diagnose(&page); }
         }
         #[unsafe(method(webView:didFailProvisionalNavigation:withError:))]
-        fn failed(&self,_web:&WKWebView,_navigation:Option<&WKNavigation>,error:&NSError) {
-            if error.code()!=-999 && let Some(page)=self.page(){page.loaded.set(false);page.status("Cannot reach Pi · Try Again",true);page.status.setToolTip(Some(&error.localizedDescription()));}
+        fn failed(&self, web: &WKWebView, _navigation: Option<&WKNavigation>, error: &NSError) {
+            let Some(page) = self.page() else { return; };
+            if error.code() == -999 {
+                return;
+            }
+            // WebKitErrorFrameLoadInterruptedByPolicyChange also occurs when refreshing a Radius grant.
+            if error.code() == 102 && error.domain().to_string() == "WebKitErrorDomain" {
+                // SAFETY: WebKit supplied the live view during this navigation callback.
+                if page.handed_off.get() && unsafe { web.backForwardList().currentItem() }.is_none() {
+                    if page.app.load().is_some_and(|app| app.close_if_only_page(page.id)) {
+                        return;
+                    }
+                    page.loaded.set(false);
+                    page.status("Opened outside Pi · Try Again", true);
+                    page.status.setToolTip(None);
+                }
+                return;
+            }
+            page.loaded.set(false);
+            page.status("Cannot reach Pi · Try Again", true);
+            page.status.setToolTip(Some(&error.localizedDescription()));
         }
         #[unsafe(method(webViewWebContentProcessDidTerminate:))]
         fn crashed(&self,web:&WKWebView) {

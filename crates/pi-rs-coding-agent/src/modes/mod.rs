@@ -19,7 +19,16 @@ fn termination_signal() -> std::io::Result<impl Future<Output = u8>> {
     })
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn termination_signal() -> std::io::Result<impl Future<Output = u8>> {
+    let mut ctrl_break = tokio::signal::windows::ctrl_break()?;
+    Ok(async move {
+        ctrl_break.recv().await;
+        0
+    })
+}
+
+#[cfg(not(any(unix, windows)))]
 fn termination_signal() -> std::io::Result<impl Future<Output = u8>> {
     Ok(std::future::pending())
 }

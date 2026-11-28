@@ -64,6 +64,10 @@ pub(super) struct TerminalHandle {
 }
 
 impl TerminalHandle {
+    pub(super) fn transport(&self) -> Box<dyn Terminal> {
+        (self.create)()
+    }
+
     pub(super) fn injected(terminal: impl Terminal + 'static) -> Self {
         Self::make(Arc::new(Mutex::new(terminal)))
     }

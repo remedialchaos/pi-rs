@@ -115,7 +115,6 @@ pub fn default_settings() -> Value {
         "quietStartup": false,
         "defaultProjectTrust": "ask",
         "collapseChangelog": false,
-        "enableInstallTelemetry": true,
         "enableAnalytics": false,
         "enableSkillCommands": true,
         "terminal": {

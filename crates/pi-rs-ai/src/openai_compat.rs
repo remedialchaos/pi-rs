@@ -118,7 +118,7 @@ pub fn detect_compat(model: &Model) -> CompletionCompat<'_> {
             } else if together {
                 "together"
             } else if ant {
-                "ant-ling"
+                "deepseek"
             } else if openrouter {
                 "openrouter"
             } else {

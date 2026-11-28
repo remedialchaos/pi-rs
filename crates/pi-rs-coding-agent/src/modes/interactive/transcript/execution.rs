@@ -490,7 +490,12 @@ impl Bash {
             rows.append(&mut display);
         }
         let status = match &self.status {
-            BashStatus::Running => Some(theme.fg("muted", "Running... (esc to cancel)")),
+            BashStatus::Running => {
+                let interrupt = pi_rs_tui::keybindings::get_keybindings()
+                    .get_keys("app.interrupt")
+                    .join("/");
+                Some(theme.fg("muted", &format!("Running... ({interrupt} to cancel)")))
+            }
             BashStatus::Cancelled => Some(theme.fg("warning", "(cancelled)")),
             BashStatus::Complete(Some(code)) if *code != 0 => {
                 Some(theme.fg("error", &format!("(exit {code})")))

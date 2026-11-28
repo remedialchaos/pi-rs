@@ -886,9 +886,7 @@ async fn create_services(
     let mut model_runtime =
         ModelRuntime::create_with_settings(&agent_dir, &runner, &settings, &mut diagnostics)
             .await?;
-    if args.list_models.is_some()
-        && let Some(load_error) = model_runtime.get_error()
-    {
+    if let Some(load_error) = model_runtime.get_error() {
         diagnostics.push(RuntimeDiagnostic::warning(format!(
             "errors loading models.json:\n{load_error}"
         )));
@@ -1005,6 +1003,9 @@ async fn create_services(
     }));
     let websocket_connect_timeout_ms = settings.get_websocket_connect_timeout_ms().ok().flatten();
     let thinking_budgets = settings.get_thinking_budgets();
+    runner
+        .host
+        .bind_image_models(model_runtime.registry().models().clone());
     let model_runtime = Arc::new(model_runtime.with_extensions(runner.clone()));
     let stream_fn = model_runtime.stream();
     let settings_store = Arc::new(Mutex::new(settings));

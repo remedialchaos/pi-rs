@@ -10,7 +10,21 @@ use crate::types::{
     unix_millis,
 };
 
-pub type ImagesOptions = ProviderRequestOptions<ImageModel>;
+#[derive(Clone, Default)]
+pub struct ImagesOptions {
+    pub request: ProviderRequestOptions<ImageModel>,
+    pub aspect_ratio: Option<String>,
+    pub size: Option<String>,
+}
+
+impl From<ProviderRequestOptions<ImageModel>> for ImagesOptions {
+    fn from(request: ProviderRequestOptions<ImageModel>) -> Self {
+        Self {
+            request,
+            ..Self::default()
+        }
+    }
+}
 
 pub async fn generate_images(
     model: &ImageModel,
@@ -29,11 +43,12 @@ pub async fn generate_images(
         timestamp: unix_millis(),
     };
     if let Err(error) = generate(&mut output, model, context, options).await {
-        output.stop_reason = if options.signal.is_cancelled() || matches!(error, Error::Aborted) {
-            StopReason::Aborted
-        } else {
-            StopReason::Error
-        };
+        output.stop_reason =
+            if options.request.signal.is_cancelled() || matches!(error, Error::Aborted) {
+                StopReason::Aborted
+            } else {
+                StopReason::Error
+            };
         output.error_message = Some(error.to_string());
     }
     output
@@ -45,7 +60,8 @@ async fn generate(
     ctx: &ImagesContext,
     options: &ImagesOptions,
 ) -> Result<()> {
-    let api_key = options
+    let request_options = &options.request;
+    let api_key = request_options
         .api_key
         .as_deref()
         .filter(|s| !s.is_empty())
@@ -65,7 +81,20 @@ async fn generate(
     } else {
         &["image"]
     };
-    let body = payload(json!({"model":model.id, "messages":[{"role":"user", "content":content}], "stream":false,"modalities":modalities}), model, options).await?;
+    let mut body = json!({"model":model.id, "messages":[{"role":"user", "content":content}], "stream":false,"modalities":modalities});
+    let mut image_config = serde_json::Map::new();
+    for (key, value) in [
+        ("aspect_ratio", &options.aspect_ratio),
+        ("image_size", &options.size),
+    ] {
+        if let Some(value) = value.as_ref().filter(|value| !value.is_empty()) {
+            image_config.insert(key.to_owned(), json!(value));
+        }
+    }
+    if !image_config.is_empty() {
+        body["image_config"] = Value::Object(image_config);
+    }
+    let body = payload(body, model, request_options).await?;
     let defaults = ProviderHeaders::from([
         ("Authorization".into(), Some(format!("Bearer {api_key}"))),
         ("Content-Type".into(), Some("application/json".into())),
@@ -73,15 +102,15 @@ async fn generate(
     let request = HttpRequest {
         method: Method::POST,
         url: endpoint(&model.base_url, "chat/completions")?,
-        headers: request_headers(&model.base, options, defaults)?,
+        headers: request_headers(&model.base, request_options, defaults)?,
         body: Some(serde_json::to_vec(&body)?),
         error_label: "OpenRouter Images API error".into(),
         force_http1: false,
         default_retries: 0,
         no_retry_statuses: Vec::new(),
     };
-    let response = send(request, model, options).await?;
-    let value = abortable(&options.signal, async {
+    let response = send(request, model, request_options).await?;
+    let value = abortable(&request_options.signal, async {
         Ok(response.json::<Value>().await?)
     })
     .await?;

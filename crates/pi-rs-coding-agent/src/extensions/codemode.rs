@@ -460,12 +460,108 @@ pub fn build_live_sandbox(
         })
     });
 
+    let mut globals = vec![search_tools, describe_tool, list_tools];
+    if let Some(models) = ctx.base.host.image_models() {
+        let models = models.clone();
+        let mut generate = CodemodeTool::new("models.generateImages", move |args, context| {
+            let models = models.clone();
+            async move {
+                let args = args.as_ref().and_then(Value::as_array).ok_or_else(|| {
+                    HostError("models.generateImages() expects model and context arguments".into())
+                })?;
+                let (provider, id) = args
+                    .first()
+                    .and_then(|model| Some((model["provider"].as_str()?, model["id"].as_str()?)))
+                    .ok_or_else(|| {
+                        HostError(
+                            "models.generateImages() expects an image model as its first argument"
+                                .into(),
+                        )
+                    })?;
+                let Some(pi_rs_ai::AnyModel::Image(model)) =
+                    models.get_model_of_type(pi_rs_ai::ModelType::Image, provider, id)
+                else {
+                    return Err(HostError(format!("Unknown image model {provider}/{id}")));
+                };
+                let input = args.get(1).ok_or_else(|| {
+                    HostError(
+                        "models.generateImages() expects an image context as its second argument"
+                            .into(),
+                    )
+                })?;
+                let input: pi_rs_ai::ImagesContext = serde_json::from_value(input.clone())
+                    .map_err(|error| HostError(format!("Invalid image context: {error}")))?;
+                if input.input.is_empty() {
+                    return Err(HostError(
+                        "models.generateImages() expects at least one input item".into(),
+                    ));
+                }
+                let signal = CancellationToken::new();
+                let options = image_options(args.get(2), signal.clone())?;
+                let result = models.generate_images(model, &input, options);
+                tokio::pin!(result);
+                let result = tokio::select! {
+                    biased;
+                    _ = context.signal.cancelled() => {
+                        signal.cancel();
+                        result.await
+                    }
+                    response = &mut result => response,
+                };
+                serde_json::to_value(result)
+                    .map(Some)
+                    .map_err(|error| HostError(error.to_string()))
+            }
+        });
+        generate.spread = true;
+        globals.push(generate);
+    }
     CodemodeSandbox::new(SandboxOptions {
         tools,
-        globals: vec![search_tools, describe_tool, list_tools],
+        globals,
         memory_limit_bytes: Some(CODEMODE_MEMORY_LIMIT_BYTES),
         ..SandboxOptions::default()
     })
+}
+
+fn image_options(
+    value: Option<&Value>,
+    signal: CancellationToken,
+) -> Result<pi_rs_ai::openrouter_images::ImagesOptions, HostError> {
+    let mut options =
+        pi_rs_ai::openrouter_images::ImagesOptions::from(pi_rs_ai::ProviderRequestOptions {
+            signal,
+            ..Default::default()
+        });
+    if let Some(value) = value.filter(|value| !value.is_null()) {
+        let object = value.as_object().ok_or_else(|| {
+            HostError(
+                "models.generateImages() expects an options object as its third argument".into(),
+            )
+        })?;
+        for (key, value) in object {
+            let target = match key.as_str() {
+                "aspectRatio" => &mut options.aspect_ratio,
+                "size" => &mut options.size,
+                _ => {
+                    return Err(HostError(format!(
+                        "models.generateImages() does not accept options.{key}"
+                    )));
+                }
+            };
+            let value = value
+                .as_str()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| {
+                    HostError(format!(
+                        "models.generateImages() options.{key} must be a non-empty string"
+                    ))
+                })?;
+            *target = Some(value.to_owned());
+        }
+    }
+    Ok(options)
 }
 
 pub async fn execute_codemode(

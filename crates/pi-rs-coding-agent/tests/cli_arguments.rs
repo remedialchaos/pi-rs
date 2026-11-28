@@ -508,3 +508,24 @@ async fn project_trust_dialogs_require_interactive_startup_ui() {
         assert_eq!(noninteractive.input("Label".into(), None).await, None);
     }
 }
+
+#[test]
+fn resume_flags_keep_typed_restrictions_in_order_and_omit_secrets() {
+    let parsed = parse(&[
+        "--api-key",
+        "secret",
+        "--no-tools",
+        "-e",
+        "./custom.wasm",
+        "-a",
+        "--models",
+        "a,b",
+        "--",
+        "-nt",
+    ]);
+    assert_eq!(
+        parsed.resume_flags,
+        ["--no-tools", "-e", "./custom.wasm", "-a", "--models", "a,b"]
+    );
+    assert_eq!(parsed.messages, ["-nt"]);
+}

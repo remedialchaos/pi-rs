@@ -286,6 +286,11 @@ impl Editor {
         });
     }
 
+    /// Apply the highlighted completion before the caller submits the editor text.
+    pub fn confirm_autocomplete(&mut self) {
+        self.accept_completion(false);
+    }
+
     pub(super) fn accept_completion(&mut self, via_enter: bool) -> bool {
         let Some(menu) = self.completion.menu.take() else {
             return false;

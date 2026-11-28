@@ -82,6 +82,7 @@ pub struct Args {
     pub file_args: Vec<String>,
     pub unknown_flags: IndexMap<String, FlagValue>,
     pub diagnostics: Vec<Diagnostic>,
+    pub resume_flags: Vec<String>,
 }
 
 impl Args {
@@ -144,6 +145,7 @@ pub fn parse_args(args: &[String]) -> Args {
     let mut args = args.iter().map(String::as_str).peekable();
     while let Some(arg) = args.next() {
         let next = args.peek().copied();
+        let remaining = args.len();
         match arg {
             "--" => {
                 for positional in args {
@@ -305,6 +307,46 @@ pub fn parse_args(args: &[String]) -> Args {
             _ if arg.starts_with('-') => result.diagnostic(Error, format!("Unknown option: {arg}")),
             _ => result.positional(arg),
         }
+        if matches!(
+            arg,
+            "--tools"
+                | "-t"
+                | "--exclude-tools"
+                | "-xt"
+                | "--no-tools"
+                | "-nt"
+                | "--no-builtin-tools"
+                | "-nbt"
+                | "--extension"
+                | "-e"
+                | "--no-extensions"
+                | "-ne"
+                | "--no-mcp"
+                | "--skill"
+                | "--no-skills"
+                | "-ns"
+                | "--prompt-template"
+                | "--no-prompt-templates"
+                | "-np"
+                | "--theme"
+                | "--no-themes"
+                | "--no-context-files"
+                | "-nc"
+                | "--system-prompt"
+                | "--append-system-prompt"
+                | "--approve"
+                | "-a"
+                | "--no-approve"
+                | "-na"
+                | "--models"
+        ) {
+            result.resume_flags.push(arg.to_owned());
+            if args.len() < remaining
+                && let Some(value) = next
+            {
+                result.resume_flags.push(value.to_owned());
+            }
+        }
     }
     result
 }
@@ -378,6 +420,7 @@ Options:
   --session <path|id>            Open a session by file path or full/partial ID
   --session-id <id>              Use the current directory's existing session with the ID, creating it otherwise
   --fork <path|id>               Fork a session by file path or full/partial ID into the current directory
+  --agent-dir <dir>              Directory for agent configuration
   --session-dir <dir>            Directory for session storage and lookup
   --no-session                   Don't save session (ephemeral)
   --name, -n <name>              Set session display name
@@ -535,7 +578,6 @@ Environment Variables:
   PI_PACKAGE_DIR                   - Override package directory (for Nix/Guix store paths)
   PI_OFFLINE                       - Disable startup network operations when set to 1/true/yes
   PI_SELF_UPDATE_COMMAND           - Command pi update runs to update pi itself ({packageName}, {version}, {installSpec})
-  PI_TELEMETRY                     - Override install telemetry when set to 1/true/yes or 0/false/no
   PI_SHARE_VIEWER_URL              - Base URL for /share command (default: https://pi.dev/session/)
 
 Built-in Tool Names:

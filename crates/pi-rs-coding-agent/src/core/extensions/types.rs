@@ -368,6 +368,7 @@ pub struct ExtensionHost {
     bus_unsubscribers: Mutex<Vec<usize>>,
     refresh_tools: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     actions: Mutex<ExtensionHostActions>,
+    image_models: std::sync::OnceLock<pi_rs_ai::Models>,
     pub event_bus: Arc<EventBus>,
 }
 
@@ -389,8 +390,17 @@ impl ExtensionHost {
             bus_unsubscribers: Mutex::new(Vec::new()),
             refresh_tools: Mutex::new(None),
             actions: Mutex::new(ExtensionHostActions::default()),
+            image_models: std::sync::OnceLock::new(),
             event_bus,
         }
+    }
+
+    pub(crate) fn bind_image_models(&self, models: pi_rs_ai::Models) {
+        let _ = self.image_models.set(models);
+    }
+
+    pub(crate) fn image_models(&self) -> Option<&pi_rs_ai::Models> {
+        self.image_models.get()
     }
 
     pub fn phase(&self) -> LoadPhase {

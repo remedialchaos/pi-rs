@@ -346,3 +346,35 @@ async fn live_rpc_replies_without_eof_and_keeps_processing_after_errors() -> Tes
     );
     Ok(())
 }
+
+#[test]
+fn agent_dir_selects_the_profile_and_models_errors_reach_each_headless_mode() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let profile = root.path().join("chosen profile");
+    std::fs::create_dir(&profile)?;
+    std::fs::write(profile.join("models.json"), "{")?;
+
+    for args in [
+        &["--list-models"][..],
+        &["--print", "--no-session"][..],
+        &["--mode", "json", "--no-session"][..],
+        &["--mode", "rpc", "--no-session"][..],
+    ] {
+        let output = pi(root.path())
+            .args(["--agent-dir", "unused", "--agent-dir", "chosen profile"])
+            .args(args)
+            .env("OPENAI_API_KEY", "offline-fixture")
+            .output()?;
+        let stderr = String::from_utf8(output.stderr)?;
+        assert!(
+            stderr.contains("Failed to parse models.json"),
+            "{args:?}: {stderr}"
+        );
+        assert!(
+            stderr.contains(profile.to_str().ok_or("invalid profile path")?),
+            "{stderr}"
+        );
+    }
+    assert!(!root.path().join("unused").exists());
+    Ok(())
+}

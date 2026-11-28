@@ -172,13 +172,23 @@ impl SettingsList {
 
     fn hint(&self, width: usize, lines: &mut Vec<String>) {
         lines.push(String::new());
-        let text = if self.search.is_some() {
-            "  Type to search · Enter/Space to change · Esc to cancel"
+        let keys = get_keybindings();
+        let mut confirm = keys.get_keys("tui.select.confirm").to_vec();
+        if !confirm.iter().any(|key| key == "space") {
+            confirm.push("space".into());
+        }
+        let cancel = keys.get_keys("tui.select.cancel").join("/");
+        let search = if self.search.is_some() {
+            "Type to search · "
         } else {
-            "  Enter/Space to change · Esc to cancel"
+            ""
         };
+        let text = format!(
+            "  {search}{} to change · {cancel} to cancel",
+            confirm.join("/")
+        );
         lines.push(truncate_with_ellipsis(
-            &(self.theme.hint)(text),
+            &(self.theme.hint)(&text),
             width,
             "…",
             false,

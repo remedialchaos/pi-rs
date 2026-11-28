@@ -31,6 +31,7 @@ use crate::{
 };
 
 mod frontend;
+mod program_resume;
 use controller::{Bound, Controller, Transition};
 use frontend::Frontend;
 use screen::TerminalHandle;
@@ -48,6 +49,8 @@ pub struct InteractiveOptions {
     pub startup_benchmark: bool,
     pub migrated_auth_providers: Vec<String>,
     pub unnotified_crash: Option<CrashRecord>,
+    pub program_resume_token: Option<String>,
+    pub program_resume_flags: Vec<String>,
 }
 
 type Work = FuturesUnordered<LocalBoxFuture<'static, ()>>;
@@ -120,10 +123,18 @@ async fn drive(
     let (send, mut receive) = mpsc::unbounded_channel();
     let initial = std::mem::take(&mut options.initial);
     let messages = std::mem::take(&mut options.messages);
+    let mut resume = options
+        .program_resume_token
+        .take()
+        .map(program_resume::Reporter::new);
     let options = Rc::new(options);
     let controller = Controller::new(runtime, send.clone());
     let bound = controller.active();
+    let mut resume_terminal = resume.as_ref().map(|_| terminal.transport());
     let mut ui = Frontend::new(terminal, options.clone(), bound.clone(), send)?;
+    if let (Some(resume), Some(terminal)) = (&mut resume, &mut resume_terminal) {
+        resume.report(&bound, &options, terminal.as_mut(), false);
+    }
     let mut work = Work::new();
     bound.refresh_catalog(
         &work,
@@ -166,8 +177,18 @@ async fn drive(
             }
             _ = work.next(), if !work.is_empty() => {}
             Some(event) = receive.recv() => {
-                if matches!(event, UiEvent::Quit) { break Ok(0); }
+                if matches!(event, UiEvent::Quit) {
+                    if let (Some(resume), Some(terminal)) = (&mut resume, &mut resume_terminal) {
+                        resume.clear(terminal.as_mut());
+                    }
+                    break Ok(0);
+                }
+                let suspended = matches!(event, UiEvent::Suspend);
+                let report = suspended || matches!(event, UiEvent::Bound(..) | UiEvent::Session(..) | UiEvent::Restore(..) | UiEvent::BashEnd(..));
                 if let Err(error) = ui.dispatch(event, &controller, &work) { ui.notice(error, "error"); }
+                if report && let (Some(resume), Some(terminal)) = (&mut resume, &mut resume_terminal) {
+                    resume.report(&controller.active(), &options, terminal.as_mut(), suspended);
+                }
             }
         }
     };

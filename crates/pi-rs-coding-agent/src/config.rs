@@ -60,7 +60,7 @@ fn strip_bom(content: &str) -> &str {
 
 /// `dirs::home_dir` equivalent without the `dirs` dependency: `HOME`, then
 /// `USERPROFILE` on Windows hosts, then an error.
-fn home_dir() -> Result<PathBuf, String> {
+pub(crate) fn home_dir() -> Result<PathBuf, String> {
     for key in ["HOME", "USERPROFILE"] {
         if let Ok(value) = std::env::var(key)
             && !value.is_empty()

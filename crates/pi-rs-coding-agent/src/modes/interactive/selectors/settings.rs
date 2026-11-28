@@ -200,13 +200,6 @@ const FIELDS: &[Field] = &[
         Values::Quiet
     ),
     field!(
-        "install-telemetry",
-        "Install telemetry",
-        "Send an anonymous version/update ping after changelog-detected updates",
-        ["enableInstallTelemetry"],
-        Values::Bools
-    ),
-    field!(
         "default-project-trust",
         "Default project trust",
         "Fallback when no extension or saved decision decides trust",

@@ -699,6 +699,22 @@ impl AppDelegate {
         native.makeKeyAndOrderFront(None);
         app.activate();
     }
+    pub(super) fn close_if_only_page(&self, page_id: u64) -> bool {
+        let Some(window) = self.ivars().try_borrow().ok().and_then(|ui| {
+            ui.windows
+                .iter()
+                .find(|window| window.pages().count() == 1 && window.page(page_id).is_some())
+                .map(|window| window.native.clone())
+        }) else {
+            return false;
+        };
+        // Closing after the WebKit delegate returns keeps the page alive during the callback.
+        let tick = RcBlock::new(move |_: NonNull<NSTimer>| window.close());
+        // SAFETY: called from a WebKit callback on the main thread. The timer retains the block.
+        unsafe { NSTimer::scheduledTimerWithTimeInterval_repeats_block(0.0, false, &tick) };
+        true
+    }
+
     pub(super) fn close_window(&self, id: u64) {
         let Ok(mut ui) = self.ivars().try_borrow_mut() else {
             return;

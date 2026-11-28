@@ -716,6 +716,7 @@ pub(super) fn key(
         Key::MessageCopy => copy(ui)?,
         Key::MessageFollowUp => {
             let mut editor = ui.editor.borrow_mut();
+            editor.editor.confirm_autocomplete();
             let text = editor.editor.expanded_text().into_owned();
             editor.editor.set_text("");
             drop(editor);
@@ -1216,7 +1217,8 @@ fn show_hotkeys(ui: &mut Frontend) {
 | Key | Action |\n\
 |-----|--------|\n\
 | `{}` | Path completion / accept autocomplete |\n\
-| `{}` | Cancel autocomplete / abort streaming |\n\
+| `{}` | Cancel autocomplete |\n\
+| `{}` | Abort streaming or cancel a bash command |\n\
 | `{}` | Clear editor (first) / exit (second) |\n\
 | `{}` | Exit (when editor is empty) |\n\
 | `{}` | Suspend to background |\n\
@@ -1255,6 +1257,7 @@ fn show_hotkeys(ui: &mut Frontend) {
         tui_disp("tui.editor.yankPop", "alt+y"),
         tui_disp("tui.editor.undo", "ctrl+-"),
         tui_disp("tui.input.tab", "tab"),
+        tui_disp("tui.select.cancel", "escape/ctrl+c"),
         app_disp("app.interrupt", "escape"),
         app_disp("app.clear", "ctrl+c"),
         app_disp("app.exit", "ctrl+d"),
@@ -1660,7 +1663,12 @@ fn copy(ui: &mut Frontend) -> Result<(), String> {
 
 fn bash(ui: &mut Frontend, command: &str, exclude: bool, work: &Work) -> Result<(), String> {
     if ui.bash.is_some() {
-        return Err("A bash command is already running. Press Esc to cancel it first.".into());
+        let interrupt = pi_rs_tui::keybindings::get_keybindings()
+            .get_keys("app.interrupt")
+            .join("/");
+        return Err(format!(
+            "A bash command is already running. Press {interrupt} to cancel it first."
+        ));
     }
     ui.editor
         .borrow_mut()

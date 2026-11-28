@@ -890,3 +890,109 @@ async fn mistral_finish_reason_error_is_retryable_without_server_error_suffix() 
     assert!(pi_rs_ai::is_retryable_assistant_error(&res));
     Ok(())
 }
+
+#[tokio::test]
+async fn copilot_replays_latest_opaque_reasoning_and_omits_missing_text() -> TestResult {
+    for (deltas, text) in [
+        (
+            vec![
+                json!({"reasoning_text":"first"}),
+                json!({"reasoning_opaque":"old"}),
+                json!({"reasoning_text":" second"}),
+                json!({"reasoning_opaque":"new"}),
+            ],
+            Some("first second"),
+        ),
+        (vec![json!({"reasoning_opaque":"new"})], None),
+    ] {
+        let mut frames = deltas
+            .into_iter()
+            .map(|delta| json!({"choices":[{"delta":delta}]}))
+            .collect::<Vec<_>>();
+        frames.push(json!({"choices":[{"delta":{},"finish_reason":"stop"}]}));
+        let server = Server::start(vec![
+            sse(&frames, "\n"),
+            sse(
+                &[json!({"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]})],
+                "\n",
+            ),
+        ])
+        .await?;
+        let model = model(
+            Api::OpenAiCompletions,
+            "github-copilot",
+            "fixture",
+            &server.url,
+        )?;
+        let mut input = context()?;
+        let response = openai_completions::stream(
+            model.clone(),
+            normalize_context(input.clone()),
+            stream_options()?,
+        )
+        .result()
+        .await?;
+        input
+            .messages
+            .push(pi_rs_ai::Message::Assistant(response.as_ref().clone()));
+        openai_completions::stream(model, normalize_context(input), stream_options()?)
+            .result()
+            .await?;
+        let requests = server.drain()?;
+        let wire = requests.get(1).ok_or("missing replay request")?.json()?;
+        let assistant = wire["messages"]
+            .as_array()
+            .and_then(|messages| {
+                messages
+                    .iter()
+                    .find(|message| message["role"] == "assistant")
+            })
+            .ok_or("missing assistant reasoning replay")?;
+        assert_eq!(assistant["reasoning_opaque"], "new");
+        assert_eq!(assistant["reasoning_text"].as_str(), text);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn bedrock_kimi_drops_replayed_reasoning_and_sends_mapped_off() -> TestResult {
+    let server = Server::start(vec![eventstream(bedrock_events()?)]).await?;
+    let mut model = pi_rs_ai::catalog::Catalog::embedded()?
+        .get_model("amazon-bedrock", "us.moonshotai.kimi-k3.1")
+        .ok_or("missing Bedrock Kimi catalog entry")?
+        .clone();
+    model.base_url = server.url.clone();
+    let mut history = pi_rs_ai::AssistantMessage::pending(&model);
+    history.stop_reason = StopReason::ToolUse;
+    history.content = serde_json::from_value(json!([
+        {"type":"thinking", "thinking":"private"},
+        {"type":"thinking", "thinking":"", "redacted":true, "thinkingSignature":"AQIDBA=="},
+        {"type":"toolCall", "id":"call", "name":"read", "arguments":{}}
+    ]))?;
+    let mut context = context()?;
+    context.messages.push(pi_rs_ai::Message::Assistant(history));
+    let mut opts = stream_options()?;
+    opts.request
+        .env
+        .insert("AWS_REGION".into(), "us-east-1".into());
+    bedrock::stream(model, normalize_context(context), opts)
+        .result()
+        .await?;
+    let requests = server.drain()?;
+    let wire = requests.first().ok_or("missing Bedrock request")?.json()?;
+    assert_eq!(
+        wire["additionalModelRequestFields"]["reasoning_effort"],
+        "none"
+    );
+    let assistant = wire["messages"]
+        .as_array()
+        .and_then(|messages| {
+            messages
+                .iter()
+                .find(|message| message["role"] == "assistant")
+        })
+        .ok_or("missing Bedrock tool use")?;
+    assert!(assistant["content"][0].get("toolUse").is_some());
+    assert_eq!(assistant["content"].as_array().map(Vec::len), Some(1));
+    Ok(())
+}

@@ -1,6 +1,8 @@
 //! Native `pi` entry point.
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
+
+mod startup_environment;
 
 use std::{
     io::{self, IsTerminal, Write},
@@ -44,11 +46,18 @@ use pi_rs_coding_agent::{
 use tokio::io::AsyncReadExt;
 
 fn main() -> ExitCode {
-    setup::setup_cli();
     let args = std::env::args_os()
         .skip(1)
         .map(|arg| arg.to_string_lossy().into_owned())
         .collect::<Vec<_>>();
+    let (args, token) = match startup_environment::prepare(args) {
+        Ok(startup) => startup,
+        Err(error) => {
+            eprintln!("Error: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    setup::setup_cli();
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -59,7 +68,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let result = runtime.block_on(run(&args));
+    let result = runtime.block_on(run(&args, token));
     // Tokio stdin waits in a blocking read. A signal or RPC shutdown can end pi
     // before the client closes stdin, so do not wait for that read on exit.
     runtime.shutdown_background();
@@ -72,7 +81,7 @@ fn main() -> ExitCode {
     }
 }
 
-async fn run(argv: &[String]) -> Result<u8, String> {
+async fn run(argv: &[String], program_resume_token: Option<String>) -> Result<u8, String> {
     let cwd = std::env::current_dir().map_err(|error| match error.kind() {
         io::ErrorKind::NotFound => "The current working directory no longer exists. Change to an existing directory and try again.".to_owned(),
         _ => error.to_string(),
@@ -346,6 +355,8 @@ async fn run(argv: &[String]) -> Result<u8, String> {
                     startup_benchmark,
                     migrated_auth_providers: migration_result.migrated_auth_providers,
                     unnotified_crash,
+                    program_resume_token,
+                    program_resume_flags: args.resume_flags.clone(),
                 },
             )
             .await

@@ -822,7 +822,10 @@ impl ConfigPicker {
         } else {
             "toggle"
         };
-        self.picker.hint = format!("Space/Enter {action}{switch} · Esc close");
+        let keys = pi_rs_tui::keybindings::get_keybindings();
+        let confirm = keys.get_keys("tui.select.confirm").join("/");
+        let cancel = keys.get_keys("tui.select.cancel").join("/");
+        self.picker.hint = format!("space/{confirm} {action}{switch} · {cancel} close");
         let mut rows = vec![String::new(); self.state.resources.len()];
         let mut included = Vec::new();
         for (index, resource) in self.state.resources.iter().enumerate() {

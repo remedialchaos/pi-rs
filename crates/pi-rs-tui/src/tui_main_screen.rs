@@ -387,8 +387,8 @@ impl TuiMainScreen {
             let mut i = first;
             while i <= render_end {
                 let rows = reserved_rows(&lines, i, render_end);
-                let screen_row = i - top - scroll;
-                if rows > 1 && screen_row + rows > height {
+                // Reserving rows at the bottom scrolls just like appending text.
+                if rows > height {
                     self.full_redraw(lines, cursor, width, height, true);
                     return Ok(());
                 }

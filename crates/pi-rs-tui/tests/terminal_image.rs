@@ -104,3 +104,14 @@ fn hyperlink_skips_osc8_above_8192_characters() {
     assert_eq!(over_limit.encode_utf16().count(), 8193);
     assert_eq!(hyperlink("link", &over_limit), "link");
 }
+
+#[test]
+fn kitty_allocated_ids_fit_konsole_signed_integer_parser() {
+    for _ in 0..128 {
+        let id = pi_rs_tui::allocate_image_id();
+        assert!(
+            (1..=i32::MAX as u32).contains(&id),
+            "Kitty ID {id} overflows Konsole"
+        );
+    }
+}

@@ -317,7 +317,8 @@ pub fn strip_image_sequences(line: &str) -> Cow<'_, str> {
 }
 
 pub fn allocate_image_id() -> u32 {
-    (RandomState::new().hash_one(()) % u64::from(u32::MAX - 1)) as u32 + 1
+    // Konsole parses Kitty graphics IDs as signed 32-bit integers.
+    (RandomState::new().hash_one(()) % i32::MAX as u64) as u32 + 1
 }
 
 #[derive(Clone, Copy, Debug, Default)]

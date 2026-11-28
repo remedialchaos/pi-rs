@@ -255,6 +255,12 @@ fn messages(
     point: Option<&Value>,
     claude: bool,
 ) -> Result<Vec<Value>> {
+    let replay_reasoning = model
+        .compat
+        .as_ref()
+        .and_then(|compat| compat.get("supportsReasoningReplay"))
+        .and_then(Value::as_bool)
+        != Some(false);
     let mut messages = messages;
     if matches!(messages.first(), Some(Message::System(_))) {
         messages.remove(0);
@@ -279,6 +285,7 @@ fn messages(
                 for block in a.content {
                     match block {
                         AssistantContent::Text(t) => content.extend(nonblank(&t.text)),
+                        AssistantContent::Thinking(_) if !replay_reasoning => {}
                         AssistantContent::Thinking(t) if t.redacted == Some(true) => {
                             if let Some(replay) = t
                                 .thinking_signature
@@ -371,22 +378,27 @@ fn additional(
     names: &[String],
     claude: bool,
 ) -> Option<Value> {
-    let level = opts
-        .reasoning
-        .filter(|l| *l != ThinkingLevel::Off && model.reasoning)?;
+    if !model.reasoning {
+        return None;
+    }
+    let level = opts.reasoning.unwrap_or(ThinkingLevel::Off);
     let mapped = model
         .thinking_level_map
         .as_ref()
         .and_then(|m| m.get(&level))
         .and_then(Option::as_deref);
+    let gpt = matches(names, &["gpt-"]);
+    if !claude && !gpt {
+        return mapped.map(|effort| json!({"reasoning_effort":effort}));
+    }
+    if level == ThinkingLevel::Off {
+        return None;
+    }
     if !claude {
         if matches(names, &["gpt-oss"]) {
             return Some(json!({"reasoning_effort":effort(budget_level(level))}));
         }
-        if matches(names, &["gpt-"]) {
-            return Some(json!({"reasoning":{"effort":mapped.unwrap_or_else(||effort(level))}}));
-        }
-        return None;
+        return Some(json!({"reasoning":{"effort":mapped.unwrap_or_else(||effort(level))}}));
     }
     let gov = configured_region(opts)
         .is_some_and(|s| s.to_ascii_lowercase().starts_with("us-gov-"))

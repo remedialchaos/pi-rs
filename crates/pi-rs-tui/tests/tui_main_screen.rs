@@ -260,3 +260,71 @@ fn reports_width_error_and_stops_terminal_when_crash_dump_cannot_be_written() ->
     assert_eq!(writable_stops.load(Ordering::SeqCst), 1);
     Ok(())
 }
+
+#[test]
+fn kitty_append_reserves_rows_without_erasing_scrollback() -> io::Result<()> {
+    struct Capture(Arc<Mutex<String>>);
+    impl Terminal for Capture {
+        fn width(&self) -> usize {
+            20
+        }
+        fn height(&self) -> usize {
+            4
+        }
+        fn is_tty(&self) -> bool {
+            true
+        }
+        fn read_available(&mut self) -> Vec<u8> {
+            Vec::new()
+        }
+        fn write(&mut self, data: &str) {
+            self.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push_str(data);
+        }
+    }
+    let output = Arc::new(Mutex::new(String::new()));
+    let mut tui = TuiMainScreen::new(Capture(output.clone()), true, None);
+    let lines = Rc::new(RefCell::new(TextLines(vec![
+        "a".into(),
+        "b".into(),
+        "c".into(),
+    ])));
+    tui.base
+        .content
+        .add_child(ComponentRef::from_shared(lines.clone()));
+    tui.render_now(false)?;
+    output
+        .lock()
+        .map_err(|_| io::Error::other("output lock poisoned"))?
+        .clear();
+    let image = "\x1b_Ga=T,i=8,r=3,c=3;YQ==\x1b\\";
+    lines
+        .borrow_mut()
+        .0
+        .extend([image.into(), String::new(), String::new()]);
+    tui.render_now(false)?;
+    let frame = std::mem::take(
+        &mut *output
+            .lock()
+            .map_err(|_| io::Error::other("output lock poisoned"))?,
+    );
+    assert!(
+        !frame.contains("\x1b[2J") && !frame.contains("\x1b[3J"),
+        "{frame:?}"
+    );
+    assert!(
+        frame.contains(&format!("\r\n\x1b[2K\r\n\x1b[2K\x1b[2A{image}")),
+        "{frame:?}"
+    );
+    lines.borrow_mut().0.push("after".into());
+    tui.render_now(false)?;
+    let next = std::mem::take(
+        &mut *output
+            .lock()
+            .map_err(|_| io::Error::other("output lock poisoned"))?,
+    );
+    assert!(next.contains("after") && !next.contains("\x1b[3J"));
+    Ok(())
+}

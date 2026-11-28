@@ -16,6 +16,7 @@ pub mod layout;
 pub mod layout_node;
 pub mod native_platform;
 pub mod oklab;
+pub mod program_resume;
 pub mod program_status;
 pub mod stdin_buffer;
 pub mod terminal;
@@ -75,6 +76,7 @@ pub use keys::{
 pub use latex::{RenderLatexOptions, render_latex};
 pub use native_platform::{NativeClipboard, get_native_clipboard};
 pub use oklab::oklab_to_okhsl_lightness;
+pub use program_resume::{format_program_resume, format_program_resume_clear};
 pub use program_status::{
     ProgramStatus, ProgramStatusKind, ProgramStatusState, format_program_status,
 };

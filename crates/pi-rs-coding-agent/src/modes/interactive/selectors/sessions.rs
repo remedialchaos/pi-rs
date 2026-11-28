@@ -534,14 +534,26 @@ impl SessionPicker {
             "Resume Session (Current Folder)"
         }
         .into();
-        self.picker.hint = format!(
-            "Tab scope · Ctrl+S sort · Ctrl+N named · Ctrl+D delete · Ctrl+P path{} · Esc cancel",
-            if self.rename.is_some() {
-                " · Ctrl+R rename"
-            } else {
-                ""
-            }
-        );
+        let keys = get_keybindings();
+        let mut actions = vec![
+            ("tui.input.tab", "scope"),
+            ("app.session.toggleSort", "sort"),
+            ("app.session.toggleNamedFilter", "named"),
+            ("app.session.delete", "delete"),
+            ("app.session.togglePath", "path"),
+        ];
+        if self.rename.is_some() {
+            actions.push(("app.session.rename", "rename"));
+        }
+        actions.push(("tui.select.cancel", "cancel"));
+        self.picker.hint = actions
+            .into_iter()
+            .filter_map(|(id, action)| {
+                let bound = keys.get_keys(id);
+                (!bound.is_empty()).then(|| format!("{} {action}", bound.join("/")))
+            })
+            .collect::<Vec<_>>()
+            .join(" · ");
         self.update_status();
     }
 
@@ -570,9 +582,12 @@ impl SessionPicker {
             self.picker.description.push_str(status);
         }
         if self.deletion.is_some() {
-            self.picker
-                .description
-                .push_str("\nDelete selected session? Enter confirm · Esc cancel");
+            let keys = get_keybindings();
+            let confirm = keys.get_keys("tui.select.confirm").join("/");
+            let cancel = keys.get_keys("tui.select.cancel").join("/");
+            self.picker.description.push_str(&format!(
+                "\nDelete selected session? {confirm} confirm · {cancel} cancel"
+            ));
         }
     }
 

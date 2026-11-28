@@ -172,6 +172,30 @@ fn assistant_wire(
     fields: &HashMap<String, String>,
 ) -> Result<Option<Value>> {
     let details = reasoning_details(&a);
+    let opaque = if details.is_none() {
+        a.content.iter().rev().find_map(|block| {
+            let AssistantContent::Thinking(block) = block else {
+                return None;
+            };
+            let signature = block.thinking_signature.as_deref()?;
+            if !signature.starts_with('{') {
+                return None;
+            }
+            let value: Value = serde_json::from_str(signature).ok()?;
+            value["reasoning_opaque"]
+                .as_str()
+                .filter(|value| !value.is_empty())?;
+            if value
+                .get("field")
+                .is_some_and(|field| !field.as_str().is_some_and(reasoning_field))
+            {
+                return None;
+            }
+            Some(value)
+        })
+    } else {
+        None
+    };
     let mut text = String::new();
     let mut raw_thinking = String::new();
     let mut calls = Vec::new();
@@ -228,7 +252,14 @@ fn assistant_wire(
         if !text.is_empty() {
             response["content"] = Value::String(text);
         }
-        if details.is_none()
+        if let Some(opaque) = &opaque {
+            if let Some(field) = opaque["field"]
+                .as_str()
+                .filter(|_| !raw_thinking.is_empty())
+            {
+                response[field] = Value::String(raw_thinking);
+            }
+        } else if details.is_none()
             && !raw_thinking.is_empty()
             && let Some(mut sig) = signature.filter(|s| reasoning_field(s))
         {
@@ -241,6 +272,9 @@ fn assistant_wire(
     if let Some(details) = details {
         response["reasoning_details"] = details;
     }
+    if let Some(opaque) = opaque {
+        response["reasoning_opaque"] = opaque["reasoning_opaque"].clone();
+    }
     if compat.assistant_reasoning_content
         && model.reasoning
         && response.get("reasoning_content").is_none()
@@ -250,6 +284,7 @@ fn assistant_wire(
     if calls.is_empty()
         && response["content"].as_str().is_none_or(str::is_empty)
         && !response["content"].is_array()
+        && response.get("reasoning_opaque").is_none()
     {
         return Ok(None);
     }
@@ -807,6 +842,8 @@ async fn consume(
     let mut text_index = None;
     let mut thinking_index = None;
     let mut details = Vec::new();
+    let mut reasoning_field = None;
+    let mut opaque = None;
     let mut finish = None;
     let is_openrouter = model.provider == "openrouter" || model.base_url.contains("openrouter.ai");
     let mut native_finish_reason: Option<String> = None;
@@ -883,19 +920,26 @@ async fn consume(
                     .map(|s| (name, s))
             })
         {
+            let field = if model.provider == "opencode-go" && field == "reasoning" {
+                "reasoning_content"
+            } else {
+                field
+            };
+            reasoning_field = Some(field);
             let index = *thinking_index.get_or_insert_with(|| {
                 state.thinking_start(ThinkingContent {
-                    thinking_signature: Some(
-                        if model.provider == "opencode-go" && field == "reasoning" {
-                            "reasoning_content".into()
-                        } else {
-                            field.into()
-                        },
-                    ),
+                    thinking_signature: Some(field.to_owned()),
                     ..ThinkingContent::default()
                 })
             });
             state.delta(index, content.to_owned())?;
+        }
+        if let Some(value) = delta["reasoning_opaque"]
+            .as_str()
+            .filter(|value| !value.is_empty())
+        {
+            thinking_index.get_or_insert_with(|| state.thinking_start(ThinkingContent::default()));
+            opaque = Some(value.to_owned());
         }
         if let Some(parts) = delta["reasoning_details"].as_array() {
             for part in parts.iter().filter(|p| valid_detail(p)) {
@@ -978,9 +1022,21 @@ async fn consume(
             }
         }
     }
-    if let Some(index) = thinking_index.filter(|_| !details.is_empty()) {
-        let details = serde_json::to_string(&details)?;
-        state.thinking_update(index, |t| t.thinking_signature = Some(details));
+    if let Some(index) = thinking_index {
+        let signature = if !details.is_empty() {
+            Some(serde_json::to_string(&details)?)
+        } else if let Some(opaque) = opaque {
+            let mut signature = json!({"reasoning_opaque": opaque});
+            if let Some(field) = reasoning_field {
+                signature["field"] = json!(field);
+            }
+            Some(signature.to_string())
+        } else {
+            None
+        };
+        if signature.is_some() {
+            state.thinking_update(index, |t| t.thinking_signature = signature);
+        }
     }
     for (index, mut x) in custom {
         state.delta(index, x.input.close(&x.field, None)?)?;

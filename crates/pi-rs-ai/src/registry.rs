@@ -863,8 +863,9 @@ impl Models {
         &self,
         mut model: ImageModel,
         context: &ImagesContext,
-        mut opts: ImagesOptions,
+        opts: impl Into<ImagesOptions>,
     ) -> AssistantImages {
+        let mut opts = opts.into();
         let failed = |model: &ImageModel, e: Error, signal: &CancellationToken| AssistantImages {
             api: model.api.clone(),
             provider: model.provider.clone(),
@@ -886,7 +887,8 @@ impl Models {
             if p.images.is_none() && !p.image_apis.contains(&model.api) {
                 return Err(unsupported(p, "image generation"));
             }
-            self.apply(p, &mut model.base, &mut opts, None).await?;
+            self.apply(p, &mut model.base, &mut opts.request, None)
+                .await?;
             if let Some(generate) = &p.images {
                 return Ok(generate(&model, context, &opts).await);
             }
@@ -898,7 +900,7 @@ impl Models {
             }
         }
         .await;
-        result.unwrap_or_else(|e| failed(&model, e, &opts.signal))
+        result.unwrap_or_else(|e| failed(&model, e, &opts.request.signal))
     }
     pub async fn classify(
         &self,

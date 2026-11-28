@@ -125,12 +125,15 @@ impl Component for InputDialog {
         } else {
             out.extend(self.input.render(width));
         }
+        let keys = get_keybindings();
+        let confirm = keys.get_keys("tui.select.confirm").join("/");
+        let cancel = keys.get_keys("tui.select.cancel").join("/");
         append_text(
             &mut out,
             width,
             &self.theme,
             "dim",
-            "Enter submit · Esc cancel",
+            &format!("{confirm} submit · {cancel} cancel"),
         );
         out.push(self.theme.fg("border", &"─".repeat(width)));
         out

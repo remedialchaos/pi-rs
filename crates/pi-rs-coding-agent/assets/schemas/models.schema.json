@@ -991,6 +991,11 @@
           "description": "Whether system messages can introduce additional tools mid-conversation. Requires supportsMidConvoSystemMessages. The generated catalog enables this for capable models.",
           "default": false
         },
+        "supportsReasoningReplay": {
+          "type": "boolean",
+          "description": "Whether previous reasoning can be replayed in requests to this Bedrock model.",
+          "default": true
+        },
         "supportsStrictMode": {
           "type": "boolean",
           "description": "Whether the provider supports strict tool schemas. Defaults are API-specific."

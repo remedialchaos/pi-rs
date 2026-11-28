@@ -86,6 +86,7 @@ pub fn estimate_message_tokens(message: &MessageValue) -> usize {
             chars
         }
         "custom" | "toolResult" => message.get("content").map(content_chars).unwrap_or(0),
+        "bashExecution" if message["excludeFromContext"].as_bool() == Some(true) => 0,
         "bashExecution" => {
             js_len(field_str(message, "command")) + js_len(field_str(message, "output"))
         }
@@ -241,6 +242,17 @@ mod tests {
         assert_eq!(estimate_message_tokens(&summary), 3);
         let bash = json!({"role": "bashExecution", "command": "1234", "output": "12345678"});
         assert_eq!(estimate_message_tokens(&bash), 3);
+    }
+
+    #[test]
+    fn excluded_bash_output_does_not_inflate_context() {
+        let mut messages = vec![
+            json!({"role": "assistant", "stopReason": "stop", "usage": {"totalTokens": 150}}),
+            json!({"role": "bashExecution", "command": "echo", "output": "x".repeat(800)}),
+        ];
+        assert_eq!(estimate_context_tokens(&messages).tokens, 351);
+        messages[1]["excludeFromContext"] = json!(true);
+        assert_eq!(estimate_context_tokens(&messages).tokens, 150);
     }
 
     #[test]

@@ -205,7 +205,16 @@ async fn openrouter_image_generation_decodes_data_urls_and_uses_catalog_cost() -
     let context: ImagesContext = serde_json::from_value(
         json!({"input":[{"type":"text","text":"draw a dot"},{"type":"image","mimeType":"image/png","data":"Yg=="}]}),
     )?;
-    let output = openrouter_images::generate_images(&model, &context, &request()?).await;
+    let output = openrouter_images::generate_images(
+        &model,
+        &context,
+        &openrouter_images::ImagesOptions {
+            request: request()?,
+            aspect_ratio: Some("16:9".into()),
+            size: Some("2K".into()),
+        },
+    )
+    .await;
     assert_eq!(output.stop_reason, StopReason::Stop, "{output:?}");
     assert_eq!(output.response_id.as_deref(), Some("image-1"));
     assert!(
@@ -220,6 +229,10 @@ async fn openrouter_image_generation_decodes_data_urls_and_uses_catalog_cost() -
     assert_eq!(captures[0].path, "/api/v1/chat/completions");
     let wire = captures[0].json()?;
     assert_eq!(wire["modalities"], json!(["image", "text"]));
+    assert_eq!(
+        wire["image_config"],
+        json!({"aspect_ratio":"16:9", "image_size":"2K"})
+    );
     assert_eq!(
         wire["messages"][0]["content"][1]["image_url"]["url"],
         "data:image/png;base64,Yg=="
