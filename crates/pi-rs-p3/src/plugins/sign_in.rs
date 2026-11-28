@@ -380,7 +380,7 @@ pub fn ensure_owner_token(path: &Path, sign_ins: &SignIns) -> Result<(), SignInE
         }
     }
     let issued = sign_ins.issue(
-        &Principal::Owner,
+        &Principal::owner(),
         "owner token file",
         SignInKind::Device,
         true,
@@ -656,7 +656,7 @@ async fn post_owner(
     };
     let secure = request.provenance != Provenance::Local;
     let issued = match sign_ins.issue(
-        &Principal::Owner,
+        &Principal::owner(),
         "owner browser",
         SignInKind::Browser,
         secure,
@@ -709,7 +709,7 @@ mod tests {
     fn rolling_an_aging_remote_cookie_preserves_secure() -> Result<(), Box<dyn std::error::Error>> {
         use pi_rs_chord::node::http::{CookieOptions, SameSite, cookie_at};
         let (_root, store) = sign_ins();
-        let issued = store.issue(&Principal::Owner, "browser", SignInKind::Browser, true)?;
+        let issued = store.issue(&Principal::owner(), "browser", SignInKind::Browser, true)?;
         let (name, secret) = store.cookie_key();
         let old = cookie_at(
             &name,
@@ -750,7 +750,7 @@ mod tests {
     -> Result<(), SignInError> {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let (_root, store) = sign_ins();
-        let issued = store.issue(&Principal::Owner, "device", SignInKind::Device, false)?;
+        let issued = store.issue(&Principal::owner(), "device", SignInKind::Device, false)?;
         let calls = Arc::new(AtomicUsize::new(0));
         let closer = |weight| -> pi_rs_chord::node::http::LinkCloser {
             let calls = calls.clone();
@@ -773,9 +773,9 @@ mod tests {
     fn an_issued_token_authenticates_as_its_principal_and_a_revoked_one_does_not() {
         let (_root, sign_ins) = sign_ins();
         let issued = sign_ins
-            .issue(&Principal::Owner, "test", SignInKind::Device, false)
+            .issue(&Principal::owner(), "test", SignInKind::Device, false)
             .expect("issue");
-        assert_eq!(sign_ins.verify(&issued.token), Some(Principal::Owner));
+        assert_eq!(sign_ins.verify(&issued.token), Some(Principal::owner()));
         assert!(issued.cookie.starts_with("p3-"));
         assert!(issued.cookie.contains("HttpOnly"));
         assert_eq!(sign_ins.list().len(), 1);
@@ -788,7 +788,7 @@ mod tests {
     fn a_token_that_is_not_the_issued_one_or_is_no_token_authenticates_nothing() {
         let (_root, sign_ins) = sign_ins();
         let issued = sign_ins
-            .issue(&Principal::Owner, "test", SignInKind::Device, false)
+            .issue(&Principal::owner(), "test", SignInKind::Device, false)
             .expect("issue");
         let mut other = issued.token.clone();
         other.push('x');
@@ -804,12 +804,12 @@ mod tests {
         let token = {
             let sign_ins = SignIns::open(root.path()).expect("open");
             sign_ins
-                .issue(&Principal::Owner, "test", SignInKind::Browser, false)
+                .issue(&Principal::owner(), "test", SignInKind::Browser, false)
                 .expect("issue")
                 .token
         };
         let reopened = SignIns::open(root.path()).expect("reopen");
-        assert_eq!(reopened.verify(&token), Some(Principal::Owner));
+        assert_eq!(reopened.verify(&token), Some(Principal::owner()));
     }
 
     #[test]
@@ -822,7 +822,7 @@ mod tests {
             .expect("read")
             .trim()
             .to_string();
-        assert_eq!(sign_ins.verify(&token), Some(Principal::Owner));
+        assert_eq!(sign_ins.verify(&token), Some(Principal::owner()));
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

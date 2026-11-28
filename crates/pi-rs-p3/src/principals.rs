@@ -1,14 +1,15 @@
-//! p3's principals (decision "The principal is identity only", 2026-11-13): who someone is, never
-//! what they may do. What a person may do is data of apps and plugins, read live by admissions.
+//! p3's principals (decisions "The principal is identity only", 2026-11-13, and "The owner is a
+//! person", 2026-11-22): who someone is, never what they may do. What a person may do, being the
+//! owner among it, is data of apps and plugins, read live by admissions.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-/// Who someone is in p3: the owner, a person the owner let in, a session's worker, or the server.
+/// Who someone is in p3: a person (the owner is one: their row in the people plugin says so), a
+/// session's worker, or the server.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum Principal {
-    Owner,
     Person { id: String, name: String },
     Worker { session: String },
     Server,
@@ -19,9 +20,6 @@ impl Principal {
     pub fn value(&self) -> Value {
         let mut object = Map::new();
         match self {
-            Self::Owner => {
-                object.insert("kind".into(), Value::String("owner".into()));
-            }
             Self::Person { id, name } => {
                 object.insert("kind".into(), Value::String("person".into()));
                 object.insert("id".into(), Value::String(id.clone()));
@@ -40,8 +38,6 @@ impl Principal {
 
     /// The principal a JSON value names, or `None` for a value that is no principal.
     pub fn from_value(value: &Value) -> Option<Self> {
-        // A principal is an object tagged `kind`: serde's tagged-enum decoder would otherwise read a
-        // sequence as a unit variant (`["owner"]` as the owner).
         if !value.is_object() {
             return None;
         }
@@ -55,9 +51,25 @@ impl Principal {
         }
     }
 
-    /// Whether the principal is the owner.
+    /// The person's id, if this is a person principal.
+    pub fn person_id(&self) -> Option<&str> {
+        match self {
+            Self::Person { id, .. } => Some(id),
+            _ => None,
+        }
+    }
+
+    /// Whether this principal is the default owner person (`id == "owner"`).
     pub fn is_owner(&self) -> bool {
-        matches!(self, Self::Owner)
+        matches!(self, Self::Person { id, .. } if id == "owner")
+    }
+
+    /// The default owner person principal.
+    pub fn owner() -> Self {
+        Self::Person {
+            id: "owner".into(),
+            name: "Owner".into(),
+        }
     }
 
     /// The session a worker principal names.
@@ -79,7 +91,6 @@ mod tests {
     #[test]
     fn principals_round_trip_through_their_json_shape() {
         let cases = [
-            (Principal::Owner, r#"{"kind":"owner"}"#),
             (
                 Principal::Person {
                     id: "p1".into(),
@@ -104,10 +115,11 @@ mod tests {
     fn an_unknown_kind_or_a_missing_field_is_no_principal() {
         for json in [
             r#"{"kind":"admin"}"#,
+            r#"{"kind":"owner"}"#,
             r#"{"kind":"person","id":"p1"}"#,
             r#"{"kind":"worker"}"#,
             "null",
-            r#"["owner"]"#,
+            r#"["server"]"#,
         ] {
             let value: Value = serde_json::from_str(json).expect("test JSON parses");
             assert_eq!(Principal::from_value(&value), None, "{json}");

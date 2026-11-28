@@ -155,7 +155,7 @@ async fn chord_routes_session_holds_to_child_workers_and_enforces_principal_and_
         json!({
             "session": s1,
             "pid": pid_s1,
-            "caller": { "kind": "owner" },
+            "caller": Principal::owner().value(),
         })
     );
     let info_s2 = hold_s2

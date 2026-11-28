@@ -4140,19 +4140,27 @@ name = "pi-rs-p3"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "base64 0.22.1",
  "chrono",
+ "futures-util",
  "http",
  "indexmap 2.14.2",
+ "leptos",
  "pi-rs-ai",
  "pi-rs-chord",
+ "pi-rs-durable",
+ "pi-rs-env",
  "pi-rs-schema",
  "pi-rs-telemetry",
+ "regex",
+ "rusqlite",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "url",
  "uuid",
 ]
 

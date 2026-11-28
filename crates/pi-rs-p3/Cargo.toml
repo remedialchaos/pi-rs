@@ -12,19 +12,27 @@ path = "src/main.rs"
 
 [dependencies]
 pi-rs-chord = { path = "../pi-rs-chord" }
+pi-rs-durable = { path = "../pi-rs-durable" }
+pi-rs-env = { path = "../pi-rs-env", features = ["client"] }
 pi-rs-schema = { path = "../pi-rs-schema" }
 pi-rs-telemetry = { path = "../pi-rs-telemetry" }
 pi-rs-ai = { path = "../pi-rs-ai" }
 
 axum = { version = "0.8", features = ["ws"] }
+base64 = "0.22"
 chrono = { version = "0.4", features = ["clock", "serde"] }
+futures-util = "0.3"
 http = "1"
 indexmap = { version = "2", features = ["serde"] }
+leptos = { version = "0.8", features = ["csr"] }
+regex = "1"
+rusqlite = { version = "0.40", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
 sha2 = "0.10"
 thiserror = "2"
 tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+url = "2"
 uuid = { version = "1", features = ["v4", "serde"] }
 
 [dev-dependencies]

@@ -477,38 +477,36 @@ pub fn session_worker_contract() -> pi_rs_chord::Result<Arc<Contract>> {
         SESSION_WORKER_CONTRACT,
         1,
         vec![("id".into(), s::str())],
-        IndexMap::from([(
-            "main".into(),
-            IndexMap::from([
-                ("session".into(), Member::State(s::str())),
-                ("pid".into(), Member::State(s::int())),
-                (
-                    "info".into(),
-                    Member::Method {
-                        args: s::unknown(),
-                        result: s::obj([
-                            ("session", s::required(s::str())),
-                            ("pid", s::required(s::int())),
-                            ("caller", s::required(s::unknown())),
-                        ]),
-                    },
-                ),
-                (
-                    "facts".into(),
-                    Member::Method {
-                        args: s::unknown(),
-                        result: s::unknown(),
-                    },
-                ),
-                (
-                    "report".into(),
-                    Member::Method {
-                        args: s::obj([("state", s::required(s::str()))]),
-                        result: s::unknown(),
-                    },
-                ),
-            ]),
-        )]),
+        IndexMap::from([
+            ("session".into(), Member::State(s::str())),
+            ("pid".into(), Member::State(s::int())),
+            (
+                "info".into(),
+                Member::Method {
+                    args: s::unknown(),
+                    result: s::obj([
+                        ("session", s::required(s::str())),
+                        ("pid", s::required(s::int())),
+                        ("caller", s::required(s::unknown())),
+                    ]),
+                },
+            ),
+            (
+                "facts".into(),
+                Member::Method {
+                    args: s::unknown(),
+                    result: s::unknown(),
+                },
+            ),
+            (
+                "report".into(),
+                Member::Method {
+                    args: s::obj([("state", s::required(s::str()))]),
+                    result: s::unknown(),
+                },
+            ),
+        ]),
+        IndexMap::new(),
         Arc::new(|params| {
             let id = params
                 .get("id")
@@ -526,10 +524,8 @@ pub fn session_start_contract() -> pi_rs_chord::Result<Arc<Contract>> {
         SESSION_START_CONTRACT,
         1,
         vec![("id".into(), s::str())],
-        IndexMap::from([(
-            "main".into(),
-            IndexMap::from([("ready".into(), Member::State(s::bool()))]),
-        )]),
+        IndexMap::from([("ready".into(), Member::State(s::bool()))]),
+        IndexMap::new(),
         Arc::new(|params| {
             let id = params
                 .get("id")
@@ -547,25 +543,23 @@ pub fn session_facts_contract() -> pi_rs_chord::Result<Arc<Contract>> {
         SESSION_FACTS_CONTRACT,
         1,
         vec![("id".into(), s::str())],
-        IndexMap::from([(
-            "main".into(),
-            IndexMap::from([
-                (
-                    "row".into(),
-                    Member::Method {
-                        args: s::unknown(),
-                        result: s::unknown(),
-                    },
-                ),
-                (
-                    "report".into(),
-                    Member::Method {
-                        args: s::obj([("state", s::required(s::str()))]),
-                        result: s::unknown(),
-                    },
-                ),
-            ]),
-        )]),
+        IndexMap::from([
+            (
+                "row".into(),
+                Member::Method {
+                    args: s::unknown(),
+                    result: s::unknown(),
+                },
+            ),
+            (
+                "report".into(),
+                Member::Method {
+                    args: s::obj([("state", s::required(s::str()))]),
+                    result: s::unknown(),
+                },
+            ),
+        ]),
+        IndexMap::new(),
         Arc::new(|_| server_chord_address()),
     )?))
 }
@@ -612,7 +606,7 @@ pub fn server_facet(
                         )
                         .into());
                     }
-                    let mut members = Members::variant("main");
+                    let mut members = Members::new();
                     let row_api = api.clone();
                     let row_id = id.clone();
                     members.method("row", move |_, ctx| {
@@ -710,7 +704,7 @@ pub fn worker_session_facet(runtime: Arc<WorkerRuntime>, parent: RemotePeer) -> 
                     if !(caller.is_owner() || caller == Principal::Server) {
                         return Err(ChordError::new("forbidden", "sessions: the owner's").into());
                     }
-                    let mut members = Members::variant("main");
+                    let mut members = Members::new();
                     let pid = i64::from(std::process::id());
                     members.state(
                         "session",
@@ -848,7 +842,7 @@ pub fn worker_session_facet(runtime: Arc<WorkerRuntime>, parent: RemotePeer) -> 
                         )
                         .into());
                     }
-                    let mut members = Members::variant("main");
+                    let mut members = Members::new();
                     members.state("ready", self_.writable(JsonValue::Bool(true))?)?;
                     Ok(members)
                 },
@@ -989,7 +983,7 @@ mod tests {
     fn the_owner_alone_reaches_the_stores_writes() {
         let store = store();
         let api = SessionsApi::new(store.clone());
-        let owner = Principal::Owner;
+        let owner = Principal::owner();
         let person = Principal::Person {
             id: "p1".into(),
             name: "Ann".into(),
@@ -1020,7 +1014,7 @@ mod tests {
             Some(store.one(&id).expect("row"))
         );
         assert!(matches!(
-            api.facts(&Principal::Owner, &id),
+            api.facts(&Principal::owner(), &id),
             Err(SessionError::WorkerOnly)
         ));
         let other = store.create("two", Creator::Owner).expect("create");
@@ -1039,7 +1033,7 @@ mod tests {
         let id = store.create("one", Creator::Owner).expect("create");
         assert!(api.start(&Principal::Server, &id).is_ok());
         assert!(matches!(
-            api.start(&Principal::Owner, &id),
+            api.start(&Principal::owner(), &id),
             Err(SessionError::ServerOnly)
         ));
         assert!(matches!(
@@ -1050,7 +1044,7 @@ mod tests {
 
     #[test]
     fn admission_allows_a_session_that_exists_and_never_another_sessions_worker() {
-        assert_eq!(admit_session(&Principal::Owner, true), Admission::Allow);
+        assert_eq!(admit_session(&Principal::owner(), true), Admission::Allow);
         assert_eq!(
             admit_session(
                 &Principal::Person {
@@ -1066,7 +1060,7 @@ mod tests {
             Admission::Deny("no such session".into())
         );
         assert_eq!(
-            admit_session(&Principal::Owner, false),
+            admit_session(&Principal::owner(), false),
             Admission::Deny("no such session".into())
         );
     }

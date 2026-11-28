@@ -9,7 +9,11 @@
 pub mod contribute;
 pub mod control;
 pub mod forward;
+pub mod granted;
+pub mod providers;
 pub mod server;
+pub mod testing;
+pub mod web;
 pub mod worker;
 
 use indexmap::IndexMap;

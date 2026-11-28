@@ -39,7 +39,7 @@ pub fn facet(runtime: Arc<ServerRuntime>, http: Http, lives: &Arc<PluginLives>) 
                         RouteOptions::new(move |request| {
                             let runtime = runtime.clone();
                             Box::pin(async move {
-                                if crate::http::principal(&request) != Some(Principal::Owner) {
+                                if crate::http::principal(&request) != Some(Principal::owner()) {
                                     return error(403, "Forbidden");
                                 }
                                 // After the answer: the close drains running requests, this one written
@@ -62,7 +62,7 @@ pub fn facet(runtime: Arc<ServerRuntime>, http: Http, lives: &Arc<PluginLives>) 
                         RouteOptions::new(move |request| {
                             let runtime = runtime.clone();
                             Box::pin(async move {
-                                if crate::http::principal(&request) != Some(Principal::Owner) {
+                                if crate::http::principal(&request) != Some(Principal::owner()) {
                                     return error(403, "Forbidden");
                                 }
                                 let context = pi_rs_chord::context::Context::background();

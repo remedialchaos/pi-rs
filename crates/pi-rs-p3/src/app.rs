@@ -9,11 +9,12 @@ use crate::principals::Principal;
 pub const API_NAME: &str = "@earendil-works/p3";
 pub const API_VERSIONS: &[&str] = &["v1"];
 
-/// The facet kinds a plugin may have: a server facet, a worker facet, or both.
+/// The facet kinds a plugin may have: a server facet, a worker facet, or a web facet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Server,
     Worker,
+    Web,
 }
 
 /// The platform and host packages of each facet kind, as the plugin loader reports them.
@@ -21,6 +22,13 @@ pub fn host_packages(kind: Kind) -> &'static [&'static str] {
     match kind {
         Kind::Server => &["@earendil-works/p3/v1", "@earendil-works/p3/v1/server"],
         Kind::Worker => &["@earendil-works/p3/v1", "@earendil-works/p3/v1/worker"],
+        Kind::Web => &[
+            "@earendil-works/p3/v1",
+            "@earendil-works/p3/v1/web",
+            "react",
+            "react/jsx-runtime",
+            "@earendil-works/elanor-react",
+        ],
     }
 }
 
@@ -30,6 +38,15 @@ pub const SERVER: Principal = Principal::Server;
 /// The principal of session `id`'s worker.
 pub fn worker_principal(id: impl Into<String>) -> Principal {
     Principal::worker(id)
+}
+
+/// A caller as a params value (params are flat strings): `server`, `person:<id>`, `worker:<session>`.
+pub fn caller_key(principal: &Principal) -> String {
+    match principal {
+        Principal::Server => "server".to_string(),
+        Principal::Person { id, .. } => format!("person:{id}"),
+        Principal::Worker { session } => format!("worker:{session}"),
+    }
 }
 
 #[cfg(test)]

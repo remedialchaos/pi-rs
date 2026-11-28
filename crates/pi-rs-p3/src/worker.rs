@@ -33,7 +33,6 @@ use crate::{
         worker_message, write_ipc_frame,
     },
     api::v1::session_address,
-    api::v1::worker::worker_outbox_enabled,
     app::worker_principal,
     files::{private_directory, private_store},
     plugins::{runner_worker, sessions},
@@ -163,13 +162,10 @@ where
     private_directory(&dir)?;
     let store_path = dir.join("store.sqlite");
     private_store(&store_path)?;
-    // Backup is on for this session (the backup plugin's marker): the store records an outbox,
-    // which the plugin uploads. Without the marker the outbox is off, its pending commits dropped.
-    let outbox = worker_outbox_enabled(&dir);
     let db = SqliteDatabase::open(&store_path, SqliteOptions::default())
         .await
         .map_err(|error| WorkerError::Store(error.to_string()))?;
-    let store = StoreEngine::open_with_outbox(db, outbox)
+    let store = StoreEngine::open(db)
         .await
         .map_err(|error| WorkerError::Store(error.to_string()))?;
     let (out_tx, mut out_rx) = mpsc::channel::<IpcFrame>(64);
