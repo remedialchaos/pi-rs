@@ -1,8 +1,8 @@
 //! Async orchestration with bounded blocking-codec bridges. No filesystem work runs on Tokio workers.
 use super::{
     BatchInfo, BatchReader, FileSystemSyncRemote, OUTBOX_PAGE, OUTBOX_PAGE_BYTES, PULL_BYTES,
-    PutBatchResult, RemoteListing, UPLOAD_BYTES, encode_batch, encode_log_line, invalid,
-    remote_head, remote_history,
+    PutBatchResult, RefusalReason, RemoteListing, UPLOAD_BYTES, encode_batch, encode_log_line,
+    invalid, remote_head, remote_history,
 };
 use crate::{
     Error, Result,
@@ -206,6 +206,7 @@ pub enum UploadResult {
     Behind { at: u64 },
     Diverged { at: u64 },
     RemoteEmpty { at: u64 },
+    Refused { reason: RefusalReason },
 }
 #[derive(Clone)]
 pub struct SyncClient {
@@ -293,6 +294,7 @@ impl SyncClient {
                 PutBatchResult::NotHead { head } if head == super::LOG_START => {
                     return Ok(UploadResult::RemoteEmpty { at: shared });
                 }
+                PutBatchResult::Refused { reason } => return Ok(UploadResult::Refused { reason }),
                 _ => return Ok(UploadResult::Diverged { at: shared }),
             };
             // Persist acknowledgement before trimming. A failed state save leaves the retryable body intact.

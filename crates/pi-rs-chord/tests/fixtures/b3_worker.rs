@@ -25,19 +25,15 @@ pub fn contract() -> Arc<Contract> {
             1,
             vec![("id".into(), s::str())],
             [(
-                "main".into(),
-                [(
-                    "who".into(),
-                    Member::Method {
-                        args: s::unknown(),
-                        result: s::unknown(),
-                    },
-                )]
-                .into_iter()
-                .collect(),
+                "who".into(),
+                Member::Method {
+                    args: s::unknown(),
+                    result: s::unknown(),
+                },
             )]
             .into_iter()
             .collect(),
+            indexmap::IndexMap::new(),
             Arc::new(|params| kind().address(params.clone())),
         )
         .unwrap(),
@@ -67,7 +63,7 @@ async fn worker() -> pi_rs_chord::Result<()> {
                     move |params, _, _| {
                         let params = params.clone();
                         let seeded = seeded.clone();
-                        let mut members = Members::variant("main");
+                        let mut members = Members::new();
                         members.method("who", move |_, context| {
                             let params = params.clone();
                             let mut seeded = seeded.clone();

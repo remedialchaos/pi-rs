@@ -1,16 +1,20 @@
 //! FIFO store transactions and replica admission.
 use super::{
     Claims, MetaRow, OutboxCommit, Page, Query, StoreWrite, applier, read_meta,
+    step::{Change, change_for_write},
     table::{invalid, safe},
 };
 use crate::{
     Error, Result,
+    context::Context,
+    data::ChordError,
     sqlite::{SqliteDatabase, SqliteFuture},
 };
+use indexmap::IndexMap;
 use rusqlite::{Connection, params, params_from_iter};
 use std::sync::{
     Arc, Mutex, Weak,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use tokio::sync::watch;
 #[derive(Clone)]
@@ -23,7 +27,9 @@ struct Inner {
     diverged: AtomicBool,
     changed: watch::Sender<i64>,
     batch: crate::state::Batch,
-    observers: Mutex<Vec<Weak<super::live_query::LiveInner>>>,
+    observers: Mutex<IndexMap<u64, Weak<super::live_query::LiveInner>>>,
+    index: Arc<Mutex<super::read_index::ReadIndex>>,
+    next_live_id: AtomicU64,
     runtime: tokio::runtime::Handle,
 }
 impl StoreEngine {
@@ -38,16 +44,14 @@ impl StoreEngine {
                 let meta = read_meta(c)?;
                 if outbox {
                     if !meta.outbox {
-                        c.execute("UPDATE chord_meta SET outbox=1 WHERE singleton=1", [])?;
+                        write_outbox_setting(c, true, meta.last_seq)?;
                     }
                 } else {
                     if meta.outbox {
-                        c.execute(
-                            "UPDATE chord_meta SET outbox=0, outbox_floor=? WHERE singleton=1",
-                            [meta.last_seq],
-                        )?;
+                        write_outbox_setting(c, false, 0)?;
+                    } else {
+                        c.execute("DELETE FROM chord_outbox", [])?;
                     }
-                    c.execute("DELETE FROM chord_outbox", [])?;
                 }
                 Ok(())
             })
@@ -64,21 +68,63 @@ impl StoreEngine {
                 diverged: AtomicBool::new(false),
                 changed,
                 batch,
-                observers: Mutex::new(Vec::new()),
+                observers: Mutex::new(IndexMap::new()),
+                index: Arc::new(Mutex::new(super::read_index::ReadIndex::default())),
+                next_live_id: AtomicU64::new(1),
                 runtime: tokio::runtime::Handle::current(),
             }),
+        })
+    }
+    pub fn set_outbox(&self, on: bool, context: &Context) -> SqliteFuture<()> {
+        let context = context.clone();
+        let inner = self.inner.clone();
+        Box::pin(async move {
+            context
+                .check()
+                .map_err(|e| Error::from(ChordError::new("aborted", e.to_string())))?;
+            let db_ctx = context.clone();
+            let db_inner = inner.clone();
+            context
+                .await_with(inner.db.call(move |c| {
+                    db_ctx
+                        .check()
+                        .map_err(|e| Error::from(ChordError::new("aborted", e.to_string())))?;
+                    if db_inner.diverged.load(Ordering::Acquire) {
+                        return Err(Error::Diverged("store already diverged".into()));
+                    }
+                    atomic(c, || {
+                        let meta = read_meta(c)?;
+                        if meta.outbox == on {
+                            return Ok(());
+                        }
+                        let floor = if on { meta.last_seq } else { 0 };
+                        write_outbox_setting(c, on, floor)
+                    })
+                }))
+                .await
+                .map_err(|e| Error::from(ChordError::new("aborted", e.to_string())))?
         })
     }
     pub fn batch(&self) -> crate::state::Batch {
         self.inner.batch.clone()
     }
     pub fn live_query(&self, shape: super::LiveShape) -> Result<super::LiveQuery> {
-        let live = super::LiveQuery::new(self.batch(), shape)?;
-        crate::context::lock(&self.inner.observers).push(live.weak());
+        let id = self.inner.next_live_id.fetch_add(1, Ordering::Relaxed);
+        let live = super::LiveQuery::new_with_index(
+            id,
+            self.batch(),
+            shape,
+            Some(self.inner.index.clone()),
+        )?;
+        crate::context::lock(&self.inner.observers).insert(id, live.weak());
         Ok(live)
     }
-    pub(crate) fn prepare_live(&self, c: &Connection) -> Vec<super::live_query::LiveRun> {
-        super::live_query::prepare(c, &self.inner.observers)
+    pub(crate) fn prepare_live_for_changes(
+        &self,
+        c: &Connection,
+        changes: &[Change],
+    ) -> Vec<super::live_query::LiveRun> {
+        super::live_query::prepare_for_changes(c, &self.inner.observers, &self.inner.index, changes)
     }
     pub(crate) fn adopt_live(&self, runs: Vec<super::live_query::LiveRun>) -> Result<()> {
         let _runtime = self.inner.runtime.enter();
@@ -148,8 +194,8 @@ impl StoreEngine {
             let result = atomic(c, || {
                 let mut step = super::Step::new(c)?;
                 let value = apply(&mut step)?;
-                let commit = step.finish()?;
-                let runs = engine.prepare_live(c);
+                let (commit, table_changes) = step.finish_with_changes()?;
+                let runs = engine.prepare_live_for_changes(c, &table_changes);
                 let mut changes = Vec::new();
                 if let Some((address, owners)) = &ownership {
                     for (documents, _) in &owners.documents {
@@ -192,6 +238,7 @@ impl StoreEngine {
             let result = atomic(c, || {
                 let mut meta = read_meta(c)?;
                 let mut tables = applier::catalog(c)?;
+                let mut table_changes = Vec::new();
                 for commit in commits {
                     safe(commit.seq, 1)?;
                     safe(commit.next_id, 2)?;
@@ -206,13 +253,19 @@ impl StoreEngine {
                             return Err(invalid("document id is not below nextId"));
                         }
                         applier::apply_write(c, &mut tables, commit.seq, &mut write, true, false)?;
+                        if let Some(change) = change_for_write(&tables, &write)? {
+                            table_changes.push(change);
+                        }
                     }
                     persist_commit(c, &commit, meta.outbox)?;
                     meta.last_seq = commit.seq;
                     meta.next_id = commit.next_id;
                 }
                 applier::write_catalog(c, &tables)?;
-                Ok((meta.last_seq, engine.prepare_live(c)))
+                Ok((
+                    meta.last_seq,
+                    engine.prepare_live_for_changes(c, &table_changes),
+                ))
             });
             match result {
                 Ok((seq, runs)) => {
@@ -282,6 +335,16 @@ pub(crate) fn atomic<T>(c: &Connection, run: impl FnOnce() -> Result<T>) -> Resu
         },
     }
 }
+pub(crate) fn write_outbox_setting(c: &Connection, on: bool, floor: i64) -> Result<()> {
+    c.execute(
+        "UPDATE chord_meta SET outbox = ?, outbox_floor = ? WHERE singleton = 1",
+        params![i64::from(on), floor],
+    )?;
+    if !on {
+        c.execute("DELETE FROM chord_outbox", [])?;
+    }
+    Ok(())
+}
 pub(crate) fn persist_commit(c: &Connection, commit: &OutboxCommit, outbox: bool) -> Result<()> {
     c.execute(
         "UPDATE chord_meta SET last_seq=?,next_id=? WHERE singleton=1",
@@ -295,11 +358,6 @@ pub(crate) fn persist_commit(c: &Connection, commit: &OutboxCommit, outbox: bool
                 commit.next_id,
                 serde_json::to_string(&commit.writes)?
             ],
-        )?;
-    } else {
-        c.execute(
-            "UPDATE chord_meta SET outbox_floor=? WHERE singleton=1",
-            [commit.seq],
         )?;
     }
     Ok(())

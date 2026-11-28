@@ -3,7 +3,10 @@ use pi_rs_chord::{
     contracts::{Contract, HostKind, read_params},
     host::{HostOptions, create_host},
     json::JsonValue,
-    link::{Body, Channel, ChannelHandler, ChannelOptions, Codec, Message, Part, memory_link_pair},
+    link::{
+        Body, Channel, ChannelHandler, ChannelOptions, Codec, LinkCloseReason, Message, Part,
+        memory_link_pair,
+    },
     remote::RemoteOptions,
     sync::SyncFuture,
 };
@@ -13,7 +16,7 @@ use tokio::sync::mpsc;
 struct Receive(mpsc::UnboundedSender<Body>);
 impl ChannelHandler for Receive {
     fn opened(&self) {}
-    fn closed(&self) {}
+    fn closed(&self, _reason: LinkCloseReason) {}
     fn message(&self, message: Message) -> SyncFuture<()> {
         let _ = self.0.send(message.body);
         Box::pin(async { Ok(()) })
@@ -29,7 +32,8 @@ async fn validates_before_demand_stamps_child_identity_and_cancels_pending_route
             "routed",
             1,
             vec![],
-            [("main".into(), Default::default())].into_iter().collect(),
+            Default::default(),
+            Default::default(),
             Arc::new(move |_| {
                 HostKind::new("worker", read_params(&[], "worker")?)?.address(address.clone())
             }),

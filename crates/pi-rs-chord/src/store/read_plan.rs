@@ -7,7 +7,10 @@ use super::{
 use crate::Result;
 use indexmap::{IndexMap, IndexSet};
 use rusqlite::{Connection, params_from_iter, types::Value as SqlValue};
-use std::sync::{Arc, Mutex};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+};
 #[derive(Clone, Debug)]
 pub struct Bound {
     pub table: String,
@@ -69,6 +72,9 @@ impl Bindings {
     pub fn unbind(&mut self, set: &str) {
         self.0.shift_remove(set);
     }
+    pub fn iter(&self) -> impl Iterator<Item = (&String, &Bound)> {
+        self.0.iter()
+    }
     pub fn get(&self, set: &str) -> Result<&Bound> {
         self.0.get(set).ok_or_else(|| {
             crate::data::ChordError::new("unavailable", format!("column set {set} is not served"))
@@ -92,7 +98,7 @@ pub enum ReadRole {
     Joined,
     Exists,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TableUse {
     pub role: ReadRole,
     pub table: String,
@@ -110,10 +116,45 @@ pub struct ReadRange {
     pub limit: usize,
 }
 pub type StoredRead = IndexMap<String, SqlValue>;
+#[derive(Default)]
+struct TextCache {
+    small: Vec<(String, String)>,
+    large: HashMap<String, String>,
+}
+impl TextCache {
+    fn get_or_insert(&mut self, key: String, render: impl FnOnce() -> String) -> String {
+        if let Some((_, sql)) = self.small.iter().find(|(k, _)| *k == key) {
+            return sql.clone();
+        }
+        if let Some(sql) = self.large.get(&key) {
+            return sql.clone();
+        }
+        let sql = render();
+        if self.small.len() < 8 {
+            self.small.push((key, sql.clone()));
+        } else {
+            self.large.insert(key, sql.clone());
+        }
+        sql
+    }
+}
+#[derive(Clone)]
+pub struct PlanShape {
+    pub uses: Vec<TableUse>,
+    pub equalities: Vec<(String, Vec<SqlValue>)>,
+    select: String,
+    from: String,
+    condition: Option<String>,
+    params: Vec<SqlValue>,
+    schema: IndexMap<String, ColumnRecord>,
+    texts: Arc<Mutex<TextCache>>,
+}
+pub type ShapeSlot = Option<PlanShape>;
 #[derive(Clone)]
 pub struct ReadPlan {
     pub query: Query,
     pub uses: Vec<TableUse>,
+    pub equalities: Vec<(String, Vec<SqlValue>)>,
     pub bindings: Bindings,
     pub joined: Option<Joined>,
     select: String,
@@ -121,7 +162,7 @@ pub struct ReadPlan {
     condition: Option<String>,
     params: Vec<SqlValue>,
     schema: IndexMap<String, ColumnRecord>,
-    texts: Arc<Mutex<IndexMap<String, String>>>,
+    texts: Arc<Mutex<TextCache>>,
 }
 fn column_sql(name: &str, joined: Option<&Joined>) -> String {
     if let Some(joined) = joined
@@ -162,6 +203,42 @@ fn fixed_columns(node: &WhereNode, into: &mut IndexSet<String>) {
         }
         WhereNode::Eq((n, _)) | WhereNode::InArray((n, _)) => {
             into.insert(n.clone());
+        }
+        _ => {}
+    }
+}
+fn equalities_of(
+    node: &WhereNode,
+    columns: &IndexMap<String, ColumnRecord>,
+    into: &mut Vec<(String, Vec<SqlValue>)>,
+) {
+    match node {
+        WhereNode::And(nodes) => {
+            for node in nodes {
+                equalities_of(node, columns, into);
+            }
+        }
+        WhereNode::Eq((n, v)) => {
+            if let Some(col) = columns.get(n)
+                && col.kind != ColumnType::Json
+                && let Ok(sql) = scalar(col.kind, v)
+            {
+                into.push((n.clone(), vec![sql]));
+            }
+        }
+        WhereNode::InArray((n, values)) => {
+            if let Some(col) = columns.get(n)
+                && col.kind != ColumnType::Json
+            {
+                let mut converted = Vec::with_capacity(values.len());
+                for v in values {
+                    let Ok(sql) = scalar(col.kind, v) else {
+                        return;
+                    };
+                    converted.push(sql);
+                }
+                into.push((n.clone(), converted));
+            }
         }
         _ => {}
     }
@@ -301,6 +378,33 @@ impl ReadPlan {
         counted: bool,
         bindings: Bindings,
     ) -> Result<Self> {
+        Self::new_with_slot(query, joined, projection, counted, bindings, None)
+    }
+    pub fn new_with_slot(
+        query: Query,
+        joined: Option<Joined>,
+        projection: Projection,
+        counted: bool,
+        bindings: Bindings,
+        slot: Option<&mut ShapeSlot>,
+    ) -> Result<Self> {
+        if let Some(slot_ref) = slot.as_deref()
+            && let Some(shape) = slot_ref.as_ref()
+        {
+            return Ok(Self {
+                query,
+                uses: shape.uses.clone(),
+                equalities: shape.equalities.clone(),
+                bindings,
+                joined,
+                select: shape.select.clone(),
+                from: shape.from.clone(),
+                condition: shape.condition.clone(),
+                params: shape.params.clone(),
+                schema: shape.schema.clone(),
+                texts: shape.texts.clone(),
+            });
+        }
         let mut schema = query.definition.columns.clone();
         let mut from = format!("{} AS t", quote(&query.table));
         if let Some(joined) = &joined {
@@ -477,9 +581,27 @@ impl ReadPlan {
             .map(|n| format!("{} AS {}", column_sql(n, joined.as_ref()), quote(n)))
             .collect::<Vec<_>>()
             .join(", ");
+        let mut equalities = Vec::new();
+        if let Some(condition) = &query.condition {
+            equalities_of(condition, &query.definition.columns, &mut equalities);
+        }
+        let texts = Arc::new(Mutex::new(TextCache::default()));
+        if let Some(slot_ref) = slot {
+            *slot_ref = Some(PlanShape {
+                uses: uses.clone(),
+                equalities: equalities.clone(),
+                select: select.clone(),
+                from: from.clone(),
+                condition: condition.clone(),
+                params: params.clone(),
+                schema: schema.clone(),
+                texts: texts.clone(),
+            });
+        }
         Ok(Self {
             query,
             uses,
+            equalities,
             bindings,
             joined,
             select,
@@ -487,7 +609,7 @@ impl ReadPlan {
             condition,
             params,
             schema,
-            texts: Arc::new(Mutex::new(IndexMap::new())),
+            texts,
         })
     }
     fn bound(&self, range: &ReadRange) -> Result<(String, Vec<SqlValue>)> {
@@ -544,7 +666,7 @@ impl ReadPlan {
     }
     fn cached(&self, key: String, render: impl FnOnce() -> String) -> String {
         let mut texts = self.texts.lock().unwrap_or_else(|e| e.into_inner());
-        texts.entry(key).or_insert_with(render).clone()
+        texts.get_or_insert(key, render)
     }
     pub fn select(&self, range: &ReadRange) -> Result<Statement> {
         let (filter, mut params) = self.bound(range)?;

@@ -16,7 +16,9 @@ use std::{
 pub mod connection;
 pub mod format;
 pub mod language;
+pub mod live;
 pub use format::{NumberFormatOptions, TimeFormatOptions, TimeValue, format_number, format_time};
+pub use live::{LiveRef, live_grant};
 mod preference;
 pub use preference::*;
 pub mod themes;
@@ -53,10 +55,8 @@ pub fn scripts_contract(name: &str) -> Result<Contract> {
         name,
         1,
         vec![],
-        IndexMap::from([(
-            "main".into(),
-            IndexMap::from([("set".into(), Member::State(set))]),
-        )]),
+        IndexMap::from([("set".into(), Member::State(set))]),
+        IndexMap::new(),
         Arc::new(|_| {
             crate::contracts::HostKind::new(
                 "server",
@@ -183,7 +183,11 @@ impl LoadedFacets {
         entries: Vec<SetEntry>,
         context: &Context,
     ) -> Result<StagedLoadedFacets> {
-        let line = self.line.clone().lock_owned().await;
+        let line = context
+            .await_with(self.line.clone().lock_owned())
+            .await
+            .map_err(|e| Error::Invalid(e.to_string()))?;
+        context.check().map_err(|e| Error::Invalid(e.to_string()))?;
         let mut next = BTreeMap::new();
         let mut failed = Vec::new();
         for entry in entries {
@@ -233,6 +237,9 @@ impl LoadedFacets {
             .commit(context)
             .await
     }
+    pub async fn apply(&self, entries: Vec<SetEntry>, context: &Context) -> Result<ReloadReport> {
+        self.reload(entries, context).await
+    }
 }
 /// Host-owned values survive facet replacement, but not host shutdown.
 #[derive(Default)]
@@ -277,7 +284,4 @@ impl Preferences {
         }
         Ok(())
     }
-}
-pub fn live_in(state: &crate::host::RefState, current: Option<&str>, variant: &str) -> bool {
-    matches!(state, crate::host::RefState::Live) && current == Some(variant)
 }

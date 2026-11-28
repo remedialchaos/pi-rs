@@ -106,6 +106,13 @@ pub async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Frame> {
 pub struct ProcessLock {
     file: std::fs::File,
 }
+/// Checks whether a stale file lock at `_path` exists. Kernel `flock` locks release on exit, so this returns `false`.
+pub fn clear_stale_lock(_path: &Path, context: &crate::context::Context) -> Result<bool> {
+    context
+        .check()
+        .map_err(|e| Error::from(crate::data::ChordError::new("aborted", e.to_string())))?;
+    Ok(false)
+}
 impl ProcessLock {
     pub fn try_acquire(path: &Path) -> Result<Option<Self>> {
         let mut options = std::fs::OpenOptions::new();

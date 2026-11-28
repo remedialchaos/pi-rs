@@ -341,19 +341,17 @@ pub fn host_data_contract() -> Result<Arc<Contract>> {
         1,
         vec![("address".into(), s::str())],
         indexmap::IndexMap::from([(
-            "main".into(),
-            indexmap::IndexMap::from([(
-                "exportTo".into(),
-                Member::Method {
-                    args: s::obj([
-                        ("path", s::required(s::str())),
-                        ("manifest", s::required(s::str())),
-                        ("server", s::required(s::str())),
-                    ]),
-                    result: s::unknown(),
-                },
-            )]),
+            "exportTo".into(),
+            Member::Method {
+                args: s::obj([
+                    ("path", s::required(s::str())),
+                    ("manifest", s::required(s::str())),
+                    ("server", s::required(s::str())),
+                ]),
+                result: s::unknown(),
+            },
         )]),
+        indexmap::IndexMap::new(),
         Arc::new(|params| {
             let params = params.to_serde()?;
             address_from_value(serde_json::from_str(
@@ -406,7 +404,7 @@ pub(super) fn host_data_facet(
                 if contract_address(params)? != address_from_value(address.clone())? {
                     return Err(Error::Invalid("HostData address mismatch".into()));
                 }
-                let mut members = Members::variant("main");
+                let mut members = Members::new();
                 let (store, files, server) = (store.clone(), files.clone(), server.clone());
                 members.method("exportTo", move |args, ctx| {
                     let (store, files, server) = (store.clone(), files.clone(), server.clone());

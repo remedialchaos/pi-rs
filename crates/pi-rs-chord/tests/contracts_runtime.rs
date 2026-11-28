@@ -56,10 +56,8 @@ fn declarations_materialize_owned_history_reserved_kinds_and_annotation_free_has
         r#"{"kind":"local","params":[],"members":{"add":{"args":{"type":"integer"},"result":{"type":"string"}},"clear":{"args":{"type":"null"},"result":{"type":"null"}},"count":{"state":{"type":"integer"}}}}"#,
     );
     assert_eq!(first.fingerprint(), fingerprint_of(&expected)?);
-    assert_eq!(first.member_names(None)?.methods, vec!["add", "clear"]);
-    assert!(takes_no_args(
-        &first.current().variants[LOCAL].methods["clear"]
-    ));
+    assert_eq!(first.member_names().methods, vec!["add", "clear"]);
+    assert!(takes_no_args(&first.current().members.methods["clear"]));
     let mut bad = members();
     bad.insert("then".into(), Member::State(str()));
     assert!(Contract::local("bad", 1, vec![], bad).is_err());
@@ -74,18 +72,18 @@ fn declarations_materialize_owned_history_reserved_kinds_and_annotation_free_has
         .is_err()
     );
     let removed = first.evolve(|e| {
-        e.remove(LOCAL, "count", MemberKind::State)?;
+        e.remove("count", MemberKind::State)?;
         Ok(())
     })?;
     assert!(
         removed
             .evolve(|e| {
-                e.put(LOCAL, "count", method(None, None), true)?;
+                e.put("count", method(None, None), true)?;
                 Ok(())
             })
             .is_err()
     );
-    assert_eq!(first.member_names(None)?.state, vec!["count"]);
+    assert_eq!(first.member_names().state, vec!["count"]);
     Ok(())
 }
 #[test]
@@ -93,17 +91,14 @@ fn accepts_require_edit_history_not_schema_difference_and_exact_mapping_keys()
 -> pi_rs_chord::Result<()> {
     let v1 = Contract::local("counter", 1, vec![], members())?;
     let v2 = v1.evolve(|e| {
-        e.put(LOCAL, "count", Member::State(int()), false)?;
+        e.put("count", Member::State(int()), false)?;
         e.method_args("add", str())?;
         Ok(())
     })?;
     assert_ne!(v1.fingerprint(), v2.fingerprint());
     assert!(check_accepts(&v2, &IndexMap::from([(1, VersionMappings::default())])).is_err());
     let mappings = VersionMappings {
-        state: IndexMap::from([(
-            (LOCAL.into(), "count".into()),
-            ValueMapping::Map(Arc::new(Ok)),
-        )]),
+        state: IndexMap::from([("count".into(), ValueMapping::Map(Arc::new(Ok)))]),
         methods: IndexMap::from([(
             "add".into(),
             MethodMapping::Adapt {
@@ -118,7 +113,7 @@ fn accepts_require_edit_history_not_schema_difference_and_exact_mapping_keys()
     let mut unnecessary = mappings.clone();
     unnecessary
         .events
-        .insert((LOCAL.into(), "extra".into()), ValueMapping::Refuse);
+        .insert("extra".into(), ValueMapping::Refuse);
     assert!(check_accepts(&v2, &IndexMap::from([(1, unnecessary)])).is_err());
     assert!(check_accepts(&v2, &IndexMap::from([(2, mappings)])).is_err());
     Ok(())
@@ -233,7 +228,8 @@ fn remote_admission_is_separate_from_wire_hash_and_failed_edits_are_atomic()
         "remote",
         1,
         vec![],
-        IndexMap::from([("ready".into(), members()), ("busy".into(), members())]),
+        members(),
+        IndexMap::new(),
         Arc::new(move |_| host.address(j("{}"))),
     )?;
     let fingerprint = remote.fingerprint().to_owned();
@@ -244,7 +240,7 @@ fn remote_admission_is_separate_from_wire_hash_and_failed_edits_are_atomic()
     let next = remote.evolve(|editor| {
         assert!(
             editor
-                .put("ready", "add", method(Some(str()), Some(str())), false)
+                .put("add", grantable(method(Some(str()), Some(str()))), false)
                 .is_err()
         );
         editor.method_args("add", int())?;
@@ -253,7 +249,7 @@ fn remote_admission_is_separate_from_wire_hash_and_failed_edits_are_atomic()
     assert_eq!(next.fingerprint(), fingerprint);
     assert_eq!(next.version(), 2);
     assert_eq!(remote.version(), 1);
-    assert!(next.variants_at(2)?["ready"].methods["add"].args.normal == int());
+    assert!(next.version_at(2)?.members.methods["add"].args.normal == int());
     let local = Contract::local("local", 1, vec![], members())?;
     assert!(local.with_admission(nul()).is_err());
     Ok(())

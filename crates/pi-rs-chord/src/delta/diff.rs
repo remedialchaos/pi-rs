@@ -75,6 +75,46 @@ impl Differ {
             Op::Set(path, v.to_json())
         })
     }
+    fn shifted(&mut self, before: &[Revision], after: &[Revision], path: &Path) -> bool {
+        let length = before.len();
+        if let Some(down) = after[1..]
+            .iter()
+            .position(|entry| entry.same(&before[0]))
+            .map(|i| i + 1)
+            && !before[length - down..]
+                .iter()
+                .any(|entry| entry.same(&after[0]))
+            && same_run(before, 0, after, down, length - down)
+        {
+            self.emit(Op::Splice(
+                path.clone(),
+                0,
+                0,
+                after[..down].iter().map(Revision::to_json).collect(),
+            ));
+            self.emit(Op::Splice(path.clone(), length, down, Vec::new()));
+            return true;
+        }
+        if let Some(up) = before[1..]
+            .iter()
+            .position(|entry| entry.same(&after[0]))
+            .map(|i| i + 1)
+            && !before[..up]
+                .iter()
+                .any(|entry| entry.same(&after[length - 1]))
+            && same_run(before, up, after, 0, length - up)
+        {
+            self.emit(Op::Splice(path.clone(), 0, up, Vec::new()));
+            self.emit(Op::Splice(
+                path.clone(),
+                length - up,
+                0,
+                after[length - up..].iter().map(Revision::to_json).collect(),
+            ));
+            return true;
+        }
+        false
+    }
     fn value(&mut self, a: &Revision, b: &Revision, path: Path) {
         if a.same(b) || self.overflow {
             return;
@@ -105,10 +145,14 @@ impl Differ {
                     && a.len() > 1
                     && !a[0].equal(&b[0])
                     && !a[a.len() - 1].equal(&b[b.len() - 1])
-                    && let Some(order) = permutation(a, b)
                 {
-                    self.emit(Op::Permute(path, order));
-                    return;
+                    if self.shifted(a, b, &path) {
+                        return;
+                    }
+                    if let Some(order) = permutation(a, b) {
+                        self.emit(Op::Permute(path, order));
+                        return;
+                    }
                 }
                 self.region(a, b, &path, 0);
             }
@@ -240,6 +284,9 @@ impl Differ {
         }
         self.region(&a[left..], &b[right..], path, output);
     }
+}
+fn same_run(before: &[Revision], from: usize, after: &[Revision], to: usize, count: usize) -> bool {
+    (0..count).all(|offset| before[from + offset].same(&after[to + offset]))
 }
 // JS enumerates canonical array-index keys before other string keys.
 pub(super) fn ordered_keys(o: &indexmap::IndexMap<JsonString, Revision>) -> Vec<&JsonString> {

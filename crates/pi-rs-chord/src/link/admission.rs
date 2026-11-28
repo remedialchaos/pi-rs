@@ -108,7 +108,9 @@ pub(super) fn check(message: &Message) -> Result<()> {
         Body::Bound(holds) => {
             for h in holds {
                 number(h.hold)?;
-                number(h.variant)?;
+                for g in &h.granted {
+                    number(*g)?;
+                }
                 for (member, _) in &h.members {
                     number(*member)?;
                 }

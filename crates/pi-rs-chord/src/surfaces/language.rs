@@ -3,12 +3,12 @@ use crate::{
     Error, Result,
     context::Context,
     context::lock,
+    contracts::{MessageData, MessageParam},
     json::JsonValue,
     state::{Batch, NativeObservation, NativeSource},
     watch::NativeWatchCall,
 };
 use indexmap::IndexMap;
-use serde::{Deserialize, Serialize};
 use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet},
@@ -187,12 +187,6 @@ pub fn in_language<T>(language: Option<Language>, render: impl FnOnce() -> T) ->
     let _restore = Restore(RENDERING.with(|state| state.replace(language)));
     render()
 }
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct MessageData {
-    pub namespace: String,
-    pub key: String,
-    pub params: Vec<serde_json::Value>,
-}
 pub struct Messages {
     pub namespace: String,
     own: IndexMap<String, Arc<Catalog>>,
@@ -300,17 +294,17 @@ impl Messages {
             }
             return message.key.clone();
         }
-        self.render(
-            &message.key,
-            &message
-                .params
-                .iter()
-                .cloned()
-                .map(JsonValue::from_serde)
-                .collect::<Vec<_>>(),
-            language,
-        )
-        .unwrap_or_else(|_| message.key.clone())
+        let params = match message
+            .params
+            .iter()
+            .map(MessageParam::to_json_value)
+            .collect::<Result<Vec<_>>>()
+        {
+            Ok(params) => params,
+            Err(_) => return message.key.clone(),
+        };
+        self.render(&message.key, &params, language)
+            .unwrap_or_else(|_| message.key.clone())
     }
 }
 struct Inputs {

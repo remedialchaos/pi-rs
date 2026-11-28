@@ -237,12 +237,11 @@ impl DocumentStore {
                 }
             }
         }
-        let seq = step.finish()?.seq;
-        let runs = self
-            .engine
-            .as_ref()
-            .map_or_else(Vec::new, |engine| engine.prepare_live(c));
-        Ok((results, seq, runs))
+        let (commit, changes) = step.finish_with_changes()?;
+        let runs = self.engine.as_ref().map_or_else(Vec::new, |engine| {
+            engine.prepare_live_for_changes(c, &changes)
+        });
+        Ok((results, commit.seq, runs))
     }
 }
 

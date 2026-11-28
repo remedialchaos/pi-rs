@@ -7,7 +7,7 @@ mod channel;
 mod text;
 mod transport;
 mod values;
-pub use channel::{Channel, ChannelHandler, ChannelOptions, Codec};
+pub use channel::{Channel, ChannelHandler, ChannelOptions, Codec, LinkCloseReason};
 pub use text::{decode_text, describe_message, encode_text};
 pub use transport::{
     IpcLink, IpcPort, Link, LinkEnd, WebSocketLink, WebSocketPort, memory_link_pair,
@@ -125,7 +125,7 @@ pub struct FailedMember {
 #[derive(Clone, Debug, PartialEq)]
 pub struct BoundEntry {
     pub hold: u64,
-    pub variant: u64,
+    pub granted: Vec<u64>,
     pub members: Vec<(u64, Part)>,
     pub failed: Vec<FailedMember>,
 }
@@ -608,7 +608,10 @@ pub fn encode(message: &Message) -> Result<Vec<u8>> {
             w.varint(holds.len() as u64)?;
             for h in holds {
                 w.varint(h.hold)?;
-                w.varint(h.variant)?;
+                w.varint(h.granted.len() as u64)?;
+                for g in &h.granted {
+                    w.varint(*g)?;
+                }
                 w.varint(h.members.len() as u64)?;
                 for (m, p) in &h.members {
                     w.varint(*m)?;
@@ -759,13 +762,13 @@ pub fn decode(bytes: &[u8]) -> Result<Message> {
         4 => Body::Abort { call: r.varint()? },
         5 => Body::Bound(r.list(|r| {
             let hold = r.varint()?;
-            let variant = r.varint()?;
+            let granted = r.list(Reader::varint)?;
             let members = r.list(|r| Ok((r.varint()?, r.part()?)))?;
             let count = r.count()?;
             let failed = r.failed_entries(count)?;
             Ok(BoundEntry {
                 hold,
-                variant,
+                granted,
                 members,
                 failed,
             })

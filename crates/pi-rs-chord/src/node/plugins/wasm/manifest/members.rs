@@ -11,9 +11,7 @@ impl TypeDeclaration {
         let object = serde_json::to_string(
             &serde_json::json!({"type":self.name,"params":params.to_serde()?,"principal":principal}),
         )?;
-        let mut members = self.remote.as_ref().map_or_else(Members::new, |remote| {
-            Members::variant(remote.variant.clone())
-        });
+        let mut members = Members::new();
         for (name, member) in &self.members {
             if member.kind == "store" {
                 let document = member

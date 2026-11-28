@@ -48,6 +48,19 @@ struct Published {
     sets: VecDeque<BTreeMap<String, ServedFile>>,
     manifest: ScriptSet,
     readables: BTreeMap<String, Source>,
+    initialized: bool,
+}
+fn same_scripts(
+    current: &BTreeMap<String, SurfaceArtifact>,
+    next: &BTreeMap<String, SurfaceArtifact>,
+) -> bool {
+    current.len() == next.len()
+        && current.iter().all(|(name, prev)| {
+            next.get(name).is_some_and(|cur| {
+                digest(&prev.bytes) == digest(&cur.bytes)
+                    && prev.css.as_deref().map(digest) == cur.css.as_deref().map(digest)
+            })
+        })
 }
 #[derive(Clone)]
 pub struct Surface {
@@ -84,6 +97,7 @@ impl Surface {
                 plugins: vec![],
             },
             readables: BTreeMap::new(),
+            initialized: false,
         };
         let surface = Self {
             name: name.into(),
@@ -136,6 +150,9 @@ impl Surface {
                     failures.push((name, error));
                 }
             }
+        }
+        if state.initialized && same_scripts(&state.current, &next) {
+            return Ok(failures);
         }
         let mut files = BTreeMap::new();
         let mut entries = Vec::new();
@@ -208,6 +225,10 @@ impl Surface {
         for readable in readables {
             readable.set(value.clone(), context)?;
         }
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .initialized = true;
         Ok(failures)
     }
     pub fn facet(&self) -> Result<Facet> {
@@ -263,7 +284,7 @@ impl Surface {
                             })
                         },
                     );
-                    let mut members = Members::variant("main");
+                    let mut members = Members::new();
                     members.state("set", readable)?;
                     Ok(members)
                 },

@@ -28,6 +28,14 @@ struct State {
     flushes: VecDeque<Delivery>,
     later: Vec<Work>,
     soon: Option<Vec<Work>>,
+    diffs: HashMap<
+        usize,
+        (
+            crate::delta::Revision,
+            crate::delta::Revision,
+            Vec<crate::delta::Op>,
+        ),
+    >,
 }
 struct Inner {
     state: Mutex<State>,
@@ -183,6 +191,7 @@ impl Batch {
                 state.sending = false;
                 state.changed.clear();
                 state.flushes.clear();
+                state.diffs.clear();
                 let later = std::mem::take(&mut state.later);
                 if later.is_empty() {
                     commit.release(&mut state);
@@ -261,5 +270,29 @@ impl Batch {
     }
     pub fn flushing(&self, flush: impl FnOnce(&Context) -> Result<()> + Send + 'static) {
         lock(&self.0.state).flushes.push_back(Box::new(flush))
+    }
+    pub(crate) fn diff_cached(
+        &self,
+        before: &crate::delta::Revision,
+        after: &crate::delta::Revision,
+    ) -> Vec<crate::delta::Op> {
+        if !before.is_container() {
+            return crate::delta::diff_shared(before, after);
+        }
+        let id = before.identity();
+        {
+            let state = lock(&self.0.state);
+            if let Some((b, a, ops)) = state.diffs.get(&id)
+                && b.ptr_eq(before)
+                && a.ptr_eq(after)
+            {
+                return ops.clone();
+            }
+        }
+        let ops = crate::delta::diff_shared(before, after);
+        lock(&self.0.state)
+            .diffs
+            .insert(id, (before.clone(), after.clone(), ops.clone()));
+        ops
     }
 }

@@ -228,15 +228,23 @@ impl RemotePeer {
                             )?,
                         });
                     }
-                    let name =
-                        entry.methods.get(method as usize).cloned().ok_or_else(|| {
-                            Error::Invalid("call has unknown method index".into())
-                        })?;
+                    let name = entry
+                        .fenced_methods
+                        .front()
+                        .and_then(|(_, old)| old.get(method as usize))
+                        .or_else(|| entry.methods.get(method as usize))
+                        .cloned()
+                        .ok_or_else(|| Error::Invalid("call has unknown method index".into()))?;
                     (entry.held.clone(), name)
                 };
                 let contract = held.0.contract();
-                let declaration =
-                    contract.current().variants[&held.0.variant()?].methods[&held.1].clone();
+                let current = contract.current();
+                let granted = held.0.granted()?;
+                let declaration = granted_members(current, &granted)
+                    .methods
+                    .get(&held.1)
+                    .cloned()
+                    .ok_or_else(|| lacking(contract.name(), &held.1, "method", current))?;
                 if self.0.options.role == LinkRole::Child
                     && args
                         .as_ref()
@@ -366,6 +374,7 @@ impl RemotePeer {
                 subscriptions: Vec::new(),
                 events: Vec::new(),
                 methods: Vec::new(),
+                fenced_methods: VecDeque::new(),
             },
         );
         self.provider_state(hold, &key, state)
@@ -380,7 +389,7 @@ impl RemotePeer {
         };
         entry.subscriptions.clear();
         entry.events.clear();
-        entry.methods.clear();
+        let prev_methods = std::mem::take(&mut entry.methods);
         let held = &entry.held;
         match state {
             RefState::Loading => self.send(Body::Loading { hold: id }),
@@ -400,14 +409,11 @@ impl RemotePeer {
                 error: wire_error(&error.into())?,
             }),
             RefState::Live => {
-                let variant = held.variant()?;
+                let granted = held.granted()?;
                 let contract = held.contract();
-                let names = contract.variant_member_names(Some(&variant))?;
-                let variant = contract
-                    .variant_order()
-                    .iter()
-                    .position(|n| n == &variant)
-                    .ok_or_else(|| Error::Invalid("unknown live variant".into()))?;
+                let version = contract.current();
+                let names = member_order(&granted_members(version, &granted));
+                let grant_indices = crate::contracts::grant_indexes(version, &granted);
                 let mut members = Vec::new();
                 let mut failed = Vec::new();
                 let mut subscriptions = Vec::new();
@@ -424,7 +430,7 @@ impl RemotePeer {
                         }),
                     };
                     let peer = self.clone();
-                    let encoder = Arc::new(Mutex::new(Encoder::default()));
+                    let encoder = Arc::new(Mutex::new(None::<Encoder>));
                     let subscription = source.subscribe(
                         move |call, _| {
                             let mut entry = StateEntry {
@@ -435,7 +441,9 @@ impl RemotePeer {
                             };
                             match call {
                                 WatchCall::Value { ops, retired, .. } => {
-                                    let wire = lock(&encoder).encode(&ops)?;
+                                    let wire = lock(&encoder)
+                                        .get_or_insert_with(Encoder::default)
+                                        .encode(&ops)?;
                                     entry.members.push((
                                         index as u64,
                                         Part::origin(JsonValue::Array(wire).to_json()?, true)?,
@@ -487,12 +495,16 @@ impl RemotePeer {
                 }
                 entry.methods = names.methods;
                 entry.subscriptions = subscriptions;
-                self.send_replica(Body::Bound(vec![BoundEntry {
+                let seq = self.send_replica(Body::Bound(vec![BoundEntry {
                     hold: id,
-                    variant: variant as u64,
+                    granted: grant_indices,
                     members,
                     failed,
-                }]))
+                }]))?;
+                if !prev_methods.is_empty() {
+                    entry.fenced_methods.push_back((seq, prev_methods));
+                }
+                Ok(())
             }
         }
     }
@@ -504,12 +516,10 @@ impl Provided {
             Self::Routed(held) => held.state(),
         }
     }
-    fn variant(&self) -> Result<String> {
+    fn granted(&self) -> Result<Arc<BTreeSet<String>>> {
         match self {
-            Self::Local(held) => held.variant(),
-            Self::Routed(held) => held
-                .variant()
-                .ok_or_else(|| ChordError::new("not_ready", "reference is not bound").into()),
+            Self::Local(held) => held.granted(),
+            Self::Routed(held) => Ok(held.granted()),
         }
     }
     fn contract(&self) -> Arc<Contract> {

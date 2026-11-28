@@ -2,7 +2,7 @@ use pi_rs_chord::{
     Error, Result,
     link::{
         self, Body, Channel, ChannelHandler, ChannelOptions, Codec, IpcLink, IpcPort, Link,
-        Message, WebSocketLink, WebSocketPort,
+        LinkCloseReason, Message, WebSocketLink, WebSocketPort,
     },
     sync::SyncFuture,
 };
@@ -94,7 +94,7 @@ impl ChannelHandler for Handler {
     fn opened(&self) {
         self.opened.notify_one();
     }
-    fn closed(&self) {
+    fn closed(&self, _reason: LinkCloseReason) {
         self.closes.fetch_add(1, Ordering::Relaxed);
     }
     fn message(&self, message: Message) -> SyncFuture<()> {

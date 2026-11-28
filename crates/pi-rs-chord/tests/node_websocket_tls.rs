@@ -64,14 +64,12 @@ async fn wss_link_performs_chord_handshake_rpc_and_rejects_untrusted_certs() -> 
         "network.counter",
         1,
         vec![],
-        IndexMap::from([(
-            "main".into(),
-            IndexMap::from([
-                ("value".into(), Member::State(int())),
-                ("add".into(), method(Some(int()), Some(int()))),
-                ("who".into(), method(None, Some(str()))),
-            ]),
-        )]),
+        IndexMap::from([
+            ("value".into(), Member::State(int())),
+            ("add".into(), method(Some(int()), Some(int()))),
+            ("who".into(), method(None, Some(str()))),
+        ]),
+        IndexMap::new(),
         Arc::new(|_| {
             pi_rs_chord::contracts::HostKind::new(
                 "server",
@@ -98,7 +96,7 @@ async fn wss_link_performs_chord_handshake_rpc_and_rejects_untrusted_certs() -> 
                 setup.serve(
                     ty.clone(),
                     move |_, _, _| {
-                        let mut members = Members::variant("main");
+                        let mut members = Members::new();
                         members.state("value", value.clone())?;
                         let value = value.clone();
                         members.method("add", move |args, _| {

@@ -141,6 +141,9 @@ pub fn map(value: JsonValue) -> JsonValue {
         ("patternProperties", node([("^.*$", value)])),
     ])
 }
+pub fn grantable(member: super::Member) -> super::Member {
+    super::Member::Grantable(Box::new(member))
+}
 pub fn method(args: Option<JsonValue>, result: Option<JsonValue>) -> super::Member {
     super::Member::Method {
         args: args.unwrap_or_else(nul),

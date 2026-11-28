@@ -10,6 +10,8 @@ type Method = Arc<dyn Fn(JsonValue, Ctx) -> SyncFuture<JsonValue> + Send + Sync>
 type Keyed = Arc<dyn Fn(JsonValue) -> Result<Source> + Send + Sync>;
 pub type QueryBuilder = Arc<dyn Fn(JsonValue) -> Result<crate::store::Query> + Send + Sync>;
 type EventListener = Arc<dyn Fn(JsonValue, u64) + Send + Sync>;
+pub type GrantableStateBuilder = Arc<dyn Fn(&mut ObjectSelf) -> Result<Source> + Send + Sync>;
+pub type GrantableEventBuilder = Arc<dyn Fn(&mut ObjectSelf) -> Result<EventChannel> + Send + Sync>;
 
 /// Native event broadcaster for contract `event` members.
 #[derive(Clone, Default)]
@@ -71,12 +73,13 @@ impl Drop for EventSubscription {
 
 #[derive(Clone)]
 pub struct Members {
-    pub variant: String,
     pub state: IndexMap<String, Source>,
     pub keyed: IndexMap<String, Keyed>,
     pub queries: IndexMap<String, IndexMap<String, QueryBuilder>>,
     pub methods: IndexMap<String, Method>,
     pub events: IndexMap<String, EventChannel>,
+    pub(super) grantable_state: IndexMap<String, GrantableStateBuilder>,
+    pub(super) grantable_events: IndexMap<String, GrantableEventBuilder>,
 }
 impl Default for Members {
     fn default() -> Self {
@@ -86,18 +89,13 @@ impl Default for Members {
 impl Members {
     pub fn new() -> Self {
         Self {
-            variant: crate::contracts::LOCAL.into(),
             state: IndexMap::new(),
             keyed: IndexMap::new(),
             queries: IndexMap::new(),
             methods: IndexMap::new(),
             events: IndexMap::new(),
-        }
-    }
-    pub fn variant(name: impl Into<String>) -> Self {
-        Self {
-            variant: name.into(),
-            ..Self::new()
+            grantable_state: IndexMap::new(),
+            grantable_events: IndexMap::new(),
         }
     }
     fn has_member(&self, name: &str) -> bool {
@@ -106,6 +104,8 @@ impl Members {
             || self.queries.contains_key(name)
             || self.methods.contains_key(name)
             || self.events.contains_key(name)
+            || self.grantable_state.contains_key(name)
+            || self.grantable_events.contains_key(name)
     }
     pub fn state(&mut self, name: impl Into<String>, source: Source) -> Result<()> {
         let name = name.into();
@@ -113,6 +113,18 @@ impl Members {
             return Err(Error::Invalid(format!("duplicate member {name}")));
         }
         self.state.insert(name, source);
+        Ok(())
+    }
+    pub fn grantable_state(
+        &mut self,
+        name: impl Into<String>,
+        build: impl Fn(&mut ObjectSelf) -> Result<Source> + Send + Sync + 'static,
+    ) -> Result<()> {
+        let name = name.into();
+        if self.has_member(&name) {
+            return Err(Error::Invalid(format!("duplicate member {name}")));
+        }
+        self.grantable_state.insert(name, Arc::new(build));
         Ok(())
     }
     pub fn keyed(
@@ -157,6 +169,18 @@ impl Members {
             return Err(Error::Invalid(format!("duplicate member {name}")));
         }
         self.events.insert(name, channel);
+        Ok(())
+    }
+    pub fn grantable_event(
+        &mut self,
+        name: impl Into<String>,
+        build: impl Fn(&mut ObjectSelf) -> Result<EventChannel> + Send + Sync + 'static,
+    ) -> Result<()> {
+        let name = name.into();
+        if self.has_member(&name) {
+            return Err(Error::Invalid(format!("duplicate member {name}")));
+        }
+        self.grantable_events.insert(name, Arc::new(build));
         Ok(())
     }
 }
@@ -209,7 +233,50 @@ impl FacetHost {
                 "serving remote objects requires a host principal and address".into(),
             ));
         }
-        let accepted = crate::contracts::check_accepts(&contract, &options.accepts)?;
+        let takes = contract.admission().is_some() || !contract.current().grants.is_empty();
+        if contract.kind() == ContractKind::Local && options.admit.is_some() {
+            return Err(Error::Invalid(format!(
+                "{}: only a remote type takes an admission (admit)",
+                contract.name()
+            )));
+        }
+        if !takes && options.admit.is_some() {
+            return Err(Error::Invalid(format!(
+                "{}: admit needs an admission, grantable members or flags in the contract",
+                contract.name()
+            )));
+        }
+        if takes && options.admit.is_none() {
+            return Err(Error::Invalid(format!(
+                "{}: its contract takes an admission (its admission, grantable members or flags): serve it with admit",
+                contract.name()
+            )));
+        }
+        let admission_fingerprint = if takes {
+            let admission_fp = contract
+                .admission()
+                .map(|a| JsonValue::String(a.fingerprint.as_str().into()))
+                .unwrap_or(JsonValue::Null);
+            let grants = JsonValue::Array(
+                contract
+                    .current()
+                    .grants
+                    .iter()
+                    .map(|g| JsonValue::String(g.as_str().into()))
+                    .collect(),
+            );
+            let normal = JsonValue::Object(IndexMap::from([
+                ("admission".into(), admission_fp),
+                ("grants".into(), grants),
+            ]));
+            Some(crate::contracts::fingerprint_of(&normal)?)
+        } else {
+            None
+        };
+        let provider = Arc::new(crate::data::args::Provider::bind(
+            (*contract).clone(),
+            options.accepts.clone(),
+        )?);
         self.types.insert(
             contract.name().into(),
             Arc::new(Served {
@@ -217,7 +284,8 @@ impl FacetHost {
                 contract,
                 factory: Arc::new(factory),
                 options,
-                accepted,
+                provider,
+                admission_fingerprint,
             }),
         );
         Ok(())
@@ -300,6 +368,7 @@ pub struct ObjectSelf {
     pub(super) contributions: Vec<(Registry<JsonValue, JsonValue>, JsonValue)>,
     pub(super) opens_natives: bool,
     pub(super) admitted: Option<JsonValue>,
+    pub(super) granted: BTreeSet<String>,
 }
 impl ObjectSelf {
     pub(super) fn new(
@@ -327,6 +396,7 @@ impl ObjectSelf {
             contributions: Vec::new(),
             opens_natives: false,
             admitted: None,
+            granted: BTreeSet::new(),
         }
     }
     pub fn batch(&self) -> Batch {
@@ -343,6 +413,9 @@ impl ObjectSelf {
     }
     pub fn admitted(&self) -> Option<&JsonValue> {
         self.admitted.as_ref()
+    }
+    pub fn granted(&self) -> &BTreeSet<String> {
+        &self.granted
     }
     pub fn get(&mut self, contract: Arc<Contract>, params: JsonValue) -> Result<Held> {
         crate::contracts::check_params(contract.params(), &params, "params")?;
@@ -481,6 +554,15 @@ impl ObjectSelf {
         definition: JobDefinition,
         implementation: JobImplementation,
     ) -> Result<JobBinding> {
+        if self.served.contract.kind() == ContractKind::Remote
+            && (self.served.contract.admission().is_some()
+                || !self.served.contract.current().grants.is_empty())
+        {
+            return Err(Error::Invalid(format!(
+                "{}: an admitted object cannot declare jobs",
+                self.served.contract.name()
+            )));
+        }
         if self.recorded.jobs.iter().any(|j| j.name == definition.name) {
             return Err(Error::Invalid(format!("duplicate job {}", definition.name)));
         }

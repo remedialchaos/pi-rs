@@ -43,17 +43,15 @@ impl Provider {
             }
             let mappings = accepts.get(&version.version);
             let mut entries = IndexMap::new();
-            for variant in version.variants.values() {
-                for (member, method) in &variant.methods {
-                    entries.insert(
-                        member.clone(),
-                        Entry {
-                            schema: method.args.clone(),
-                            mapping: mappings.and_then(|m| m.methods.get(member)).cloned(),
-                            validator: Mutex::new(None),
-                        },
-                    );
-                }
+            for (member, method) in &version.members.methods {
+                entries.insert(
+                    member.clone(),
+                    Entry {
+                        schema: method.args.clone(),
+                        mapping: mappings.and_then(|m| m.methods.get(member)).cloned(),
+                        validator: Mutex::new(None),
+                    },
+                );
             }
             table.insert(version.version, entries);
         }

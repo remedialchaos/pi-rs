@@ -157,11 +157,19 @@ pub struct RemoteListing {
     pub batches: Vec<BatchInfo>,
     pub snapshots: Vec<u64>,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RefusalReason {
+    ContentMismatch,
+    NextIdRegression,
+    ProtocolTooOld,
+}
 #[derive(Debug, PartialEq, Eq)]
 pub enum PutBatchResult {
     Created,
     Exists { to: u64, device: String },
     NotHead { head: u64 },
+    Refused { reason: RefusalReason },
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RemoteHistory {

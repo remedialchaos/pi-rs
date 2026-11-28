@@ -29,10 +29,27 @@ impl Codec {
         }
     }
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinkCloseReason {
+    Local,
+    Heartbeat,
+    Protocol,
+    Peer,
+}
+impl LinkCloseReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::Heartbeat => "heartbeat",
+            Self::Protocol => "protocol",
+            Self::Peer => "peer",
+        }
+    }
+}
 pub trait ChannelHandler: Send + Sync {
     fn opened(&self);
     fn message(&self, message: Message) -> SyncFuture<()>;
-    fn closed(&self);
+    fn closed(&self, reason: LinkCloseReason);
 }
 pub struct ChannelOptions {
     pub codec: Codec,
@@ -47,6 +64,7 @@ enum Phase {
 }
 struct State {
     phase: Phase,
+    closing: Option<LinkCloseReason>,
     last_received: u64,
     pinged: bool,
     pings: u64,
@@ -88,7 +106,7 @@ impl Channel {
             trace: None,
             old: false,
             body: Body::Hello {
-                protocol: 1,
+                protocol: u64::from(crate::data::PROTOCOL_VERSION),
                 incarnation: options.incarnation,
                 calls: options.calls,
             },
@@ -101,6 +119,7 @@ impl Channel {
             options,
             state: Mutex::new(State {
                 phase: Phase::Greeting(Vec::new()),
+                closing: None,
                 last_received: 0,
                 pinged: false,
                 pings: 0,
@@ -167,7 +186,7 @@ impl Channel {
                     };
                     if let Err(error) = result {
                         (c.options.report)(error);
-                        c.close();
+                        c.close_with(LinkCloseReason::Protocol);
                         return;
                     }
                 }
@@ -203,6 +222,16 @@ impl Channel {
         self.link.send(bytes)
     }
     pub fn close(&self) {
+        self.close_with(LinkCloseReason::Local);
+    }
+    fn close_with(&self, reason: LinkCloseReason) {
+        {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if matches!(state.phase, Phase::Closed) {
+                return;
+            }
+            state.closing.get_or_insert(reason);
+        }
         self.link.close();
         self.ended();
     }
@@ -211,11 +240,12 @@ impl Channel {
         if matches!(state.phase, Phase::Closed) {
             return;
         }
+        let reason = state.closing.unwrap_or(LinkCloseReason::Peer);
         state.phase = Phase::Closed;
         state.fences.clear();
         drop(state);
         self.closed.send_replace(true);
-        self.handler.closed();
+        self.handler.closed(reason);
     }
     fn handle(&self, bytes: Vec<u8>) -> Result<Option<SyncFuture<()>>> {
         let message = self.options.codec.decode(&bytes)?;
@@ -232,7 +262,7 @@ impl Channel {
             else {
                 return Err(invalid("handshake: message before hello"));
             };
-            if protocol != 1 {
+            if protocol != u64::from(crate::data::PROTOCOL_VERSION) {
                 return Err(invalid("handshake: incompatible protocol"));
             }
             let Phase::Greeting(queue) = std::mem::replace(
@@ -298,7 +328,7 @@ impl Channel {
         let silent = now.saturating_sub(state.last_received);
         if silent >= close {
             drop(state);
-            self.close();
+            self.close_with(LinkCloseReason::Heartbeat);
         } else if silent >= ping && !state.pinged && matches!(state.phase, Phase::Open { .. }) {
             state.pinged = true;
             state.pings += 1;
@@ -342,7 +372,6 @@ impl Channel {
 }
 impl Drop for Channel {
     fn drop(&mut self) {
-        self.link.close();
-        self.ended();
+        self.close_with(LinkCloseReason::Local);
     }
 }

@@ -1,11 +1,12 @@
 //! Chord errors, principal identity and compiled schema checks.
-use crate::{Error, Result};
+use crate::{Error, Result, json::JsonValue};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 pub mod args;
+pub use crate::contracts::message::{MessageData, MessageParam, message_schema};
 
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 pub const ERROR_CODES: [&str; 9] = [
     "invalid",
     "contract_mismatch",
@@ -167,11 +168,78 @@ pub fn waiting_for(blocker: &str, error: &ChordError) -> FailureCause {
         },
     }
 }
+pub fn same_json(left: &Value, right: &Value, skip: Option<&str>) -> bool {
+    match (left, right) {
+        (Value::Null, Value::Null) => true,
+        (Value::Bool(a), Value::Bool(b)) => a == b,
+        (Value::String(a), Value::String(b)) => a == b,
+        (Value::Number(a), Value::Number(b)) => match (a.as_f64(), b.as_f64()) {
+            (Some(x), Some(y)) => x == y,
+            _ => a == b,
+        },
+        (Value::Array(a), Value::Array(b)) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(x, y)| same_json(x, y, None))
+        }
+        (Value::Object(a), Value::Object(b)) => {
+            let mut count = 0usize;
+            for (k, v) in a {
+                if skip == Some(k.as_str()) {
+                    continue;
+                }
+                let Some(other) = b.get(k) else {
+                    return false;
+                };
+                if !same_json(v, other, None) {
+                    return false;
+                }
+                count += 1;
+            }
+            let expected = b.keys().filter(|k| skip != Some(k.as_str())).count();
+            count == expected
+        }
+        _ => false,
+    }
+}
+pub fn same_json_value(left: &JsonValue, right: &JsonValue, skip: Option<&str>) -> bool {
+    match (left, right) {
+        (JsonValue::Null, JsonValue::Null) => true,
+        (JsonValue::Bool(a), JsonValue::Bool(b)) => a == b,
+        (JsonValue::String(a), JsonValue::String(b)) => a == b,
+        (JsonValue::Number(a), JsonValue::Number(b)) => a == b,
+        (JsonValue::Array(a), JsonValue::Array(b)) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(x, y)| same_json_value(x, y, None))
+        }
+        (JsonValue::Object(a), JsonValue::Object(b)) => {
+            let skip_key = skip.map(crate::json::JsonString::from);
+            let mut count = 0usize;
+            for (k, v) in a {
+                if skip_key.as_ref() == Some(k) {
+                    continue;
+                }
+                let Some(other) = b.get(k) else {
+                    return false;
+                };
+                if !same_json_value(v, other, None) {
+                    return false;
+                }
+                count += 1;
+            }
+            let expected = b.keys().filter(|k| skip_key.as_ref() != Some(*k)).count();
+            count == expected
+        }
+        _ => false,
+    }
+}
 pub fn same_cause(a: &FailureCause, b: &FailureCause) -> bool {
     a.kind == b.kind
         && a.error.code == b.error.code
         && a.error.reason == b.error.reason
         && a.error.message == b.error.message
+        && match (&a.error.details, &b.error.details) {
+            (None, None) => true,
+            (Some(x), Some(y)) => same_json(x, y, None),
+            _ => false,
+        }
 }
 
 /// Object keys use JavaScript's UTF-16 lexical ordering, not UTF-8 byte ordering.
@@ -219,6 +287,114 @@ pub fn canonical_json(value: &Value) -> Result<String> {
         primitive => crate::json::stringify(primitive),
     }
 }
+pub fn canonical_json_only(value: &JsonValue) -> Result<String> {
+    let mut out = String::new();
+    write_canonical_json_only(value, &mut out)?;
+    Ok(out)
+}
+fn write_canonical_json_only(value: &JsonValue, out: &mut String) -> Result<()> {
+    match value {
+        JsonValue::Null => out.push_str("null"),
+        JsonValue::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        JsonValue::Number(n) => {
+            if !n.is_finite() {
+                return Err(ChordError::invalid(
+                    "args",
+                    format!("a query's arguments are JSON only, not {n}"),
+                    None,
+                )
+                .into());
+            }
+            out.push_str(&crate::json::number_to_string(*n));
+        }
+        JsonValue::String(s) => out.push_str(&s.to_json()),
+        JsonValue::Array(items) => {
+            out.push('[');
+            for (index, item) in items.iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                write_canonical_json_only(item, out)?;
+            }
+            out.push(']');
+        }
+        JsonValue::Object(map) => {
+            let mut keys: Vec<_> = map.keys().collect();
+            keys.sort();
+            out.push('{');
+            for (index, key) in keys.into_iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                out.push_str(&key.to_json());
+                out.push(':');
+                write_canonical_json_only(&map[key], out)?;
+            }
+            out.push('}');
+        }
+    }
+    Ok(())
+}
+pub fn canonical_schema_json_only(value: &pi_rs_schema::Value) -> Result<String> {
+    let mut out = String::new();
+    write_canonical_schema_json_only(value, &mut out)?;
+    Ok(out)
+}
+fn write_canonical_schema_json_only(value: &pi_rs_schema::Value, out: &mut String) -> Result<()> {
+    match value {
+        pi_rs_schema::Value::Null => out.push_str("null"),
+        pi_rs_schema::Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        pi_rs_schema::Value::Number(n) => {
+            if !n.is_finite() {
+                return Err(ChordError::invalid(
+                    "args",
+                    format!("a query's arguments are JSON only, not {n}"),
+                    None,
+                )
+                .into());
+            }
+            out.push_str(&crate::json::number_to_string(*n));
+        }
+        pi_rs_schema::Value::String(s) => {
+            out.push_str(&crate::json::JsonString::from(s.as_str()).to_json())
+        }
+        pi_rs_schema::Value::Bytes(_)
+        | pi_rs_schema::Value::BigInt(_)
+        | pi_rs_schema::Value::Undefined => {
+            return Err(ChordError::invalid(
+                "args",
+                "a query's arguments are JSON only, not bytes",
+                None,
+            )
+            .into());
+        }
+        pi_rs_schema::Value::Array(items) => {
+            out.push('[');
+            for (index, item) in items.iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                write_canonical_schema_json_only(item, out)?;
+            }
+            out.push(']');
+        }
+        pi_rs_schema::Value::Object(map) => {
+            let mut keys: Vec<_> = map.keys().collect();
+            keys.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
+            out.push('{');
+            for (index, key) in keys.into_iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                out.push_str(&crate::json::JsonString::from(key.as_str()).to_json());
+                out.push(':');
+                write_canonical_schema_json_only(&map[key], out)?;
+            }
+            out.push('}');
+        }
+    }
+    Ok(())
+}
 pub fn principal_key(principal: &Value) -> Result<String> {
     canonical_json(principal)
 }
@@ -232,6 +408,9 @@ pub fn same_principal(principal: Option<&Value>, other: &Value) -> Result<bool> 
     })
 }
 pub fn join_key(parts: &[String]) -> String {
+    if !parts.iter().any(|p| p.contains(['\\', '|'])) {
+        return parts.join("|");
+    }
     parts
         .iter()
         .map(|p| p.replace('\\', "\\\\").replace('|', "\\|"))

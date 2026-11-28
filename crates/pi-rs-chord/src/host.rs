@@ -2,8 +2,8 @@
 use crate::{
     Error, Result,
     context::{AbortSubscription, Cancel, Context, lock},
-    contracts::{AcceptedVersion, AcceptsTable, Contract, ContractKind},
-    data::{ChordError, FailureCause, FailureKind},
+    contracts::{Contract, ContractKind, VersionData, granted_members, is_message_data},
+    data::{ChordError, FailureCause, FailureKind, same_cause, same_json_value},
     json::JsonValue,
     state::{Batch, NativeSource, Source, Subscription},
     store::StoreEngine,
@@ -152,20 +152,45 @@ pub type Admit = Arc<
 >;
 #[derive(Clone, Debug, PartialEq)]
 pub enum Admission<T> {
-    Allow { value: T },
-    Deny { reason: String },
+    Allow {
+        value: T,
+        granted: BTreeSet<String>,
+    },
+    Deny {
+        reason: String,
+        message: Option<JsonValue>,
+    },
 }
-pub fn allow<T>(value: T) -> Admission<T> {
-    Admission::Allow { value }
+pub fn allow<T>(value: T, granted: impl IntoIterator<Item = impl Into<String>>) -> Admission<T> {
+    Admission::Allow {
+        value,
+        granted: granted.into_iter().map(Into::into).collect(),
+    }
 }
-pub fn deny<T>(reason: impl Into<String>) -> Admission<T> {
+pub fn deny<T>(reason: impl Into<String>, message: Option<JsonValue>) -> Admission<T> {
     Admission::Deny {
         reason: reason.into(),
+        message,
+    }
+}
+pub(crate) fn no_grants() -> Arc<BTreeSet<String>> {
+    static EMPTY: std::sync::OnceLock<Arc<BTreeSet<String>>> = std::sync::OnceLock::new();
+    EMPTY.get_or_init(|| Arc::new(BTreeSet::new())).clone()
+}
+pub(crate) fn lacking(label: &str, member: &str, what: &str, version: &VersionData) -> ChordError {
+    if version.grantable.contains(member) {
+        ChordError::new("forbidden", format!("{label} has not granted \"{member}\""))
+    } else {
+        ChordError::invalid(
+            "member",
+            format!("{label} has no {what} \"{member}\""),
+            None,
+        )
     }
 }
 #[derive(Clone, Default)]
 pub struct ServeOptions {
-    pub accepts: AcceptsTable,
+    pub accepts: crate::contracts::AcceptsTable,
     pub admit: Option<Admit>,
     pub linger: Duration,
 }
@@ -175,16 +200,65 @@ struct Served {
     contract: Arc<Contract>,
     factory: Factory,
     options: ServeOptions,
-    accepted: Vec<AcceptedVersion>,
+    provider: Arc<crate::data::args::Provider>,
+    admission_fingerprint: Option<String>,
 }
 impl Served {
     fn binds(&self, contract: &Contract) -> bool {
-        (self.contract.version() == contract.version()
-            && self.contract.fingerprint() == contract.fingerprint())
-            || self
-                .accepted
-                .iter()
-                .any(|v| v.version == contract.version() && v.fingerprint == contract.fingerprint())
+        self.provider
+            .binds(contract.version(), contract.fingerprint())
+    }
+    fn refusal(&self, version: u64) -> Option<ChordError> {
+        if version == self.contract.version() {
+            return None;
+        }
+        if !self
+            .provider
+            .accepted()
+            .iter()
+            .any(|v| v.version == version)
+        {
+            return Some(ChordError::new(
+                "contract_mismatch",
+                format!("{} v{version} is not served here", self.contract.name()),
+            ));
+        }
+        let old = &self.contract.version_at(version).ok()?.members;
+        let mappings = self.provider.accepts().get(&version)?;
+        for member in old.state.keys() {
+            if matches!(
+                mappings.state.get(member),
+                Some(crate::contracts::ValueMapping::Refuse)
+            ) {
+                return Some(ChordError::new(
+                    "contract_mismatch",
+                    format!("{} v{version} refuses \"{member}\"", self.contract.name()),
+                ));
+            }
+        }
+        for member in old.keyed.keys() {
+            if matches!(
+                mappings.keyed.get(member),
+                Some(crate::contracts::ValueMapping::Refuse)
+            ) {
+                return Some(ChordError::new(
+                    "contract_mismatch",
+                    format!("{} v{version} refuses \"{member}\"", self.contract.name()),
+                ));
+            }
+        }
+        for member in old.events.keys() {
+            if matches!(
+                mappings.events.get(member),
+                Some(crate::contracts::ValueMapping::Refuse)
+            ) {
+                return Some(ChordError::new(
+                    "contract_mismatch",
+                    format!("{} v{version} refuses \"{member}\"", self.contract.name()),
+                ));
+            }
+        }
+        None
     }
     fn singleton(&self) -> bool {
         self.contract.kind() == ContractKind::Local && self.contract.params().fields.is_empty()
@@ -297,6 +371,54 @@ struct Object {
     serial: tokio::sync::Mutex<()>,
     holders: Mutex<Vec<Weak<Binding>>>,
 }
+#[derive(Clone)]
+enum Verdict {
+    Allowed {
+        value: JsonValue,
+        granted: Arc<BTreeSet<String>>,
+    },
+    Denied {
+        reason: String,
+        message: Option<JsonValue>,
+        error: ChordError,
+    },
+}
+impl Verdict {
+    fn same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                Self::Allowed {
+                    value: a,
+                    granted: ga,
+                },
+                Self::Allowed {
+                    value: b,
+                    granted: gb,
+                },
+            ) => ga == gb && same_json_value(a, b, None),
+            (
+                Self::Denied {
+                    reason: ra,
+                    message: ma,
+                    ..
+                },
+                Self::Denied {
+                    reason: rb,
+                    message: mb,
+                    ..
+                },
+            ) => {
+                ra == rb
+                    && match (ma, mb) {
+                        (None, None) => true,
+                        (Some(x), Some(y)) => same_json_value(x, y, None),
+                        _ => false,
+                    }
+            }
+            _ => false,
+        }
+    }
+}
 struct ObjectState {
     served: Option<Arc<Served>>,
     phase: RefState,
@@ -309,6 +431,11 @@ struct ObjectState {
     recorded: Recorded,
     holds: usize,
     linger: u64,
+    granted: Arc<BTreeSet<String>>,
+    allowed: bool,
+    verdict: Option<Verdict>,
+    admitted_value: Option<JsonValue>,
+    admitted_fingerprint: Option<String>,
 }
 struct KeptContributions {
     owner: crate::registries::Contributor,
@@ -318,8 +445,11 @@ struct Instance {
     id: String,
     served: Arc<Served>,
     members: Members,
+    granted: Arc<BTreeSet<String>>,
+    admitted_value: Option<JsonValue>,
     context: Context,
     cancel: Cancel,
+    cancel_error: Mutex<Option<ChordError>>,
     calls: AtomicUsize,
     changed: watch::Sender<usize>,
     dependencies: Mutex<Vec<Held>>,
@@ -335,12 +465,18 @@ struct HeldKey {
     // Keep the provider source and subscription alive until the reference moves.
     pin: Option<(String, Source, Subscription)>,
 }
+type GrantPair = (Arc<BTreeSet<String>>, Arc<BTreeSet<String>>);
 struct Binding {
     batch: Batch,
     object: Mutex<Option<Arc<Object>>>,
     contract: Arc<Contract>,
     state: NativeSource<RefState>,
     released: AtomicBool,
+    decided: AtomicBool,
+    was_live: AtomicBool,
+    granted: Mutex<Arc<BTreeSet<String>>>,
+    projection: Mutex<Option<GrantPair>>,
+    waited: Mutex<Option<FailureCause>>,
     abort: Mutex<Option<AbortSubscription>>,
     caller: Caller,
     members: Mutex<IndexMap<String, Source>>,
@@ -418,6 +554,9 @@ impl Drop for CallScope {
     }
 }
 impl Host {
+    pub(crate) fn report(&self, error: HostError) {
+        (self.0.options.on_error)(error);
+    }
     pub(crate) fn keep_peer(&self, peer: crate::remote::RemotePeer) {
         let mut state = lock(&self.0.state);
         if state.closed {
@@ -566,6 +705,10 @@ impl Host {
                             |_| {},
                         ),
                         state: Mutex::new(ObjectState {
+                            allowed: served.as_ref().is_none_or(|s| {
+                                s.contract.kind() != ContractKind::Remote
+                                    || s.options.admit.is_none()
+                            }),
                             served,
                             phase: RefState::Loading,
                             attempt: None,
@@ -577,6 +720,10 @@ impl Host {
                             recorded: Recorded::default(),
                             holds: 0,
                             linger: 0,
+                            granted: no_grants(),
+                            verdict: None,
+                            admitted_value: None,
+                            admitted_fingerprint: None,
                         }),
                         changed,
                         serial: tokio::sync::Mutex::new(()),
@@ -591,14 +738,38 @@ impl Host {
             state.holds += 1;
             state.linger += 1;
         }
+        let (initial_phase, initial_granted) = {
+            let state = lock(&object.state);
+            let granted = project_grants(&contract, &state.granted);
+            (object.phase_for_parts(&state, &contract, None), granted)
+        };
+        let initial_decided = matches!(initial_phase, RefState::Live)
+            || matches!(
+                &initial_phase,
+                RefState::Failed { cause, .. } if cause.kind == FailureKind::Denied
+            );
+        let initial_was_live = matches!(initial_phase, RefState::Live);
+        let initial_waited = match &initial_phase {
+            RefState::Failed { cause, .. } if cause.kind == FailureKind::Waiting => {
+                Some(cause.clone())
+            }
+            _ => None,
+        };
         let held = Held(Arc::new(Binding {
             batch: self.batch(),
-            state: NativeSource::new(self.0.batch.clone(), object.phase_for(&contract), |a, b| {
-                a == b
-            }),
+            state: NativeSource::new(self.0.batch.clone(), initial_phase, |a, b| a == b),
             object: Mutex::new(Some(object.clone())),
             contract,
             released: AtomicBool::new(false),
+            decided: AtomicBool::new(initial_decided),
+            was_live: AtomicBool::new(initial_was_live),
+            granted: Mutex::new(if initial_was_live {
+                initial_granted
+            } else {
+                no_grants()
+            }),
+            projection: Mutex::new(None),
+            waited: Mutex::new(initial_waited),
             abort: Mutex::new(None),
             caller,
             members: Mutex::new(IndexMap::new()),
@@ -663,6 +834,9 @@ impl Host {
             .collect::<Vec<_>>();
         let mut entries = Vec::new();
         for object in objects {
+            if !lock(&object.state).allowed {
+                continue;
+            }
             for holder in lock(&object.holders).iter().filter_map(Weak::upgrade) {
                 if !holder.released.load(Ordering::Acquire) {
                     entries.push(Presence {
@@ -699,23 +873,97 @@ impl Host {
         self.0.http.last_good()
     }
 }
+fn project_grants(contract: &Contract, target: &Arc<BTreeSet<String>>) -> Arc<BTreeSet<String>> {
+    if target.is_empty() {
+        return no_grants();
+    }
+    let allowed: BTreeSet<&str> = contract
+        .current()
+        .grants
+        .iter()
+        .map(String::as_str)
+        .collect();
+    if target.iter().all(|name| allowed.contains(name.as_str())) {
+        return target.clone();
+    }
+    let projected: BTreeSet<String> = target
+        .iter()
+        .filter(|name| allowed.contains(name.as_str()))
+        .cloned()
+        .collect();
+    if projected.is_empty() {
+        no_grants()
+    } else {
+        Arc::new(projected)
+    }
+}
+
 impl Object {
-    fn phase_for(&self, contract: &Contract) -> RefState {
+    fn old_serves(&self, state: &ObjectState, contract: &Contract) -> bool {
+        state.old.as_ref().is_some_and(|old| {
+            old.served.binds(contract) && old.served.refusal(contract.version()).is_none()
+        })
+    }
+    fn phase_for_holder(&self, holder: &Binding) -> RefState {
         let state = lock(&self.state);
-        if let Some(served) = &state.served
-            && !served.binds(contract)
-            && !matches!(state.phase, RefState::Ended { .. })
-        {
-            return RefState::Failed {
-                cause: FailureCause {
-                    kind: FailureKind::Waiting,
-                    error: ChordError::new(
-                        "contract_mismatch",
-                        format!("{} v{} is not served", contract.name(), contract.version()),
-                    ),
-                },
-                retry_at: None,
+        self.phase_for_parts(&state, &holder.contract, Some(&holder.waited))
+    }
+    fn phase_for_parts(
+        &self,
+        state: &ObjectState,
+        contract: &Contract,
+        waited: Option<&Mutex<Option<FailureCause>>>,
+    ) -> RefState {
+        if matches!(state.phase, RefState::Ended { .. }) {
+            if let Some(waited) = waited {
+                *lock(waited) = None;
+            }
+            return state.phase.clone();
+        }
+        if let Some(served) = &state.served {
+            let waiting_error = if !served.binds(contract) {
+                Some(ChordError::new(
+                    "contract_mismatch",
+                    format!("{} v{} is not served", contract.name(), contract.version()),
+                ))
+            } else {
+                let unfit_always = matches!(state.phase, RefState::Live)
+                    || matches!(
+                        &state.phase,
+                        RefState::Failed { cause, .. } if cause.kind == FailureKind::Denied
+                    );
+                if unfit_always || !self.old_serves(state, contract) {
+                    served.refusal(contract.version())
+                } else {
+                    None
+                }
             };
+            if let Some(error) = waiting_error {
+                let cause = FailureCause {
+                    kind: FailureKind::Waiting,
+                    error,
+                };
+                let cause = if let Some(waited) = waited {
+                    let mut last = lock(waited);
+                    if let Some(existing) = last.as_ref()
+                        && same_cause(existing, &cause)
+                    {
+                        existing.clone()
+                    } else {
+                        *last = Some(cause.clone());
+                        cause
+                    }
+                } else {
+                    cause
+                };
+                return RefState::Failed {
+                    cause,
+                    retry_at: None,
+                };
+            }
+        }
+        if let Some(waited) = waited {
+            *lock(waited) = None;
         }
         state.phase.clone()
     }
@@ -727,23 +975,45 @@ impl Object {
             .collect::<Vec<_>>();
         for holder in holders {
             if !holder.released.load(Ordering::Acquire) {
-                let phase = self.phase_for(&holder.contract);
-                if matches!(phase, RefState::Live) {
-                    let instance = lock(&self.state).attempt.clone();
-                    if let Some(instance) = instance {
-                        holder.forward(&instance)?;
+                let phase = self.phase_for_holder(&holder);
+                match &phase {
+                    RefState::Live => {
+                        let (instance, target_granted) = {
+                            let state = lock(&self.state);
+                            (state.attempt.clone(), state.granted.clone())
+                        };
+                        holder.update_projection(&target_granted);
+                        holder.decided.store(true, Ordering::Release);
+                        holder.was_live.store(true, Ordering::Release);
+                        if let Some(instance) = instance {
+                            holder.forward(&instance)?;
+                        }
                     }
-                } else if let RefState::Ended { error } = &phase {
-                    lock(&holder.subscriptions).clear();
-                    let sources = lock(&holder.members).values().cloned().collect::<Vec<_>>();
-                    for source in sources {
-                        source.detach(error.to_string());
+                    RefState::Ended { error } => {
+                        holder.was_live.store(false, Ordering::Release);
+                        *lock(&holder.bound_instance) = None;
+                        lock(&holder.subscriptions).clear();
+                        let sources = lock(&holder.members).values().cloned().collect::<Vec<_>>();
+                        for source in sources {
+                            source.detach(error.to_string());
+                        }
                     }
-                } else if let RefState::Failed { cause, .. } = &phase {
-                    lock(&holder.subscriptions).clear();
-                    let sources = lock(&holder.members).values().cloned().collect::<Vec<_>>();
-                    for source in sources {
-                        source.fail(cause.error.to_string(), &Context::background())?;
+                    RefState::Failed { cause, .. } => {
+                        holder.was_live.store(false, Ordering::Release);
+                        *lock(&holder.bound_instance) = None;
+                        if cause.kind == FailureKind::Denied {
+                            holder.decided.store(true, Ordering::Release);
+                            *lock(&holder.granted) = no_grants();
+                            *lock(&holder.projection) = None;
+                        }
+                        lock(&holder.subscriptions).clear();
+                        let sources = lock(&holder.members).values().cloned().collect::<Vec<_>>();
+                        for source in sources {
+                            source.fail(cause.error.to_string(), &Context::background())?;
+                        }
+                    }
+                    RefState::Loading => {
+                        *lock(&holder.bound_instance) = None;
                     }
                 }
                 holder.state.set(phase, &Context::background())?;
@@ -760,6 +1030,11 @@ impl Held {
             state: NativeSource::new(batch, RefState::Loading, |a, b| a == b),
             contract,
             released: AtomicBool::new(false),
+            decided: AtomicBool::new(false),
+            was_live: AtomicBool::new(false),
+            granted: Mutex::new(no_grants()),
+            projection: Mutex::new(None),
+            waited: Mutex::new(None),
             abort: Mutex::new(None),
             caller: Caller {
                 principal: None,
@@ -776,6 +1051,43 @@ impl Held {
     }
     pub fn contract(&self) -> Arc<Contract> {
         self.0.contract.clone()
+    }
+    pub fn was_live(&self) -> bool {
+        self.0.was_live.load(Ordering::Acquire)
+    }
+    pub fn granted(&self) -> Result<Arc<BTreeSet<String>>> {
+        if self.0.released.load(Ordering::Acquire) {
+            return Err(released("ended", "reference released"));
+        }
+        if let Some(object) = lock(&self.0.object).clone() {
+            let state = lock(&object.state);
+            let denied = matches!(
+                &state.phase,
+                RefState::Failed { cause, .. } if cause.kind == FailureKind::Denied
+            );
+            if denied {
+                drop(state);
+                *lock(&self.0.granted) = no_grants();
+                *lock(&self.0.projection) = None;
+            } else if matches!(state.phase, RefState::Live) {
+                let target = state.granted.clone();
+                drop(state);
+                self.0.update_projection(&target);
+            }
+        }
+        Ok(lock(&self.0.granted).clone())
+    }
+    pub fn exposes(&self, member: &str) -> Result<bool> {
+        if self.0.released.load(Ordering::Acquire) {
+            return Err(released("ended", "reference released"));
+        }
+        if !self.0.contract.current().grantable.contains(member) {
+            return Ok(true);
+        }
+        if !self.0.decided.load(Ordering::Acquire) {
+            return Ok(true);
+        }
+        Ok(self.granted()?.contains(member))
     }
     pub fn release(&self) {
         if self.0.released.swap(true, Ordering::AcqRel) {
@@ -833,7 +1145,7 @@ impl Held {
                 if self.0.released.load(Ordering::Acquire) {
                     return Err(released("ended", "reference released"));
                 }
-                match object.phase_for(&self.0.contract) {
+                match object.phase_for_holder(&self.0) {
                     RefState::Live => return Ok(()),
                     RefState::Ended { error } => return Err(error.into()),
                     RefState::Failed { cause, .. }
@@ -859,17 +1171,10 @@ impl Held {
         if self.0.released.load(Ordering::Acquire) {
             return Err(released("ended", "reference released"));
         }
-        if !self
-            .0
-            .contract
-            .current()
-            .variants
-            .values()
-            .any(|v| v.state.contains_key(name))
-        {
+        if !self.0.contract.current_members().state.contains_key(name) {
             return Err(ChordError::invalid(
                 "member",
-                format!("unknown state member {name}"),
+                format!("{} has no state member \"{name}\"", self.0.contract.name()),
                 None,
             )
             .into());
@@ -888,21 +1193,23 @@ impl Held {
                 self.0.forward(&instance)?;
             }
         }
-        Ok(lock(&self.0.members)
+        let proxy = lock(&self.0.members)
             .entry(name.into())
             .or_insert_with(|| Source::framed(self.0.batch.clone(), format!("held:{name}"), |_| {}))
-            .clone())
-    }
-    pub fn variant(&self) -> Result<String> {
-        let object = self.object()?;
-        let state = lock(&object.state);
-        Ok(state
-            .attempt
-            .as_ref()
-            .ok_or_else(|| ChordError::new("not_ready", "object is not live"))?
-            .members
-            .variant
-            .clone())
+            .clone();
+        if self.0.decided.load(Ordering::Acquire)
+            && self.0.contract.current().grantable.contains(name)
+            && !self.granted()?.contains(name)
+        {
+            let error = lacking(
+                self.0.contract.name(),
+                name,
+                "state member",
+                self.0.contract.current(),
+            );
+            let _ = proxy.fail(error.to_string(), &Context::background());
+        }
+        Ok(proxy)
     }
     pub fn keyed(&self, name: &str, key: &JsonValue) -> Result<Source> {
         let object = self.object()?;
@@ -910,7 +1217,10 @@ impl Held {
             .attempt
             .clone()
             .ok_or_else(|| ChordError::new("not_ready", "object is not live"))?;
-        let declaration = self.0.contract.current().variants[&instance.members.variant]
+        let declaration = self
+            .0
+            .contract
+            .current_members()
             .keyed
             .get(name)
             .ok_or_else(|| {
@@ -928,10 +1238,24 @@ impl Held {
 
     pub fn query(&self, member: &str, name: &str, args: JsonValue) -> Result<crate::store::Query> {
         let object = self.object()?;
-        let instance = lock(&object.state)
-            .attempt
-            .clone()
-            .ok_or_else(|| ChordError::new("not_ready", "object is not live"))?;
+        let instance = {
+            let state = lock(&object.state);
+            if matches!(state.phase, RefState::Loading)
+                && !object.old_serves(&state, &self.0.contract)
+            {
+                return Err(ChordError::new(
+                    "not_ready",
+                    format!("{}: not live yet", self.0.contract.name()),
+                )
+                .into());
+            }
+            state
+                .attempt
+                .as_ref()
+                .or(state.old.as_ref())
+                .cloned()
+                .ok_or_else(|| ChordError::new("not_ready", "object is not live"))?
+        };
         let build = instance
             .members
             .queries
@@ -940,8 +1264,7 @@ impl Held {
             .ok_or_else(|| {
                 ChordError::invalid("query", format!("unknown query {member}.{name}"), None)
             })?;
-        let schema = &self.0.contract.current().variants[&instance.members.variant].queries[member]
-            .args[name];
+        let schema = &self.0.contract.current_members().queries[member].args[name];
         crate::data::Validator::compile(&schema.schema.to_serde()?)?
             .check(&args.to_serde()?, name)?;
         build(args)
@@ -959,14 +1282,19 @@ impl Held {
         listener: impl Fn(JsonValue, u64) + Send + Sync + 'static,
     ) -> Result<EventSubscription> {
         let object = self.object()?;
+        if !self.0.contract.current_members().events.contains_key(name) {
+            return Err(
+                ChordError::invalid("event", format!("unknown event member {name}"), None).into(),
+            );
+        }
         let state = lock(&object.state);
         let instance = state
             .attempt
             .as_ref()
             .ok_or_else(|| ChordError::new("not_ready", "object is not live"))?;
-        let channel = instance.members.events.get(name).ok_or_else(|| {
-            ChordError::invalid("event", format!("unknown event member {name}"), None)
-        })?;
+        let Some(channel) = instance.members.events.get(name) else {
+            return Ok(EventChannel::default().subscribe_at(listener));
+        };
         Ok(channel.subscribe_at(listener))
     }
     pub fn retry(&self) -> Result<()> {
@@ -976,6 +1304,20 @@ impl Held {
     }
 }
 impl Binding {
+    fn update_projection(&self, target: &Arc<BTreeSet<String>>) {
+        let mut cache = lock(&self.projection);
+        let projected = if let Some((from, to)) = cache.as_ref()
+            && Arc::ptr_eq(from, target)
+        {
+            to.clone()
+        } else {
+            let next = project_grants(&self.contract, target);
+            *cache = Some((target.clone(), next.clone()));
+            next
+        };
+        drop(cache);
+        *lock(&self.granted) = projected;
+    }
     fn pin_key(&self, instance: &Instance, name: &str, key: &str) -> Result<Source> {
         let slot = (name.to_owned(), key.to_owned());
         let proxy = {
@@ -998,9 +1340,7 @@ impl Binding {
             ChordError::invalid("keyed", format!("unknown keyed member {name}"), None)
         })?;
         let source = resolve(JsonValue::String(key.into()))?;
-        let schema = &self.contract.current().variants[&instance.members.variant].keyed[name]
-            .snapshot
-            .schema;
+        let schema = &self.contract.current_members().keyed[name].snapshot.schema;
         let validator = crate::data::Validator::compile(&schema.to_serde()?)?;
         let value = source.value()?;
         validator.check(&value.to_json().to_serde()?, name)?;
@@ -1029,8 +1369,19 @@ impl Binding {
         lock(&self.subscriptions).clear();
         let object = lock(&self.object).clone().ok_or(Error::Closed)?;
         let host = Host(object.host.upgrade().ok_or(Error::Closed)?);
+        let projected = project_grants(&self.contract, &instance.granted);
+        let at = instance
+            .served
+            .contract
+            .version_at(self.contract.version())?;
+        let wanted = granted_members(at, &projected);
+        let mappings = instance
+            .served
+            .provider
+            .accepts()
+            .get(&self.contract.version());
         let mut subscriptions = Vec::new();
-        for (name, source) in &instance.members.state {
+        for name in wanted.state.keys() {
             let proxy = {
                 let mut members = lock(&self.members);
                 members
@@ -1038,17 +1389,163 @@ impl Binding {
                     .or_insert_with(|| Source::framed(host.batch(), format!("held:{name}"), |_| {}))
                     .clone()
             };
-            match source.value() {
-                Ok(value) => proxy.set_revision(value, &Context::background())?,
-                Err(error) => proxy.fail(error.to_string(), &Context::background())?,
+            let mapping = mappings.and_then(|m| m.state.get(name));
+            match mapping {
+                Some(crate::contracts::ValueMapping::Refuse) => {
+                    proxy.fail(
+                        ChordError::new(
+                            "contract_mismatch",
+                            format!(
+                                "{} v{} refuses \"{name}\"",
+                                self.contract.name(),
+                                self.contract.version()
+                            ),
+                        )
+                        .to_string(),
+                        &Context::background(),
+                    )?;
+                }
+                Some(crate::contracts::ValueMapping::Map(adapt)) => {
+                    if let Some(source) = instance.members.state.get(name) {
+                        let adapt_val = |v: &crate::delta::Revision| -> Result<JsonValue> {
+                            let adapted =
+                                adapt(pi_rs_schema::Value::from(&v.to_json().to_serde()?))?;
+                            let json = serde_json::Value::try_from(adapted)
+                                .map_err(|e| Error::Invalid(e.to_string()))?;
+                            Ok(JsonValue::from_serde(json))
+                        };
+                        match source.value().and_then(|v| adapt_val(&v)) {
+                            Ok(value) => proxy.set(value, &Context::background())?,
+                            Err(error) => proxy.fail(error.to_string(), &Context::background())?,
+                        }
+                        let adapt = adapt.clone();
+                        let proxy = proxy.clone();
+                        subscriptions.push(source.subscribe(
+                            move |call, context| match call {
+                                crate::watch::WatchCall::Value { value, .. } => {
+                                    let val = (|| -> Result<JsonValue> {
+                                        let adapted =
+                                            adapt(pi_rs_schema::Value::from(&value.to_serde()?))?;
+                                        let json = serde_json::Value::try_from(adapted)
+                                            .map_err(|e| Error::Invalid(e.to_string()))?;
+                                        Ok(JsonValue::from_serde(json))
+                                    })();
+                                    match val {
+                                        Ok(v) => proxy.set(v, context),
+                                        Err(e) => proxy.fail(e.to_string(), context),
+                                    }
+                                }
+                                crate::watch::WatchCall::Failed { error } => {
+                                    proxy.fail(error, context)
+                                }
+                            },
+                            |_| {},
+                        ));
+                    } else {
+                        let current_granted =
+                            granted_members(instance.served.contract.current(), &instance.granted);
+                        let sources: Vec<(String, Source)> = current_granted
+                            .state
+                            .keys()
+                            .filter_map(|k| {
+                                instance
+                                    .members
+                                    .state
+                                    .get(k)
+                                    .map(|s| (k.clone(), s.clone()))
+                            })
+                            .collect();
+                        let compute = {
+                            let sources = sources.clone();
+                            let adapt = adapt.clone();
+                            move || -> Result<JsonValue> {
+                                let mut map = indexmap::IndexMap::new();
+                                for (k, s) in &sources {
+                                    let v = s.value()?.to_json().to_serde()?;
+                                    map.insert(k.clone(), pi_rs_schema::Value::from(&v));
+                                }
+                                let adapted = adapt(pi_rs_schema::Value::Object(map))?;
+                                let json = serde_json::Value::try_from(adapted)
+                                    .map_err(|e| Error::Invalid(e.to_string()))?;
+                                Ok(JsonValue::from_serde(json))
+                            }
+                        };
+                        match compute() {
+                            Ok(value) => proxy.set(value, &Context::background())?,
+                            Err(error) => proxy.fail(error.to_string(), &Context::background())?,
+                        }
+                        for (_, s) in &sources {
+                            let proxy = proxy.clone();
+                            let sources = sources.clone();
+                            let adapt = adapt.clone();
+                            subscriptions.push(s.subscribe(
+                                move |call, context| match call {
+                                    crate::watch::WatchCall::Value { .. } => {
+                                        let res = (|| -> Result<JsonValue> {
+                                            let mut map = indexmap::IndexMap::new();
+                                            for (k, src) in &sources {
+                                                let v = src.value()?.to_json().to_serde()?;
+                                                map.insert(
+                                                    k.clone(),
+                                                    pi_rs_schema::Value::from(&v),
+                                                );
+                                            }
+                                            let adapted = adapt(pi_rs_schema::Value::Object(map))?;
+                                            let json = serde_json::Value::try_from(adapted)
+                                                .map_err(|e| Error::Invalid(e.to_string()))?;
+                                            Ok(JsonValue::from_serde(json))
+                                        })();
+                                        match res {
+                                            Ok(v) => proxy.set(v, context),
+                                            Err(e) => proxy.fail(e.to_string(), context),
+                                        }
+                                    }
+                                    crate::watch::WatchCall::Failed { error } => {
+                                        proxy.fail(error, context)
+                                    }
+                                },
+                                |_| {},
+                            ));
+                        }
+                    }
+                }
+                None => {
+                    if let Some(source) = instance.members.state.get(name) {
+                        match source.value() {
+                            Ok(value) => proxy.set_revision(value, &Context::background())?,
+                            Err(error) => proxy.fail(error.to_string(), &Context::background())?,
+                        }
+                        subscriptions.push(source.subscribe(
+                            move |call, context| match call {
+                                crate::watch::WatchCall::Value { value, .. } => {
+                                    proxy.set(value, context)
+                                }
+                                crate::watch::WatchCall::Failed { error } => {
+                                    proxy.fail(error, context)
+                                }
+                            },
+                            |_| {},
+                        ));
+                    } else {
+                        let error = lacking(
+                            self.contract.name(),
+                            name,
+                            "state member",
+                            instance.served.contract.current(),
+                        );
+                        proxy.fail(error.to_string(), &Context::background())?;
+                    }
+                }
             }
-            subscriptions.push(source.subscribe(
-                move |call, context| match call {
-                    crate::watch::WatchCall::Value { value, .. } => proxy.set(value, context),
-                    crate::watch::WatchCall::Failed { error } => proxy.fail(error, context),
-                },
-                |_| {},
-            ));
+        }
+        let existing: Vec<(String, Source)> = lock(&self.members)
+            .iter()
+            .filter(|(name, _)| !wanted.state.contains_key(*name))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        for (name, proxy) in existing {
+            let error = lacking(self.contract.name(), &name, "state member", at);
+            proxy.fail(error.to_string(), &Context::background())?;
         }
         *lock(&self.subscriptions) = subscriptions;
         let keys = lock(&self.keys)

@@ -361,11 +361,41 @@ impl Host {
                 let Some(target) = plugin.types.get(object.contract.name()).cloned() else {
                     continue;
                 };
+                let (skip_rehearsal, admitted_value, admitted_granted) = {
+                    let state = lock(&object.state);
+                    if target.options.admit.is_some() {
+                        if state.admitted_fingerprint.as_ref()
+                            != target.admission_fingerprint.as_ref()
+                            || !state.allowed
+                        {
+                            (true, None, BTreeSet::new())
+                        } else {
+                            (
+                                false,
+                                state.admitted_value.clone(),
+                                (*state.granted).clone(),
+                            )
+                        }
+                    } else {
+                        (false, None, BTreeSet::new())
+                    }
+                };
+                if skip_rehearsal {
+                    continue;
+                }
                 let mut recording =
                     ObjectSelf::new(self.clone(), object.clone(), target.clone(), true);
+                recording.admitted = admitted_value;
+                recording.granted = admitted_granted.clone();
                 let rehearsal =
                     (target.factory)(&object.params, object.principal.as_ref(), &mut recording)
-                        .and_then(|_| {
+                        .and_then(|mut members| {
+                            lifecycle::resolve_granted_members(
+                                &target.contract,
+                                &mut members,
+                                &admitted_granted,
+                                &mut recording,
+                            )?;
                             validate_recorded(&lock(&object.state).recorded, &recording.recorded)
                         });
                 if let Err(error) = rehearsal {

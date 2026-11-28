@@ -6,8 +6,12 @@ use crate::{
 };
 use indexmap::IndexMap;
 
+pub mod message;
 mod runtime;
 pub mod schema;
+pub use message::{
+    MessageData, MessageParam, is_message_data, is_message_data_serde, message_schema,
+};
 pub use runtime::*;
 
 pub const NORMAL_FORM_VERSION: u32 = 2;

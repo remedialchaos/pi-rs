@@ -2,14 +2,14 @@
 use crate::{
     Error, Result,
     context::{AbortSubscription, Cancel, Context, lock},
-    contracts::Contract,
+    contracts::{Contract, granted_members, member_order},
     data::{ChordError, FailureCause, FailureKind},
     delta::{Decoder, Encoder, Revision},
-    host::{Caller, Held, Host, RefState},
+    host::{Caller, Held, Host, HostError, RefState, lacking, no_grants},
     json::JsonValue,
     link::{
         Body, BoundEntry, Channel, ChannelHandler, ChannelOptions, Codec, FailedMember, Limits,
-        Link, Message, Part, Payload, StateEntry,
+        Link, LinkCloseReason, Message, Part, Payload, StateEntry,
     },
     state::{Batch, NativeSource, Source, Subscription},
     sync::SyncFuture,
@@ -17,11 +17,12 @@ use crate::{
 };
 use indexmap::IndexMap;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet, HashSet, VecDeque},
     sync::{
         Arc, Mutex, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
+    time::Duration,
 };
 use tokio::sync::{Semaphore, oneshot, watch};
 mod payload;
@@ -86,6 +87,7 @@ struct Serving {
     subscriptions: Vec<Subscription>,
     events: Vec<crate::host::EventSubscription>,
     methods: Vec<String>,
+    fenced_methods: VecDeque<(u64, Vec<String>)>,
 }
 #[derive(Clone)]
 enum Provided {
@@ -108,6 +110,8 @@ struct ReplicaFlow {
     scheduled: bool,
     in_flight: usize,
     events_in_flight: usize,
+    sent_seq: u64,
+    acked_seq: u64,
     queued: std::collections::VecDeque<Body>,
 }
 #[derive(Default)]
@@ -182,9 +186,9 @@ impl ChannelHandler for Handler {
             Ok(())
         })
     }
-    fn closed(&self) {
+    fn closed(&self, reason: LinkCloseReason) {
         if let Some(inner) = self.peer.upgrade() {
-            RemotePeer(inner).disconnected(self.epoch);
+            RemotePeer(inner).disconnected(self.epoch, reason);
         }
     }
 }
@@ -196,10 +200,12 @@ struct Reference {
     peer: Weak<Inner>,
     state: NativeSource<RefState>,
     changed: watch::Sender<u64>,
-    variant: Mutex<Option<String>>,
+    granted: Mutex<Arc<BTreeSet<String>>>,
+    decided: AtomicBool,
+    was_live: AtomicBool,
     members: Mutex<IndexMap<String, Source>>,
     events: Mutex<IndexMap<String, crate::host::EventChannel>>,
-    decoders: Mutex<Vec<Decoder>>,
+    decoders: Mutex<Vec<Option<Decoder>>>,
     released: AtomicBool,
     sent_epoch: AtomicU64,
     abort: Mutex<Option<AbortSubscription>>,
@@ -444,7 +450,7 @@ impl RemotePeer {
         }
         false
     }
-    fn disconnected(&self, epoch: u64) {
+    fn disconnected(&self, epoch: u64, reason: LinkCloseReason) {
         let old = {
             let mut connection = lock(&self.0.connection);
             if connection.changing
@@ -458,8 +464,32 @@ impl RemotePeer {
             connection.channel.take()
         };
         drop(old);
+        if reason == LinkCloseReason::Heartbeat {
+            let role = match self.0.options.role {
+                LinkRole::Parent => "parent",
+                LinkRole::Child => "child",
+                LinkRole::Route => "route",
+            };
+            (self.0.options.report)(format!("link_closed: heartbeat ({role})"));
+            if let Some(host) = self
+                .0
+                .host
+                .as_ref()
+                .and_then(crate::host::WeakHost::upgrade)
+            {
+                host.report(HostError {
+                    kind: "link_closed".into(),
+                    plugin: None,
+                    object: None,
+                    error: format!("heartbeat ({role})"),
+                });
+            }
+        }
         self.dropped();
         self.finish_change(None);
+    }
+    pub fn heartbeat(&self, paused: Duration, ping: Duration, close: Duration) -> Result<()> {
+        self.channel()?.heartbeat(paused, ping, close)
     }
     fn channel(&self) -> Result<Arc<Channel>> {
         self.channel_with_epoch().map(|(channel, _)| channel)
@@ -476,30 +506,45 @@ impl RemotePeer {
     fn send(&self, body: Body) -> Result<()> {
         self.channel()?.send(Message::new(body))
     }
-    fn send_replica(&self, body: Body) -> Result<()> {
-        {
+    fn send_replica(&self, body: Body) -> Result<u64> {
+        let seq = {
             let mut flow = lock(&self.0.replica);
+            flow.sent_seq += 1;
+            let seq = flow.sent_seq;
             if flow.in_flight == 2 {
                 flow.queued.push_back(body);
-                return Ok(());
+                return Ok(seq);
             }
             flow.in_flight += 1;
-        }
-        self.send(body)
+            seq
+        };
+        self.send(body)?;
+        Ok(seq)
     }
     fn acknowledge_replica(&self) -> Result<()> {
-        let next = {
+        let (acked_seq, next) = {
             let mut flow = lock(&self.0.replica);
             if flow.in_flight == 0 {
                 return Err(Error::Invalid("unsolicited replica acknowledgement".into()));
             }
             flow.in_flight -= 1;
+            flow.acked_seq += 1;
+            let acked_seq = flow.acked_seq;
             let next = flow.queued.pop_front();
             if next.is_some() {
                 flow.in_flight += 1;
             }
-            next
+            (acked_seq, next)
         };
+        for serving in lock(&self.0.serving).values_mut() {
+            while serving
+                .fenced_methods
+                .front()
+                .is_some_and(|(seq, _)| *seq <= acked_seq)
+            {
+                serving.fenced_methods.pop_front();
+            }
+        }
         if let Some(next) = next {
             self.send(next)?;
         }
@@ -526,7 +571,7 @@ impl RemotePeer {
                 std::mem::take(&mut flow.pending)
             };
             if !entries.is_empty() {
-                peer.send_replica(Body::State(entries))?;
+                let _ = peer.send_replica(Body::State(entries))?;
             }
             Ok(())
         });
@@ -636,7 +681,9 @@ impl RemotePeer {
             peer: Arc::downgrade(&self.0),
             state: NativeSource::new(self.0.batch.clone(), RefState::Loading, |a, b| a == b),
             changed,
-            variant: Mutex::new(None),
+            granted: Mutex::new(no_grants()),
+            decided: AtomicBool::new(false),
+            was_live: AtomicBool::new(false),
             members: Mutex::new(IndexMap::new()),
             events: Mutex::new(IndexMap::new()),
             decoders: Mutex::new(Vec::new()),
@@ -841,10 +888,9 @@ impl RemotePeer {
                     if !matches!(reference.state.value(), RefState::Live) {
                         continue;
                     }
-                    let Some(variant) = lock(&reference.variant).clone() else {
-                        continue;
-                    };
-                    let names = reference.contract.variant_member_names(Some(&variant))?;
+                    let granted = lock(&reference.granted).clone();
+                    let names =
+                        member_order(&granted_members(reference.contract.current(), &granted));
                     let name = names
                         .events
                         .get(event.member as usize)
@@ -870,27 +916,62 @@ impl RemotePeer {
         lock(&self.0.holds).get(&id).and_then(Weak::upgrade)
     }
     fn bound(&self, held: &Reference, entry: BoundEntry) -> Result<()> {
-        let variant = held
-            .contract
-            .variant_order()
-            .get(entry.variant as usize)
-            .cloned()
-            .ok_or_else(|| Error::Invalid("bound: unknown variant index".into()))?;
-        let names = held.contract.variant_member_names(Some(&variant))?.state;
-        let mut decoders = (0..names.len())
-            .map(|_| Decoder::default())
-            .collect::<Vec<_>>();
+        let current = held.contract.current();
+        let mut granted_set = BTreeSet::new();
+        for index in entry.granted {
+            let name = current.grants.get(index as usize).ok_or_else(|| {
+                Error::Invalid(format!("hold {}: no grant {index} in bound", entry.hold))
+            })?;
+            granted_set.insert(name.clone());
+        }
+        let granted = if granted_set.is_empty() {
+            no_grants()
+        } else {
+            let prev = lock(&held.granted).clone();
+            if *prev == granted_set {
+                prev
+            } else {
+                Arc::new(granted_set)
+            }
+        };
+        let names = member_order(&granted_members(current, &granted)).state;
+        let mut decoders = (0..names.len()).map(|_| None).collect::<Vec<_>>();
         let mut sources = lock(&held.members);
-        let present = entry
-            .members
-            .iter()
-            .map(|(i, _)| *i)
-            .chain(entry.failed.iter().map(|f| f.member))
-            .collect::<std::collections::BTreeSet<_>>();
-        if present.len() != names.len() || entry.members.len() + entry.failed.len() != names.len() {
+        let total = entry.members.len() + entry.failed.len();
+        if total != names.len() {
             return Err(Error::Invalid(
                 "bound: missing or duplicate state members".into(),
             ));
+        }
+        if total <= 32 {
+            let mut seen = Vec::with_capacity(total);
+            for idx in entry
+                .members
+                .iter()
+                .map(|(i, _)| *i)
+                .chain(entry.failed.iter().map(|f| f.member))
+            {
+                if idx as usize >= names.len() || seen.contains(&idx) {
+                    return Err(Error::Invalid(
+                        "bound: missing or duplicate state members".into(),
+                    ));
+                }
+                seen.push(idx);
+            }
+        } else {
+            let mut seen = HashSet::with_capacity(total);
+            for idx in entry
+                .members
+                .iter()
+                .map(|(i, _)| *i)
+                .chain(entry.failed.iter().map(|f| f.member))
+            {
+                if idx as usize >= names.len() || !seen.insert(idx) {
+                    return Err(Error::Invalid(
+                        "bound: missing or duplicate state members".into(),
+                    ));
+                }
+            }
         }
         for (index, part) in entry.members {
             let index = index as usize;
@@ -907,7 +988,7 @@ impl RemotePeer {
                 false,
                 &Context::background(),
             )?;
-            decoders[index] = Decoder::default();
+            decoders[index] = None;
         }
         for failed in entry.failed {
             let name = names
@@ -923,22 +1004,33 @@ impl RemotePeer {
         }
         for (name, source) in sources.iter() {
             if !names.contains(name) {
-                source.fail(
-                    "member is absent from the new variant",
-                    &Context::background(),
-                )?;
+                let error = lacking(held.contract.name(), name, "state member", current);
+                source.fail(error.to_string(), &Context::background())?;
             }
         }
         drop(sources);
         *lock(&held.decoders) = decoders;
-        *lock(&held.variant) = Some(variant);
+        *lock(&held.granted) = granted;
+        held.decided.store(true, Ordering::Release);
+        held.was_live.store(true, Ordering::Release);
         held.transition(RefState::Live)
     }
     fn patch(&self, held: &Reference, entry: StateEntry) -> Result<()> {
-        let variant = lock(&held.variant)
-            .clone()
-            .ok_or_else(|| Error::Invalid("state arrived before bound".into()))?;
-        let names = held.contract.variant_member_names(Some(&variant))?.state;
+        if !matches!(held.state.value(), RefState::Live) || !held.decided.load(Ordering::Acquire) {
+            return Err(Error::Invalid("state arrived before bound".into()));
+        }
+        let granted = lock(&held.granted).clone();
+        let names = member_order(&granted_members(held.contract.current(), &granted)).state;
+        check_unique_indices(
+            entry.members.iter().map(|(i, _)| *i),
+            names.len(),
+            "state: duplicate or unknown member index",
+        )?;
+        check_unique_indices(
+            entry.retired.iter().copied(),
+            names.len(),
+            "state: duplicate or unknown retired member",
+        )?;
         for (index, part) in entry.members {
             let index = index as usize;
             let name = names
@@ -948,10 +1040,13 @@ impl RemotePeer {
             else {
                 return Err(Error::Invalid("state: changes are an array".into()));
             };
-            let ops = lock(&held.decoders)
-                .get_mut(index)
-                .ok_or_else(|| Error::Invalid("state decoder is absent".into()))?
-                .decode(&wire)?;
+            let ops = {
+                let mut decoders = lock(&held.decoders);
+                let slot = decoders
+                    .get_mut(index)
+                    .ok_or_else(|| Error::Invalid("state decoder is absent".into()))?;
+                slot.get_or_insert_with(Decoder::default).decode(&wire)?
+            };
             let source = lock(&held.members)
                 .get(name)
                 .cloned()
@@ -993,10 +1088,50 @@ impl RemotePeer {
         Ok(())
     }
 }
+fn check_unique_indices(
+    indices: impl ExactSizeIterator<Item = u64>,
+    len: usize,
+    message: &str,
+) -> Result<()> {
+    let count = indices.len();
+    if count <= 32 {
+        let mut seen = Vec::with_capacity(count);
+        for index in indices {
+            if index as usize >= len || seen.contains(&index) {
+                return Err(Error::Invalid(message.into()));
+            }
+            seen.push(index);
+        }
+    } else {
+        let mut seen = HashSet::with_capacity(count);
+        for index in indices {
+            if index as usize >= len || !seen.insert(index) {
+                return Err(Error::Invalid(message.into()));
+            }
+        }
+    }
+    Ok(())
+}
 impl Reference {
     fn transition(&self, state: RefState) -> Result<()> {
         if self.released.load(Ordering::Acquire) {
             return Ok(());
+        }
+        match &state {
+            RefState::Live => {
+                self.was_live.store(true, Ordering::Release);
+            }
+            RefState::Failed { cause, .. } => {
+                self.was_live.store(false, Ordering::Release);
+                if cause.kind == FailureKind::Denied {
+                    self.decided.store(true, Ordering::Release);
+                    *lock(&self.granted) = no_grants();
+                }
+            }
+            RefState::Ended { .. } => {
+                self.was_live.store(false, Ordering::Release);
+            }
+            RefState::Loading => {}
         }
         let changed = self.changed.clone();
         self.state.set_with(state, &Context::background(), move || {
@@ -1017,14 +1152,7 @@ impl RemoteReference {
         name: &str,
         listener: impl Fn(JsonValue, u64) + Send + Sync + 'static,
     ) -> Result<crate::host::EventSubscription> {
-        if !self
-            .0
-            .contract
-            .current()
-            .variants
-            .values()
-            .any(|variant| variant.events.contains_key(name))
-        {
+        if !self.0.contract.current_members().events.contains_key(name) {
             return Err(
                 ChordError::invalid("event", format!("unknown event member {name}"), None).into(),
             );
@@ -1037,16 +1165,47 @@ impl RemoteReference {
     pub fn state(&self) -> NativeSource<RefState> {
         self.0.state.clone()
     }
-    pub fn variant(&self) -> Option<String> {
-        lock(&self.0.variant).clone()
+    pub fn granted(&self) -> Arc<BTreeSet<String>> {
+        lock(&self.0.granted).clone()
+    }
+    pub fn was_live(&self) -> bool {
+        self.0.was_live.load(Ordering::Acquire)
+    }
+    pub fn exposes(&self, member: &str) -> Result<bool> {
+        if self.0.released.load(Ordering::Acquire) {
+            return Err(ChordError::new("released", "reference released").into());
+        }
+        if !self.0.contract.current().grantable.contains(member) {
+            return Ok(true);
+        }
+        if !self.0.decided.load(Ordering::Acquire) {
+            return Ok(true);
+        }
+        Ok(lock(&self.0.granted).contains(member))
     }
     pub fn member(&self, name: &str) -> Result<Source> {
         if self.0.released.load(Ordering::Acquire) {
             return Err(ChordError::new("released", "reference released").into());
         }
-        lock(&self.0.members).get(name).cloned().ok_or_else(|| {
-            ChordError::new("not_ready", format!("state member {name} is not bound")).into()
-        })
+        if !self.0.contract.current_members().state.contains_key(name) {
+            return Err(ChordError::invalid(
+                "member",
+                format!("{} has no state member \"{name}\"", self.0.contract.name()),
+                None,
+            )
+            .into());
+        }
+        if let Some(source) = lock(&self.0.members).get(name).cloned() {
+            return Ok(source);
+        }
+        let current = self.0.contract.current();
+        if self.0.decided.load(Ordering::Acquire)
+            && current.grantable.contains(name)
+            && !lock(&self.0.granted).contains(name)
+        {
+            return Err(lacking(self.0.contract.name(), name, "state member", current).into());
+        }
+        Err(ChordError::new("not_ready", format!("state member {name} is not bound")).into())
     }
     pub async fn wait(&self, context: &Context) -> Result<()> {
         let mut changed = self.0.changed.subscribe();
@@ -1081,21 +1240,21 @@ impl RemoteReference {
     ) -> Result<JsonValue> {
         self.wait(context).await?;
         let peer = RemotePeer(self.0.peer.upgrade().ok_or(Error::Closed)?);
-        let variant = self
-            .variant()
-            .ok_or_else(|| ChordError::new("not_ready", "reference is not bound"))?;
-        let names = self.0.contract.variant_member_names(Some(&variant))?;
-        let declaration = self.0.contract.current().variants[&variant]
+        let granted = self.granted();
+        let current = self.0.contract.current();
+        let members = granted_members(current, &granted);
+        let names = member_order(&members);
+        let declaration = members
             .methods
             .get(method)
             .cloned()
-            .ok_or_else(|| ChordError::invalid("member", "unknown method", None))?;
+            .ok_or_else(|| lacking(self.0.contract.name(), method, "method", current))?;
         let payload = payload::encode(args, &declaration.args, false)?;
         let method = names
             .methods
             .iter()
             .position(|n| n == method)
-            .ok_or_else(|| ChordError::invalid("member", "unknown method", None))?;
+            .ok_or_else(|| lacking(self.0.contract.name(), method, "method", current))?;
         let semaphore = lock(&peer.0.window).clone();
         let _permit = context
             .await_with(semaphore.acquire_owned())

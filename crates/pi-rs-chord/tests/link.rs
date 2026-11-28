@@ -59,7 +59,7 @@ fn binary_all_nineteen_layouts_roundtrip_and_reject_trailing_or_truncated_bytes(
     let error = JsonValue::parse(r#"{"kind":"plugin","code":"x","message":"failed"}"#)?;
     let bodies = vec![
         Body::Hello {
-            protocol: 1,
+            protocol: 2,
             incarnation: [7; 16],
             calls: Some(256),
         },
@@ -89,7 +89,7 @@ fn binary_all_nineteen_layouts_roundtrip_and_reject_trailing_or_truncated_bytes(
         Body::Abort { call: 3 },
         Body::Bound(vec![BoundEntry {
             hold: 1,
-            variant: 2,
+            granted: vec![2],
             members: vec![(3, part("[1]"))],
             failed: vec![FailedMember {
                 member: 0,

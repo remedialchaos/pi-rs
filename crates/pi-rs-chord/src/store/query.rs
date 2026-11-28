@@ -76,9 +76,16 @@ impl Query {
         let value: Value = serde_json::from_slice(&unbase64(cursor)?)?;
         let order = self.order_columns();
         let dir = if self.descending { "desc" } else { "asc" };
-        if value.get("t") != Some(&Value::from(self.table.clone()))
-            || value.get("o") != Some(&json!(order))
-            || value.get("d") != Some(&Value::from(dir))
+        let order_matches = value.get("o").and_then(Value::as_array).is_some_and(|arr| {
+            arr.len() == order.len()
+                && arr
+                    .iter()
+                    .zip(&order)
+                    .all(|(entry, col)| entry.as_str() == Some(col.as_str()))
+        });
+        if value.get("t").and_then(Value::as_str) != Some(self.table.as_str())
+            || !order_matches
+            || value.get("d").and_then(Value::as_str) != Some(dir)
         {
             return Err(invalid("cursor does not belong to this table and order"));
         }

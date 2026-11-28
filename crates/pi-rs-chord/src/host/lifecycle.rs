@@ -1,5 +1,118 @@
 use super::*;
 use crate::context::AbortSignal;
+
+pub(super) fn resolve_granted_members(
+    contract: &Contract,
+    members: &mut Members,
+    granted: &BTreeSet<String>,
+    declaration: &mut ObjectSelf,
+) -> Result<()> {
+    let grantable = &contract.current().grantable;
+    let state_builders = std::mem::take(&mut members.grantable_state);
+    for (name, build) in state_builders {
+        if !grantable.contains(&name) {
+            return Err(ChordError::new(
+                "invalid",
+                format!("{}: {name} is not grantable", contract.name()),
+            )
+            .into());
+        }
+        if granted.contains(&name) {
+            let source = build(declaration)?;
+            members.state.insert(name, source);
+        }
+    }
+    let event_builders = std::mem::take(&mut members.grantable_events);
+    for (name, build) in event_builders {
+        if !grantable.contains(&name) {
+            return Err(ChordError::new(
+                "invalid",
+                format!("{}: {name} is not grantable", contract.name()),
+            )
+            .into());
+        }
+        if granted.contains(&name) {
+            let channel = build(declaration)?;
+            members.events.insert(name, channel);
+        }
+    }
+    members
+        .state
+        .retain(|name, _| !grantable.contains(name) || granted.contains(name));
+    members
+        .methods
+        .retain(|name, _| !grantable.contains(name) || granted.contains(name));
+    members
+        .events
+        .retain(|name, _| !grantable.contains(name) || granted.contains(name));
+    Ok(())
+}
+
+fn read_verdict(contract: &Contract, decision: Admission<JsonValue>) -> Result<Verdict> {
+    match decision {
+        Admission::Allow { value, granted } => {
+            for name in &granted {
+                if !contract.current().grants.contains(name) {
+                    return Err(ChordError::invalid(
+                        "args",
+                        format!(
+                            "its admission granted \"{name}\": no grantable member or flag of its contract"
+                        ),
+                        None,
+                    )
+                    .into());
+                }
+            }
+            if !crate::json::is_json_value(&value) {
+                return Err(ChordError::invalid(
+                    "args",
+                    "its admission's value is not strict JSON",
+                    None,
+                )
+                .into());
+            }
+            if let Some(admission) = contract.admission() {
+                crate::data::Validator::compile(&admission.schema.schema.to_serde()?)?
+                    .check(&value.to_serde()?, "admission")?;
+            }
+            Ok(Verdict::Allowed {
+                value,
+                granted: if granted.is_empty() {
+                    no_grants()
+                } else {
+                    Arc::new(granted)
+                },
+            })
+        }
+        Admission::Deny { reason, message } => {
+            let details = match &message {
+                Some(msg) => {
+                    if !is_message_data(msg) {
+                        return Err(ChordError::invalid(
+                            "args",
+                            "its denial's message is no message as data (MessageSchema)",
+                            None,
+                        )
+                        .into());
+                    }
+                    Some(serde_json::json!({ "message": msg.to_serde()? }))
+                }
+                None => None,
+            };
+            Ok(Verdict::Denied {
+                reason: reason.clone(),
+                message,
+                error: ChordError {
+                    code: "forbidden".into(),
+                    reason: None,
+                    message: reason,
+                    details,
+                },
+            })
+        }
+    }
+}
+
 impl Host {
     pub(super) fn activate(&self, object: Arc<Object>) -> Result<()> {
         {
@@ -28,9 +141,16 @@ impl Host {
                         && error.code != "forbidden"
                         && error.code != "internal";
                     state.delay = Some(next_delay(state.delay));
+                    let denied = error.code == "forbidden";
+                    if denied {
+                        state.granted = no_grants();
+                        state.allowed = false;
+                        state.admitted_value = None;
+                        state.admitted_fingerprint = None;
+                    }
                     state.phase = RefState::Failed {
                         cause: FailureCause {
-                            kind: if error.code == "forbidden" {
+                            kind: if denied {
                                 FailureKind::Denied
                             } else if retry {
                                 FailureKind::Transient
@@ -44,6 +164,7 @@ impl Host {
                     retry
                 };
                 let _ = object.moved();
+                let _ = host.publish_presence(object.contract.name());
                 (host.0.options.on_error)(HostError {
                     kind: "attempt_failed".into(),
                     plugin: lock(&object.state)
@@ -89,44 +210,61 @@ impl Host {
             let (context, cancel) = host.0.context.with_cancel();
             let mut declaration =
                 ObjectSelf::new(host.clone(), object.clone(), served.clone(), false);
+            let mut object_granted = no_grants();
+            let mut active_verdict: Option<Verdict> = None;
             if let Some(admit) = &served.options.admit {
                 let principal = object.principal.as_ref().ok_or_else(|| {
                     ChordError::new("forbidden", "admission requires a principal")
                 })?;
                 let source = admit(&object.params, principal)?;
                 let decision = source.current()?;
+                let verdict = read_verdict(&served.contract, decision)?;
                 let weak = Arc::downgrade(&object);
                 let changed = host.clone();
                 let end_object = Arc::downgrade(&object);
                 let ended = host.clone();
+                let observe_source = source.clone();
+                let observe_end = source.clone();
                 let observation = source.observe(
                     &host.0.context,
                     move |_, _| {
                         if let Some(object) = weak.upgrade() {
-                            changed.admission_changed(object)?;
+                            changed.admission_changed(object, observe_source.current().ok())?;
                         }
                         Ok(())
                     },
                     move |_| {
                         if let Some(object) = end_object.upgrade() {
-                            let _ = ended.admission_changed(object);
+                            let _ = ended.admission_changed(object, observe_end.current().ok());
                         }
                     },
                 )?;
                 *lock(&object.admission) = Some(observation);
-                match decision {
-                    Admission::Allow { value } => declaration.admitted = Some(value),
-                    Admission::Deny { reason } => {
-                        return Err(ChordError::new("forbidden", reason).into());
+                match &verdict {
+                    Verdict::Allowed { value, granted } => {
+                        declaration.admitted = Some(value.clone());
+                        declaration.granted = (**granted).clone();
+                        object_granted = granted.clone();
+                        active_verdict = Some(verdict);
+                    }
+                    Verdict::Denied { error, .. } => {
+                        lock(&object.state).verdict = Some(verdict.clone());
+                        return Err(error.clone().into());
                     }
                 }
             }
-            let members =
+            let mut members =
                 (served.factory)(&object.params, object.principal.as_ref(), &mut declaration)
                     .map_err(|e| match e {
                         Error::Chord(_) => e,
                         other => ChordError::new("internal", other.to_string()).into(),
                     })?;
+            resolve_granted_members(
+                &served.contract,
+                &mut members,
+                &object_granted,
+                &mut declaration,
+            )?;
             let attempt = declaration
                 .attempt
                 .take()
@@ -175,7 +313,7 @@ impl Host {
                         .await
                         .map_err(|e| ChordError::new("aborted", e.to_string()))??;
                 }
-                validate_members(&served.contract, &members)?;
+                validate_members(&served.contract, &members, &object_granted)?;
                 let mut jobs = Vec::new();
                 for pending in std::mem::take(&mut declaration.jobs) {
                     let store = if pending.definition.persist.is_some() {
@@ -231,8 +369,11 @@ impl Host {
                 id: uuid_v7()?,
                 served: served.clone(),
                 members,
+                granted: object_granted.clone(),
+                admitted_value: declaration.admitted.clone(),
                 context: context.clone(),
                 cancel,
+                cancel_error: Mutex::new(None),
                 calls: AtomicUsize::new(0),
                 changed,
                 dependencies: Mutex::new(declaration.dependencies),
@@ -252,6 +393,11 @@ impl Host {
                         return Ok(());
                     }
                     state.recorded = instance.recorded.clone();
+                    state.granted = instance.granted.clone();
+                    state.allowed = true;
+                    state.verdict = active_verdict.clone();
+                    state.admitted_value = instance.admitted_value.clone();
+                    state.admitted_fingerprint = instance.served.admission_fingerprint.clone();
                     state.attempt = Some(instance.clone());
                     state.activating = false;
                     state.delay = None;
@@ -290,6 +436,7 @@ impl Host {
                 job.live()?;
             }
             host.0.cycles.remove_edges(&object.key);
+            host.publish_presence(object.contract.name())?;
             host.publish_activity()?;
             for routine in declaration.routines {
                 let host = host.clone();
@@ -339,19 +486,43 @@ impl Host {
             Ok(())
         })
     }
-    fn admission_changed(&self, object: Arc<Object>) -> Result<()> {
-        let previous = {
+    fn admission_changed(
+        &self,
+        object: Arc<Object>,
+        decision: Option<Admission<JsonValue>>,
+    ) -> Result<()> {
+        let label = object.contract.name().to_owned();
+        let next_verdict = decision
+            .map(|d| read_verdict(&object.contract, d))
+            .transpose()?;
+        let (previous, cancel_reason) = {
             let mut state = lock(&object.state);
             if matches!(state.phase, RefState::Ended { .. }) {
                 return Ok(());
             }
+            if let Some(next) = &next_verdict
+                && state.verdict.as_ref().is_some_and(|prev| prev.same(next))
+            {
+                return Ok(());
+            }
+            let cancel_reason = match &next_verdict {
+                Some(Verdict::Denied { error, .. }) => ChordError {
+                    code: "forbidden".into(),
+                    reason: Some("revoked".into()),
+                    message: format!("{label}: {}", error.message),
+                    details: error.details.clone(),
+                },
+                _ => ChordError::new("unavailable", format!("{label}: its admission changed")),
+            };
+            state.verdict = next_verdict;
             state.generation += 1;
             state.activating = false;
             state.phase = RefState::Loading;
             state.old = state.attempt.take();
-            state.old.clone()
+            (state.old.clone(), cancel_reason)
         };
         if let Some(instance) = previous {
+            *lock(&instance.cancel_error) = Some(cancel_reason);
             instance.cancel.cancel("admission changed");
         }
         object.moved()?;
@@ -705,16 +876,18 @@ impl Held {
             .get(method)
             .cloned()
             .ok_or_else(|| {
-                ChordError::invalid("member", format!("unknown method {method}"), None)
+                super::lacking(
+                    self.0.contract.name(),
+                    method,
+                    "method",
+                    self.0.contract.current(),
+                )
             })?;
-        let variant = instance
+        let schema = instance
             .served
             .contract
             .current()
-            .variants
-            .get(&instance.members.variant)
-            .ok_or_else(|| Error::Invalid("member variant is absent".into()))?;
-        let schema = variant
+            .members
             .methods
             .get(method)
             .ok_or_else(|| ChordError::invalid("member", "method is not declared", None))?;
@@ -748,39 +921,36 @@ impl Held {
         Ok(result)
     }
 }
-fn validate_members(contract: &Contract, members: &Members) -> Result<()> {
-    let variant = contract
-        .current()
-        .variants
-        .get(&members.variant)
-        .ok_or_else(|| {
-            Error::Invalid(format!(
-                "{}: undeclared variant {}",
-                contract.name(),
-                members.variant
-            ))
-        })?;
-    if variant.state.len() != members.state.len()
-        || variant.keyed.len() != members.keyed.len()
-        || variant
+fn validate_members(
+    contract: &Contract,
+    members: &Members,
+    granted: &std::collections::BTreeSet<String>,
+) -> Result<()> {
+    let expected = granted_members(contract.current(), granted);
+    if expected.state.len() != members.state.len()
+        || expected.keyed.len() != members.keyed.len()
+        || expected
             .keyed
             .keys()
             .any(|name| !members.keyed.contains_key(name))
-        || variant.queries.len() != members.queries.len()
-        || variant.queries.iter().any(|(name, queries)| {
+        || expected.queries.len() != members.queries.len()
+        || expected.queries.iter().any(|(name, queries)| {
             members.queries.get(name).is_none_or(|builders| {
                 builders.len() != queries.args.len()
                     || queries.args.keys().any(|k| !builders.contains_key(k))
             })
         })
-        || variant.methods.len() != members.methods.len()
-        || variant.events.len() != members.events.len()
-        || variant.state.keys().any(|n| !members.state.contains_key(n))
-        || variant
+        || expected.methods.len() != members.methods.len()
+        || expected.events.len() != members.events.len()
+        || expected
+            .state
+            .keys()
+            .any(|n| !members.state.contains_key(n))
+        || expected
             .methods
             .keys()
             .any(|n| !members.methods.contains_key(n))
-        || variant
+        || expected
             .events
             .keys()
             .any(|n| !members.events.contains_key(n))

@@ -99,16 +99,16 @@ async fn recording_preserves_parent_carriers_links_explicit_status_and_settlemen
     Ok(())
 }
 #[derive(Default)]
-struct Registry(Vec<(String, String, Value)>);
+struct Registry(Vec<(String, bool, Value)>);
 impl IngestRegistry for Registry {
     fn register(
         &mut self,
         name: &str,
-        variant: &str,
+        grantable_ingest: bool,
         schema: Value,
         _facet: IngestFacet,
     ) -> Result<()> {
-        self.0.push((name.into(), variant.into(), schema));
+        self.0.push((name.into(), grantable_ingest, schema));
         Ok(())
     }
 }
@@ -131,7 +131,8 @@ fn facet_admission_checks_closed_batches_optional_links_and_stamps_each_principa
     facet.register(&mut registry)?;
     assert_eq!(registry.0.len(), 2);
     assert_eq!(registry.0[0].0, "chord.telemetry.page");
-    assert_eq!(registry.0[1].1, "worker");
+    assert!(!registry.0[0].1);
+    assert!(registry.0[1].1);
     assert!(facet.page(json!({"kind":"other"})).is_err());
     let page = facet.page(json!({"kind":"user","id":"actual"}))?;
     let mut own = serde_json::to_value(span("browser:p:1"))?;
