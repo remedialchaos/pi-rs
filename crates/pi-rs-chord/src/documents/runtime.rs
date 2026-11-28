@@ -84,6 +84,7 @@ struct OwnerState {
     slots: IndexMap<String, Arc<Slot>>,
     holder: Weak<TxInner>,
     pins: Vec<Pin>,
+    eviction_started: bool,
 }
 struct Inner {
     label: String,
@@ -187,7 +188,7 @@ impl Documents {
             .as_ref()
             .and_then(DocumentStore::batch)
             .unwrap_or(batch);
-        let docs = Self(Arc::new(Inner {
+        Self(Arc::new(Inner {
             label: label.into(),
             batch,
             store,
@@ -197,23 +198,49 @@ impl Documents {
                 slots: IndexMap::new(),
                 holder: Weak::new(),
                 pins: Vec::new(),
+                eviction_started: false,
             }),
             line: Line::default(),
             own_token: SealToken::default(),
             notify: Arc::new(Notify::new()),
             report: Arc::new(report),
-        }));
-        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            let weak = Arc::downgrade(&docs.0);
-            let notify = docs.0.notify.clone();
-            runtime.spawn(async move{loop{
-            let notified=notify.notified();let Some(inner)=weak.upgrade()else{break};let docs=Documents(inner);if lock(&docs.0.state).status==2{break}
-            let deadline=docs.deadline();drop(docs);
-            match deadline{Some(deadline)=>tokio::select!{_=tokio::time::sleep_until(deadline)=>{},_=notified=>{continue}},None=>{notified.await;continue}}
-            let Some(inner)=weak.upgrade()else{break};let docs=Documents(inner);if let Err(error)=docs.evict().await{(docs.0.report)(error.to_string())}
-        }});
+        }))
+    }
+    fn ensure_eviction(&self, owner: &mut OwnerState) {
+        if owner.eviction_started || owner.status == 2 {
+            return;
         }
-        docs
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            owner.eviction_started = true;
+            let weak = Arc::downgrade(&self.0);
+            let notify = self.0.notify.clone();
+            runtime.spawn(async move {
+                loop {
+                    let notified = notify.notified();
+                    let Some(inner) = weak.upgrade() else { break };
+                    let docs = Documents(inner);
+                    if lock(&docs.0.state).status == 2 {
+                        break;
+                    }
+                    let deadline = docs.deadline();
+                    drop(docs);
+                    match deadline {
+                        Some(deadline) => {
+                            tokio::select! { _ = tokio::time::sleep_until(deadline) => {}, _ = notified => { continue } }
+                        }
+                        None => {
+                            notified.await;
+                            continue;
+                        }
+                    }
+                    let Some(inner) = weak.upgrade() else { break };
+                    let docs = Documents(inner);
+                    if let Err(error) = docs.evict().await {
+                        (docs.0.report)(error.to_string())
+                    }
+                }
+            });
+        }
     }
     fn alive(&self) -> Result<()> {
         let state = lock(&self.0.state);
@@ -443,6 +470,9 @@ impl Attempt {
             owner.slots.insert(definition.name.clone(), slot.clone());
             slot
         };
+        if definition.persist && !matches!(definition.keyed, KeyedBy::Singleton) {
+            self.docs.ensure_eviction(&mut owner);
+        }
         if let Some(previous) = attempt.declarations.get(&definition.name) {
             previous.compatible(&definition)?;
         }
@@ -476,6 +506,12 @@ impl Attempt {
             state.open = false;
             (state.declarations.clone(), std::mem::take(&mut state.pins))
         };
+        if declarations.is_empty() {
+            let owner = lock(&self.docs.0.state);
+            if owner.slots.is_empty() && owner.pins.is_empty() && pins.is_empty() {
+                return Ok(());
+            }
+        }
         let lease = self.docs.0.line.acquire().await?;
         self.docs.admit(&self.token)?;
         let slots = lock(&self.docs.0.state).slots.clone();

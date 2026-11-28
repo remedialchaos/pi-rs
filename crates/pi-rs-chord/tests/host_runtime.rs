@@ -115,11 +115,11 @@ async fn failed_plugin_holds_back_transitive_unbindable_reload_closure() -> Resu
     .await?;
     let old_a = a.clone();
     let next_a = Arc::new(a.evolve(|edit| {
-        edit.put("members", "extra", Member::State(int()), true)?;
+        edit.put("extra", Member::State(int()), true)?;
         Ok(())
     })?);
     let next_b = Arc::new(b.evolve(|edit| {
-        edit.put("members", "extra", Member::State(int()), true)?;
+        edit.put("extra", Member::State(int()), true)?;
         Ok(())
     })?);
     let b_request = next_a.clone();
@@ -467,69 +467,78 @@ async fn admission_changes_followed_values_and_revocation_fence_live_references(
         address: Some(JsonValue::Object(Default::default())),
         ..Default::default()
     })?;
-    let ty = Arc::new(Contract::remote(
-        "view",
-        1,
-        vec![],
-        IndexMap::from([(
-            "main".into(),
+    let ty = Arc::new(
+        Contract::remote(
+            "view",
+            1,
+            vec![],
             IndexMap::from([("value".into(), Member::State(int()))]),
-        )]),
-        Arc::new(|_| {
-            Ok(Address {
-                kind: "server".into(),
-                params: JsonValue::Object(Default::default()),
-                key: "server:{}".into(),
-            })
-        }),
-    )?);
-    let decision = NativeSource::new(host.batch(), deny::<JsonValue>("not admitted"), |a, b| {
-        a == b
-    });
+            IndexMap::new(),
+            Arc::new(|_| {
+                Ok(Address {
+                    kind: "server".into(),
+                    params: JsonValue::Object(Default::default()),
+                    key: "server:{}".into(),
+                })
+            }),
+        )?
+        .with_admission(obj([("role", required(str()))]))?,
+    );
+    let decision = NativeSource::new(
+        host.batch(),
+        deny::<JsonValue>("not admitted", None),
+        |a, b| a == b,
+    );
     let admit = decision.clone();
     let external = Source::new(host.batch(), JsonValue::Number(1.0))?;
     let source = external.clone();
     let closed = Arc::new(AtomicUsize::new(0));
     let cleanups = closed.clone();
     let served = ty.clone();
-    host.load(
-        vec![PluginFacet::new(
-            "view",
-            define_facet(move |setup| {
-                let source = source.clone();
-                let cleanups = cleanups.clone();
-                setup.serve(
-                    served.clone(),
-                    move |_, principal, self_| {
-                        assert_eq!(principal, Some(&serde_json::json!("user")));
-                        assert!(self_.admitted().is_some());
-                        let cleanups = cleanups.clone();
-                        self_.open(
-                            |_| Box::pin(async { Ok(()) }),
-                            move |_, _| {
-                                Box::pin(async move {
-                                    cleanups.fetch_add(1, Ordering::SeqCst);
-                                    Ok(())
-                                })
-                            },
-                        );
-                        let mut members = Members::variant("main");
-                        members.state("value", self_.follow_source(source.clone())?)?;
-                        Ok(members)
-                    },
-                    ServeOptions {
-                        admit: Some(Arc::new({
-                            let admit = admit.clone();
-                            move |_, _| Ok(admit.clone())
-                        })),
-                        ..Default::default()
-                    },
-                )
-            }),
-        )],
-        &Context::background(),
-    )
-    .await?;
+    let report = host
+        .load(
+            vec![PluginFacet::new(
+                "view",
+                define_facet(move |setup| {
+                    let source = source.clone();
+                    let cleanups = cleanups.clone();
+                    setup.serve(
+                        served.clone(),
+                        move |_, principal, self_| {
+                            assert_eq!(principal, Some(&serde_json::json!("user")));
+                            assert!(self_.admitted().is_some());
+                            let cleanups = cleanups.clone();
+                            self_.open(
+                                |_| Box::pin(async { Ok(()) }),
+                                move |_, _| {
+                                    Box::pin(async move {
+                                        cleanups.fetch_add(1, Ordering::SeqCst);
+                                        Ok(())
+                                    })
+                                },
+                            );
+                            let mut members = Members::new();
+                            members.state("value", self_.follow_source(source.clone())?)?;
+                            Ok(members)
+                        },
+                        ServeOptions {
+                            admit: Some(Arc::new({
+                                let admit = admit.clone();
+                                move |_, _| Ok(admit.clone())
+                            })),
+                            ..Default::default()
+                        },
+                    )
+                }),
+            )],
+            &Context::background(),
+        )
+        .await?;
+    assert!(
+        report.failed.is_empty(),
+        "unexpected load failure: {:?}",
+        report.failed
+    );
     let held = host.hold(
         ty.clone(),
         JsonValue::Object(Default::default()),
@@ -537,7 +546,10 @@ async fn admission_changes_followed_values_and_revocation_fence_live_references(
     )?;
     assert!(held.wait(&Context::background()).await.is_err());
     decision.set(
-        allow(JsonValue::String("reader".into())),
+        allow(
+            JsonValue::from_serde(serde_json::json!({"role": "reader"})),
+            std::iter::empty::<&str>(),
+        ),
         &Context::background(),
     )?;
     tokio::time::timeout(
@@ -550,13 +562,16 @@ async fn admission_changes_followed_values_and_revocation_fence_live_references(
     external.set(JsonValue::Number(4.0), &Context::background())?;
     assert_eq!(held.read("value")?, JsonValue::Number(4.0));
     let readable = held.member("value")?;
-    decision.set(deny("access removed"), &Context::background())?;
+    decision.set(deny("access removed", None), &Context::background())?;
     assert!(held.wait(&Context::background()).await.is_err());
     assert!(readable.value().is_err());
     external.set(JsonValue::Number(5.0), &Context::background())?;
     assert!(readable.value().is_err());
     decision.set(
-        allow(JsonValue::String("reader".into())),
+        allow(
+            JsonValue::from_serde(serde_json::json!({"role": "reader"})),
+            std::iter::empty::<&str>(),
+        ),
         &Context::background(),
     )?;
     tokio::time::timeout(
@@ -588,7 +603,7 @@ async fn an_old_call_waiting_for_its_reloaded_object_is_cut_without_the_drain_ti
 {
     let ty = contract("counter")?;
     let next = Arc::new(ty.evolve(|edit| {
-        edit.put("members", "read", method(None, Some(int())), false)?;
+        edit.put("read", method(None, Some(int())), false)?;
         Ok(())
     })?);
     let started = Arc::new(tokio::sync::Notify::new());

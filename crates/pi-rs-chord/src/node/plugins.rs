@@ -377,7 +377,11 @@ impl PluginRuntime {
         scripts: Vec<PluginScript>,
         context: &Context,
     ) -> Result<StagedPluginReload> {
-        let line = self.line.clone().lock_owned().await;
+        let line = context
+            .await_with(self.line.clone().lock_owned())
+            .await
+            .map_err(|e| Error::Invalid(e.to_string()))?;
+        context.check().map_err(|e| Error::Invalid(e.to_string()))?;
         let entries = prepare_scripts(&self.wasm, Some(&self.loaded), &scripts, context).await?;
         let staged = self.loaded.stage_reload(entries, context).await?;
         Ok(StagedPluginReload {
@@ -394,6 +398,13 @@ impl PluginRuntime {
             .await?
             .commit(context)
             .await
+    }
+    pub async fn apply(
+        &self,
+        scripts: Vec<PluginScript>,
+        context: &Context,
+    ) -> Result<ReloadReport> {
+        self.reload(scripts, context).await
     }
 }
 async fn prepare_scripts(

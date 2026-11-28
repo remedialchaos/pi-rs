@@ -135,7 +135,7 @@ async fn guest_jobs_publish_documents_and_parameterized_members_route_events_and
     assert_eq!(address.kind, "stage");
     assert_eq!(address.params, JsonValue::parse(r#"{"region":"eu"}"#)?);
     let remote = host.get(contract, params, &ctx).await?;
-    assert_eq!(remote.variant()?, "main");
+    assert!(remote.granted()?.is_empty());
     assert_eq!(
         remote.call("who", JsonValue::Null, &ctx).await?,
         JsonValue::parse(r#""operator""#)?

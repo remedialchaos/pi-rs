@@ -97,7 +97,7 @@ pub trait IngestRegistry {
     fn register(
         &mut self,
         name: &str,
-        variant: &str,
+        grantable_ingest: bool,
         batch_schema: Value,
         facet: IngestFacet,
     ) -> Result<()>;
@@ -124,13 +124,13 @@ impl IngestFacet {
     pub fn register(&self, registry: &mut dyn IngestRegistry) -> Result<()> {
         registry.register(
             "chord.telemetry.page",
-            "main",
+            false,
             page_batch_schema(),
             self.clone(),
         )?;
         registry.register(
             "chord.telemetry.worker",
-            "worker",
+            true,
             worker_batch_schema(),
             self.clone(),
         )

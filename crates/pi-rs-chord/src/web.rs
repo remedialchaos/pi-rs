@@ -151,6 +151,9 @@ impl PageScripts {
             })
     }
     pub fn update(&self, set: &ScriptSet) -> Vec<PageEffect> {
+        if set.base.is_empty() {
+            return Vec::new();
+        }
         if set.base != self.base {
             vec![PageEffect::Outdated]
         } else {

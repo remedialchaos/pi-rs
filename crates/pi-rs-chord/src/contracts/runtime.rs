@@ -1,7 +1,13 @@
 //! Owned declarations, materialized versions and edit-driven compatibility history.
 use super::*;
-use std::{collections::HashSet, sync::Arc};
-pub const LOCAL: &str = "members";
+use indexmap::IndexSet;
+use std::{
+    collections::{BTreeSet, HashSet},
+    sync::Arc,
+};
+
+const RESERVED_MEMBERS: [&str; 5] = ["then", "release", "granted", "state", "retry"];
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ContractKind {
     Local,
@@ -15,6 +21,7 @@ impl ContractKind {
         }
     }
 }
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum MemberKind {
     State,
@@ -34,6 +41,7 @@ impl MemberKind {
         }
     }
 }
+
 #[derive(Clone, Debug)]
 pub enum Member {
     State(JsonValue),
@@ -50,6 +58,7 @@ pub enum Member {
         item: JsonValue,
         args: IndexMap<String, JsonValue>,
     },
+    Grantable(Box<Member>),
 }
 impl Member {
     fn kind(&self) -> MemberKind {
@@ -59,9 +68,11 @@ impl Member {
             Self::Keyed { .. } => MemberKind::Keyed,
             Self::Event(_) => MemberKind::Event,
             Self::Queries { .. } => MemberKind::Queries,
+            Self::Grantable(inner) => inner.kind(),
         }
     }
 }
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct MethodData {
     pub args: Snapshot,
@@ -77,15 +88,16 @@ pub struct QueriesData {
     pub item: Snapshot,
     pub args: IndexMap<String, Snapshot>,
 }
+
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct VariantData {
+pub struct MembersData {
     pub state: IndexMap<String, Snapshot>,
     pub methods: IndexMap<String, MethodData>,
     pub keyed: IndexMap<String, KeyedSnapshot>,
     pub events: IndexMap<String, Snapshot>,
     pub queries: IndexMap<String, QueriesData>,
 }
-impl VariantData {
+impl MembersData {
     fn has(&self, name: &str) -> bool {
         self.state.contains_key(name)
             || self.methods.contains_key(name)
@@ -146,12 +158,15 @@ impl VariantData {
                             .map(|(query, schema)| {
                                 Ok((
                                     query.clone(),
-                                    snapshot_arguments(&schema, &format!("{path}.args.{query}"))?,
+                                    query_arguments(&schema, &format!("{path}.args.{query}"))?,
                                 ))
                             })
                             .collect::<Result<_>>()?,
                     },
                 );
+            }
+            Member::Grantable(_) => {
+                return Err(refused(path, "nested grantable markers are not allowed"));
             }
         }
         Ok(())
@@ -166,6 +181,18 @@ impl VariantData {
         }
     }
 }
+
+pub fn query_arguments(schema: &JsonValue, path: &str) -> Result<Snapshot> {
+    let snapshot = snapshot_arguments(schema, path)?;
+    if snapshot.bytes {
+        return Err(refused(
+            path,
+            "a query's arguments are JSON only (no bytes())",
+        ));
+    }
+    Ok(snapshot)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ChangeSide {
     State,
@@ -176,7 +203,6 @@ pub enum ChangeSide {
 }
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Change {
-    pub variant: String,
     pub member: String,
     pub side: ChangeSide,
 }
@@ -184,7 +210,9 @@ pub struct Change {
 pub struct VersionData {
     pub version: u64,
     pub fingerprint: String,
-    pub variants: IndexMap<String, VariantData>,
+    pub members: MembersData,
+    pub grantable: IndexSet<String>,
+    pub grants: Vec<String>,
     pub changes: Vec<Change>,
 }
 pub type HostAddress = Arc<dyn Fn(&JsonValue) -> Result<Address> + Send + Sync>;
@@ -193,25 +221,33 @@ pub struct AdmissionData {
     pub schema: Snapshot,
     pub fingerprint: String,
 }
+
 #[derive(Clone)]
 pub struct Contract {
     kind: ContractKind,
     name: String,
     params: ParamsData,
     host_address: Option<HostAddress>,
+    flags: IndexMap<String, MessageData>,
     versions: Vec<Arc<VersionData>>,
     current: Arc<VersionData>,
     kinds: IndexMap<String, MemberKind>,
     admission: Option<AdmissionData>,
+}
+
+fn sorted_strings<'a>(items: impl IntoIterator<Item = &'a String>) -> Vec<String> {
+    let mut values: Vec<String> = items.into_iter().cloned().collect();
+    values.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
+    values
 }
 fn sorted_dict(entries: impl IntoIterator<Item = (String, JsonValue)>) -> JsonValue {
     let mut entries: Vec<_> = entries.into_iter().collect();
     entries.sort_by(|a, b| a.0.encode_utf16().cmp(b.0.encode_utf16()));
     object(entries.into_iter().map(|(key, value)| (key.into(), value)))
 }
-fn variant_normal(variant: &VariantData) -> JsonValue {
+fn members_normal(members: &MembersData) -> JsonValue {
     sorted_dict(
-        variant
+        members
             .state
             .iter()
             .map(|(member, snapshot)| {
@@ -220,7 +256,7 @@ fn variant_normal(variant: &VariantData) -> JsonValue {
                     object([("state".into(), snapshot.normal.clone())]),
                 )
             })
-            .chain(variant.methods.iter().map(|(member, method)| {
+            .chain(members.methods.iter().map(|(member, method)| {
                 (
                     member.clone(),
                     object([
@@ -229,20 +265,20 @@ fn variant_normal(variant: &VariantData) -> JsonValue {
                     ]),
                 )
             }))
-            .chain(variant.keyed.iter().map(|(member, keyed)| {
+            .chain(members.keyed.iter().map(|(member, keyed)| {
                 let mut fields = vec![("keyed".into(), keyed.snapshot.normal.clone())];
                 if let Some(key) = &keyed.key {
                     fields.push(("key".into(), JsonValue::String(key.kind.as_str().into())));
                 }
                 (member.clone(), object(fields))
             }))
-            .chain(variant.events.iter().map(|(member, snapshot)| {
+            .chain(members.events.iter().map(|(member, snapshot)| {
                 (
                     member.clone(),
                     object([("event".into(), snapshot.normal.clone())]),
                 )
             }))
-            .chain(variant.queries.iter().map(|(member, queries)| {
+            .chain(members.queries.iter().map(|(member, queries)| {
                 (
                     member.clone(),
                     object([
@@ -261,93 +297,151 @@ fn variant_normal(variant: &VariantData) -> JsonValue {
             })),
     )
 }
+
 pub fn materialize(
     kind: ContractKind,
     params: &ParamsData,
     version: u64,
-    variants: IndexMap<String, VariantData>,
+    members: MembersData,
+    grantable: IndexSet<String>,
+    flag_names: &[String],
     changes: Vec<Change>,
 ) -> Result<VersionData> {
     let mut normal = vec![
         ("kind".into(), JsonValue::String(kind.name().into())),
         ("params".into(), params.normal.clone()),
+        ("members".into(), members_normal(&members)),
     ];
-    normal.push(match kind {
-        ContractKind::Local => (
-            "members".into(),
-            variant_normal(
-                variants
-                    .get(LOCAL)
-                    .ok_or_else(|| refused("contract", "missing local variant"))?,
-            ),
-        ),
-        ContractKind::Remote => (
-            "variants".into(),
-            sorted_dict(
-                variants
-                    .iter()
-                    .map(|(name, variant)| (name.clone(), variant_normal(variant))),
-            ),
-        ),
-    });
+    let grants = match kind {
+        ContractKind::Local => Vec::new(),
+        ContractKind::Remote => {
+            let sorted_grantable = sorted_strings(&grantable);
+            let sorted_flags = sorted_strings(flag_names);
+            normal.push((
+                "grantable".into(),
+                JsonValue::Array(
+                    sorted_grantable
+                        .iter()
+                        .map(|name| JsonValue::String(name.as_str().into()))
+                        .collect(),
+                ),
+            ));
+            normal.push((
+                "flags".into(),
+                JsonValue::Array(
+                    sorted_flags
+                        .iter()
+                        .map(|name| JsonValue::String(name.as_str().into()))
+                        .collect(),
+                ),
+            ));
+            let mut union = grantable
+                .iter()
+                .chain(flag_names.iter())
+                .cloned()
+                .collect::<Vec<_>>();
+            union.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
+            union.dedup();
+            union
+        }
+    };
     Ok(VersionData {
         version,
         fingerprint: fingerprint_of(&object(normal))?,
-        variants,
+        members,
+        grantable,
+        grants,
         changes,
     })
 }
+
+fn member_path(kind: ContractKind, base: &str, section: &str, member: &str) -> String {
+    match kind {
+        ContractKind::Local => format!("{base}.members.{member}"),
+        ContractKind::Remote => format!("{base}.{section}.{member}"),
+    }
+}
+
 fn check_members(
-    variants: &IndexMap<String, VariantData>,
+    kind: ContractKind,
+    members: &MembersData,
     kinds: &mut IndexMap<String, MemberKind>,
     base: &str,
 ) -> Result<()> {
-    let mut signatures: IndexMap<String, (JsonValue, JsonValue)> = IndexMap::new();
-    for (variant, data) in variants {
-        for (kind, names) in [
-            (MemberKind::State, data.state.keys().collect::<Vec<_>>()),
-            (MemberKind::Method, data.methods.keys().collect()),
-            (MemberKind::Keyed, data.keyed.keys().collect()),
-            (MemberKind::Event, data.events.keys().collect()),
-            (MemberKind::Queries, data.queries.keys().collect()),
-        ] {
-            for member in names {
-                let path = format!("{base}.{variant}.{member}");
-                if ["then", "release", "variant", "state", "retry"].contains(&member.as_str()) {
-                    return Err(refused(
-                        &path,
-                        format!("\"{member}\" is reserved: a reference has it"),
-                    ));
-                }
-                if let Some(previous) = kinds.get(member)
-                    && previous != &kind
-                {
-                    return Err(refused(
-                        &path,
-                        format!(
-                            "\"{member}\" is a {} member; its kind never changes",
-                            previous.name()
-                        ),
-                    ));
-                }
-                kinds.insert(member.clone(), kind);
+    let mut seen = HashSet::new();
+    for (member_kind, section, names) in [
+        (
+            MemberKind::State,
+            "state",
+            members.state.keys().collect::<Vec<_>>(),
+        ),
+        (
+            MemberKind::Method,
+            "methods",
+            members.methods.keys().collect(),
+        ),
+        (MemberKind::Keyed, "keyed", members.keyed.keys().collect()),
+        (MemberKind::Event, "events", members.events.keys().collect()),
+        (
+            MemberKind::Queries,
+            "queries",
+            members.queries.keys().collect(),
+        ),
+    ] {
+        for member in names {
+            let path = member_path(kind, base, section, member);
+            if !seen.insert(member.as_str()) {
+                return Err(refused(&path, format!("\"{member}\" is declared twice")));
             }
-        }
-        for (member, method) in &data.methods {
-            let signature = (method.args.normal.clone(), method.result.normal.clone());
-            if let Some(old) = signatures.get(member)
-                && old != &signature
-            {
+            if RESERVED_MEMBERS.contains(&member.as_str()) {
                 return Err(refused(
-                    &format!("{base}.{variant}.{member}"),
-                    "a method has the same signature in every variant",
+                    &path,
+                    format!("\"{member}\" is reserved: a reference has it"),
                 ));
             }
-            signatures.insert(member.clone(), signature);
+            if let Some(previous) = kinds.get(member)
+                && previous != &member_kind
+            {
+                return Err(refused(
+                    &path,
+                    format!(
+                        "\"{member}\" is a {} member; its kind never changes",
+                        previous.name()
+                    ),
+                ));
+            }
+            kinds.insert(member.clone(), member_kind);
         }
     }
     Ok(())
 }
+
+fn unwrap_member(kind: ContractKind, member: Member, path: &str) -> Result<(Member, bool)> {
+    match member {
+        Member::Grantable(inner) => {
+            if matches!(*inner, Member::Grantable(_)) {
+                return Err(refused(path, "expected grantable(member)"));
+            }
+            if kind == ContractKind::Remote
+                && matches!(*inner, Member::Keyed { .. } | Member::Queries { .. })
+            {
+                return Err(refused(
+                    path,
+                    "keyed and queries members are only in local contracts",
+                ));
+            }
+            if kind == ContractKind::Local {
+                return Err(refused(
+                    path,
+                    "only a remote contract has grantable members",
+                ));
+            }
+            Ok((*inner, true))
+        }
+        other => Ok((other, false)),
+    }
+}
+
 impl Contract {
     pub fn local(
         name: &str,
@@ -360,7 +454,8 @@ impl Contract {
             name,
             version,
             params,
-            IndexMap::from([(LOCAL.into(), members)]),
+            members,
+            IndexMap::new(),
             None,
         )
     }
@@ -368,7 +463,8 @@ impl Contract {
         name: &str,
         version: u64,
         params: Vec<(String, JsonValue)>,
-        variants: IndexMap<String, IndexMap<String, Member>>,
+        members: IndexMap<String, Member>,
+        flags: IndexMap<String, MessageData>,
         host_address: HostAddress,
     ) -> Result<Self> {
         Self::declare(
@@ -376,7 +472,8 @@ impl Contract {
             name,
             version,
             params,
-            variants,
+            members,
+            flags,
             Some(host_address),
         )
     }
@@ -385,7 +482,8 @@ impl Contract {
         name: &str,
         version: u64,
         params: Vec<(String, JsonValue)>,
-        declared: IndexMap<String, IndexMap<String, Member>>,
+        declared: IndexMap<String, Member>,
+        flags: IndexMap<String, MessageData>,
         host_address: Option<HostAddress>,
     ) -> Result<Self> {
         check_name(name, "A contract name")?;
@@ -395,37 +493,86 @@ impl Contract {
                 "expected a positive integer",
             ));
         }
-        if declared.is_empty() {
+        let mut data = MembersData::default();
+        let mut grantable = IndexSet::new();
+        for (member, value) in declared {
+            let section = match value.kind() {
+                MemberKind::State => "state",
+                MemberKind::Method => "methods",
+                MemberKind::Keyed => "keyed",
+                MemberKind::Event => "events",
+                MemberKind::Queries => "queries",
+            };
+            let path = member_path(kind, name, section, &member);
+            if kind == ContractKind::Remote
+                && matches!(value, Member::Keyed { .. } | Member::Queries { .. })
+            {
+                return Err(refused(
+                    &path,
+                    "keyed and queries members are only in local contracts",
+                ));
+            }
+            let (inner, marked) = unwrap_member(kind, value, &path)?;
+            if data.has(&member) {
+                return Err(refused(&path, format!("\"{member}\" is declared twice")));
+            }
+            if marked {
+                grantable.insert(member.clone());
+            }
+            data.insert(&member, inner, &path)?;
+        }
+        if kind == ContractKind::Local && !flags.is_empty() {
             return Err(refused(
-                &format!("{name}.variants"),
-                "at least one variant is required",
+                &format!("{name}.flags"),
+                "only a remote contract has flags",
             ));
         }
-        let mut variants = IndexMap::new();
-        for (variant, members) in declared {
-            let mut data = VariantData::default();
-            for (member, value) in members {
-                if kind == ContractKind::Remote
-                    && matches!(value, Member::Keyed { .. } | Member::Queries { .. })
-                {
-                    return Err(refused(
-                        &format!("{name}.{variant}.{member}"),
-                        "keyed and queries members are only in local contracts",
-                    ));
-                }
-                data.insert(&member, value, &format!("{name}.{variant}.{member}"))?;
+        for (flag, label) in &flags {
+            let path = format!("{name}.flags.{flag}");
+            if RESERVED_MEMBERS.contains(&flag.as_str()) {
+                return Err(refused(
+                    &path,
+                    format!("\"{flag}\" is reserved: a reference has it"),
+                ));
             }
-            variants.insert(variant, data);
+            if data.has(flag) {
+                return Err(refused(
+                    &path,
+                    format!("\"{flag}\" is a member: a name is a member or a flag"),
+                ));
+            }
+            let json = label.to_json_value().map_err(|_| {
+                refused(
+                    &path,
+                    "expected its label as a message ({ namespace, key, params })",
+                )
+            })?;
+            if !is_message_data(&json) {
+                return Err(refused(
+                    &path,
+                    "expected its label as a message ({ namespace, key, params })",
+                ));
+            }
         }
         let params = read_params(&params, &format!("{name}.params"))?;
         let mut kinds = IndexMap::new();
-        check_members(&variants, &mut kinds, name)?;
-        let current = Arc::new(materialize(kind, &params, version, variants, Vec::new())?);
+        check_members(kind, &data, &mut kinds, name)?;
+        let flag_names: Vec<String> = flags.keys().cloned().collect();
+        let current = Arc::new(materialize(
+            kind,
+            &params,
+            version,
+            data,
+            grantable,
+            &flag_names,
+            Vec::new(),
+        )?);
         Ok(Self {
             kind,
             name: name.into(),
             params,
             host_address,
+            flags,
             versions: vec![current.clone()],
             current,
             kinds,
@@ -447,11 +594,17 @@ impl Contract {
     pub fn current(&self) -> &VersionData {
         &self.current
     }
+    pub fn current_members(&self) -> &MembersData {
+        &self.current.members
+    }
     pub fn versions(&self) -> &[Arc<VersionData>] {
         &self.versions
     }
     pub fn params(&self) -> &ParamsData {
         &self.params
+    }
+    pub fn flags(&self) -> &IndexMap<String, MessageData> {
+        &self.flags
     }
     pub fn admission(&self) -> Option<&AdmissionData> {
         self.admission.as_ref()
@@ -459,9 +612,15 @@ impl Contract {
     /// Admission is a separate boundary and does not participate in the contract's wire fingerprint.
     pub fn with_admission(mut self, schema: JsonValue) -> Result<Self> {
         if self.kind != ContractKind::Remote {
-            return Err(refused(self.name(), "admission is remote only"));
+            return Err(refused(
+                &format!("{}.admission", self.name()),
+                "only a remote contract has an admission",
+            ));
         }
-        self.admission = Some(admission_data(schema)?);
+        self.admission = Some(admission_data(
+            schema,
+            &format!("{}.admission", self.name()),
+        )?);
         Ok(self)
     }
     pub fn host_address(&self, params: &JsonValue) -> Result<Address> {
@@ -472,45 +631,26 @@ impl Contract {
         check_params(&self.params, params, "params")?;
         host(params)
     }
-    pub fn variants_at(&self, version: u64) -> Result<&IndexMap<String, VariantData>> {
+    pub fn version_at(&self, version: u64) -> Result<&VersionData> {
         self.versions
             .iter()
             .find(|v| v.version == version)
-            .map(|v| &v.variants)
+            .map(Arc::as_ref)
             .ok_or_else(|| refused(self.name(), "unknown version"))
     }
-    pub fn variant_order(&self) -> Vec<String> {
-        let mut names: Vec<_> = self.current.variants.keys().cloned().collect();
-        names.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
-        names
-    }
-    pub fn member_names(&self, variant: Option<&str>) -> Result<MemberNames> {
-        let name = variant.unwrap_or(LOCAL);
-        let variant = self
-            .current
-            .variants
-            .get(name)
-            .ok_or_else(|| refused(self.name(), format!("no variant \"{name}\"")))?;
-        Ok(MemberNames {
-            state: variant.state.keys().cloned().collect(),
-            methods: variant.methods.keys().cloned().collect(),
-            events: variant.events.keys().cloned().collect(),
-        })
-    }
-    /// A variant's state, method, and event names in canonical Chord wire order (sorted by UTF-16).
-    pub fn variant_member_names(&self, variant: Option<&str>) -> Result<MemberNames> {
-        let name = variant.unwrap_or(LOCAL);
-        let variant = self
-            .current
-            .variants
-            .get(name)
-            .ok_or_else(|| refused(self.name(), format!("no variant \"{name}\"")))?;
-        Ok(variant_names(variant))
+    pub fn member_names(&self) -> MemberNames {
+        let members = &self.current.members;
+        MemberNames {
+            state: members.state.keys().cloned().collect(),
+            methods: members.methods.keys().cloned().collect(),
+            events: members.events.keys().cloned().collect(),
+        }
     }
     pub fn evolve(&self, edit: impl FnOnce(&mut Editor) -> Result<()>) -> Result<Self> {
         let mut editor = Editor {
             base: self.clone(),
-            variants: self.current.variants.clone(),
+            members: self.current.members.clone(),
+            grantable: self.current.grantable.clone(),
             kinds: self.kinds.clone(),
             changes: Vec::new(),
             admission: self.admission.clone(),
@@ -521,11 +661,14 @@ impl Contract {
             .checked_add(1)
             .filter(|v| *v <= 9_007_199_254_740_991)
             .ok_or_else(|| refused(self.name(), "version overflow"))?;
+        let flag_names: Vec<String> = self.flags.keys().cloned().collect();
         let current = Arc::new(materialize(
             self.kind,
             &self.params,
             version,
-            editor.variants,
+            editor.members,
+            editor.grantable,
+            &flag_names,
             editor.changes,
         )?);
         let mut next = self.clone();
@@ -536,68 +679,133 @@ impl Contract {
         Ok(next)
     }
 }
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MemberNames {
     pub state: Vec<String>,
     pub methods: Vec<String>,
     pub events: Vec<String>,
 }
-pub fn variant_names(variant: &VariantData) -> MemberNames {
+
+pub fn member_order(members: &MembersData) -> MemberNames {
     let mut names = MemberNames {
-        state: variant.state.keys().cloned().collect(),
-        methods: variant.methods.keys().cloned().collect(),
-        events: variant.events.keys().cloned().collect(),
+        state: members.state.keys().cloned().collect(),
+        methods: members.methods.keys().cloned().collect(),
+        events: members.events.keys().cloned().collect(),
     };
     for list in [&mut names.state, &mut names.methods, &mut names.events] {
         list.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
     }
     names
 }
+
+pub fn granted_members(version: &VersionData, granted: &BTreeSet<String>) -> MembersData {
+    if version.grantable.is_empty() {
+        return version.members.clone();
+    }
+    let allowed = |name: &str| !version.grantable.contains(name) || granted.contains(name);
+    MembersData {
+        state: version
+            .members
+            .state
+            .iter()
+            .filter(|(name, _)| allowed(name))
+            .map(|(name, s)| (name.clone(), s.clone()))
+            .collect(),
+        methods: version
+            .members
+            .methods
+            .iter()
+            .filter(|(name, _)| allowed(name))
+            .map(|(name, m)| (name.clone(), m.clone()))
+            .collect(),
+        keyed: version.members.keyed.clone(),
+        events: version
+            .members
+            .events
+            .iter()
+            .filter(|(name, _)| allowed(name))
+            .map(|(name, s)| (name.clone(), s.clone()))
+            .collect(),
+        queries: version.members.queries.clone(),
+    }
+}
+
+pub fn grant_indexes(version: &VersionData, granted: &BTreeSet<String>) -> Vec<u64> {
+    if granted.is_empty() || version.grants.is_empty() {
+        return Vec::new();
+    }
+    version
+        .grants
+        .iter()
+        .enumerate()
+        .filter_map(|(index, name)| granted.contains(name).then_some(index as u64))
+        .collect()
+}
+
 pub fn takes_no_args(method: &MethodData) -> bool {
     matches!(&method.args.normal,JsonValue::Object(map) if map.len()==1 && method.args.normal.get("type")==Some(&JsonValue::String("null".into())))
 }
+
 pub struct Editor {
     base: Contract,
-    variants: IndexMap<String, VariantData>,
+    members: MembersData,
+    grantable: IndexSet<String>,
     kinds: IndexMap<String, MemberKind>,
     changes: Vec<Change>,
     admission: Option<AdmissionData>,
 }
 impl Editor {
-    fn variant(&mut self, variant: &str) -> Result<&mut VariantData> {
-        self.variants
-            .get_mut(variant)
-            .ok_or_else(|| refused(variant, "unknown variant (the variant set never changes)"))
-    }
-    pub fn put(
-        &mut self,
-        variant: &str,
-        member: &str,
-        value: Member,
-        add: bool,
-    ) -> Result<&mut Self> {
+    pub fn put(&mut self, member: &str, value: Member, add: bool) -> Result<&mut Self> {
+        let kind = value.kind();
         if self.base.kind == ContractKind::Remote
-            && matches!(value, Member::Keyed { .. } | Member::Queries { .. })
+            && matches!(kind, MemberKind::Keyed | MemberKind::Queries)
         {
             return Err(refused(member, "only in local contracts"));
         }
-        let kind = value.kind();
         if kind == MemberKind::Queries {
             return Err(refused(member, "queries members have no evolution edits"));
         }
-        let mut variants = self.variants.clone();
-        let target = variants
-            .get_mut(variant)
-            .ok_or_else(|| refused(variant, "unknown variant (the variant set never changes)"))?;
-        if add && target.has(member) {
-            return Err(refused(member, "already declared"));
-        }
-        if !add && !target.contains(member, kind) {
-            return Err(refused(member, format!("no such {} member", kind.name())));
-        }
-        target.insert(member, value, member)?;
+        let mut members = self.members.clone();
+        let mut grantable = self.grantable.clone();
+        let inner = if add {
+            if members.has(member) || self.base.flags.contains_key(member) {
+                return Err(refused(member, "already declared"));
+            }
+            let (inner, marked) = unwrap_member(self.base.kind, value, member)?;
+            let known = self.base.kinds.get(member) == Some(&kind);
+            if known
+                && marked
+                    != self
+                        .base
+                        .versions
+                        .iter()
+                        .any(|v| v.grantable.contains(member))
+            {
+                return Err(refused(
+                    member,
+                    "whether it is grantable never changes across a history",
+                ));
+            }
+            if marked {
+                grantable.insert(member.into());
+            }
+            inner
+        } else {
+            if matches!(value, Member::Grantable(_)) {
+                return Err(refused(
+                    member,
+                    "grantability is fixed when the member is first declared",
+                ));
+            }
+            if !members.contains(member, kind) {
+                return Err(refused(member, format!("no such {} member", kind.name())));
+            }
+            value
+        };
+        members.insert(member, inner, member)?;
         let mut kinds = self.kinds.clone();
-        check_members(&variants, &mut kinds, self.base.name())?;
+        check_members(self.base.kind, &members, &mut kinds, self.base.name())?;
         let sides: &[_] = match kind {
             MemberKind::State => &[ChangeSide::State],
             MemberKind::Method => &[ChangeSide::Args, ChangeSide::Result],
@@ -609,32 +817,30 @@ impl Editor {
         };
         for side in sides {
             self.changes.push(Change {
-                variant: variant.into(),
                 member: member.into(),
                 side: *side,
             });
         }
-        self.variants = variants;
+        self.members = members;
+        self.grantable = grantable;
         self.kinds = kinds;
         Ok(self)
     }
-    pub fn remove(&mut self, variant: &str, member: &str, kind: MemberKind) -> Result<&mut Self> {
+    pub fn remove(&mut self, member: &str, kind: MemberKind) -> Result<&mut Self> {
         if kind == MemberKind::Queries {
             return Err(refused(member, "queries members have no evolution edits"));
         }
-        if !self.variant(variant)?.remove(member, kind) {
+        if !self.members.remove(member, kind) {
             return Err(refused(member, format!("no such {} member", kind.name())));
         }
+        self.grantable.shift_remove(member);
         Ok(self)
     }
     pub fn remove_method(&mut self, member: &str) -> Result<&mut Self> {
-        let mut found = false;
-        for variant in self.variants.values_mut() {
-            found |= variant.methods.shift_remove(member).is_some();
-        }
-        if !found {
+        if self.members.methods.shift_remove(member).is_none() {
             return Err(refused(member, "no method"));
         }
+        self.grantable.shift_remove(member);
         Ok(self)
     }
     pub fn method_args(&mut self, member: &str, args: JsonValue) -> Result<&mut Self> {
@@ -665,47 +871,57 @@ impl Editor {
             .as_ref()
             .map(|s| snapshot_schema(s, &format!("{member}.result")))
             .transpose()?;
-        let mut found = false;
-        for (variant, data) in &mut self.variants {
-            if let Some(method) = data.methods.get_mut(member) {
-                found = true;
-                if let Some(args) = &args {
-                    method.args = args.clone();
-                    self.changes.push(Change {
-                        variant: variant.clone(),
-                        member: member.into(),
-                        side: ChangeSide::Args,
-                    });
-                }
-                if let Some(result) = &result {
-                    method.result = result.clone();
-                    self.changes.push(Change {
-                        variant: variant.clone(),
-                        member: member.into(),
-                        side: ChangeSide::Result,
-                    });
-                }
-            }
-        }
-        if !found {
+        let Some(method) = self.members.methods.get_mut(member) else {
             return Err(refused(member, "no method"));
+        };
+        if let Some(args) = args {
+            method.args = args;
+            self.changes.push(Change {
+                member: member.into(),
+                side: ChangeSide::Args,
+            });
+        }
+        if let Some(result) = result {
+            method.result = result;
+            self.changes.push(Change {
+                member: member.into(),
+                side: ChangeSide::Result,
+            });
         }
         Ok(self)
     }
     pub fn admission(&mut self, schema: JsonValue) -> Result<&mut Self> {
         if self.base.kind != ContractKind::Remote {
-            return Err(refused(self.base.name(), "admission is remote only"));
+            return Err(refused(
+                &format!("{}.admission", self.base.name()),
+                "only a remote contract has an admission",
+            ));
         }
-        self.admission = Some(admission_data(schema)?);
+        self.admission = Some(admission_data(
+            schema,
+            &format!("{}.admission", self.base.name()),
+        )?);
         Ok(self)
     }
 }
-fn admission_data(schema: JsonValue) -> Result<AdmissionData> {
-    let schema = snapshot_schema(&schema, "admission")?;
+
+pub fn admission_data(schema: JsonValue, path: &str) -> Result<AdmissionData> {
+    let schema = snapshot_schema(&schema, path)?;
     if schema.bytes {
         return Err(refused(
-            "admission",
+            path,
             "an admission's value is JSON only (no bytes())",
+        ));
+    }
+    if schema.normal.get("type") != Some(&JsonValue::String("object".into())) {
+        return Err(refused(path, "an admission's data is an obj(...)"));
+    }
+    if let Some(JsonValue::Object(props)) = schema.normal.get("properties")
+        && props.contains_key(&JsonString::from("granted"))
+    {
+        return Err(refused(
+            path,
+            "\"granted\" is Chord's: the admitted data has no field of that name",
         ));
     }
     let fingerprint = fingerprint_of(&schema.normal)?;
@@ -742,10 +958,10 @@ pub enum MethodMapping {
 }
 #[derive(Clone, Default)]
 pub struct VersionMappings {
-    pub state: IndexMap<(String, String), ValueMapping>,
+    pub state: IndexMap<String, ValueMapping>,
     pub methods: IndexMap<String, MethodMapping>,
     pub keyed: IndexMap<String, ValueMapping>,
-    pub events: IndexMap<(String, String), ValueMapping>,
+    pub events: IndexMap<String, ValueMapping>,
 }
 pub type AcceptsTable = IndexMap<u64, VersionMappings>;
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -782,14 +998,14 @@ pub fn check_accepts(contract: &Contract, accepts: &AcceptsTable) -> Result<Vec<
             .filter(|index| *index + 1 < contract.versions.len())
             .ok_or_else(|| refused(&path, "not an older version"))?;
         let old = &contract.versions[index];
-        let current = contract.current();
+        let before = &old.members;
+        let now = &contract.current().members;
         let changes: HashSet<_> = contract.versions[index + 1..]
             .iter()
             .flat_map(|v| v.changes.iter().cloned())
             .collect();
-        let changed = |variant: &str, member: &str, side| {
+        let changed = |member: &str, side| {
             changes.contains(&Change {
-                variant: variant.into(),
                 member: member.into(),
                 side,
             })
@@ -798,50 +1014,44 @@ pub fn check_accepts(contract: &Contract, accepts: &AcceptsTable) -> Result<Vec<
         let mut events = IndexMap::new();
         let mut keyed = IndexMap::new();
         let mut methods: IndexMap<String, (bool, bool, bool)> = IndexMap::new();
-        for (variant, before) in &old.variants {
-            let now = current
-                .variants
-                .get(variant)
-                .ok_or_else(|| refused(&path, "variant missing from history"))?;
-            for member in before.state.keys() {
-                let need = if !now.state.contains_key(member) {
-                    Some(Need::Removed)
-                } else if changed(variant, member, ChangeSide::State) {
-                    Some(Need::Changed)
-                } else {
-                    None
-                };
-                if let Some(need) = need {
-                    states.insert((variant.clone(), member.clone()), need);
+        for member in before.state.keys() {
+            let need = if !now.state.contains_key(member) {
+                Some(Need::Removed)
+            } else if changed(member, ChangeSide::State) {
+                Some(Need::Changed)
+            } else {
+                None
+            };
+            if let Some(need) = need {
+                states.insert(member.clone(), need);
+            }
+        }
+        for member in before.events.keys() {
+            if now.events.contains_key(member) && changed(member, ChangeSide::Event) {
+                events.insert(member.clone(), Need::Changed);
+            }
+        }
+        for (member, before_keyed) in &before.keyed {
+            let need = match now.keyed.get(member) {
+                None => Some(Need::Removed),
+                Some(now_keyed)
+                    if before_keyed.key.as_ref().map(|k| &k.kind)
+                        != now_keyed.key.as_ref().map(|k| &k.kind) =>
+                {
+                    Some(Need::Rekeyed)
                 }
+                _ if changed(member, ChangeSide::Keyed) => Some(Need::Changed),
+                _ => None,
+            };
+            if let Some(need) = need {
+                keyed.insert(member.clone(), need);
             }
-            for member in before.events.keys() {
-                if now.events.contains_key(member) && changed(variant, member, ChangeSide::Event) {
-                    events.insert((variant.clone(), member.clone()), Need::Changed);
-                }
-            }
-            for (member, before) in &before.keyed {
-                let need = match now.keyed.get(member) {
-                    None => Some(Need::Removed),
-                    Some(now)
-                        if before.key.as_ref().map(|k| &k.kind)
-                            != now.key.as_ref().map(|k| &k.kind) =>
-                    {
-                        Some(Need::Rekeyed)
-                    }
-                    _ if changed(variant, member, ChangeSide::Keyed) => Some(Need::Changed),
-                    _ => None,
-                };
-                if let Some(need) = need {
-                    keyed.insert(member.clone(), need);
-                }
-            }
-            for member in before.methods.keys() {
-                let need = methods.entry(member.clone()).or_default();
-                need.0 |= !now.methods.contains_key(member);
-                need.1 |= changed(variant, member, ChangeSide::Args);
-                need.2 |= changed(variant, member, ChangeSide::Result);
-            }
+        }
+        for member in before.methods.keys() {
+            let need = methods.entry(member.clone()).or_default();
+            need.0 |= !now.methods.contains_key(member);
+            need.1 |= changed(member, ChangeSide::Args);
+            need.2 |= changed(member, ChangeSide::Result);
         }
         methods.retain(|_, (removed, args, result)| *removed || *args || *result);
         for (section, needed, provided, is_state) in [
@@ -851,17 +1061,13 @@ pub fn check_accepts(contract: &Contract, accepts: &AcceptsTable) -> Result<Vec<
             for key in provided.keys() {
                 if !needed.contains_key(key) {
                     return Err(refused(
-                        &format!("{path}.{section}.{}.{}", key.0, key.1),
+                        &format!("{path}.{section}.{key}"),
                         "unnecessary mapping",
                     ));
                 }
             }
             for (key, need) in needed {
-                let at = if contract.kind == ContractKind::Local {
-                    format!("{path}.{section}.{}", key.1)
-                } else {
-                    format!("{path}.{section}.{}.{}", key.0, key.1)
-                };
+                let at = format!("{path}.{section}.{key}");
                 let mapping = provided
                     .get(key)
                     .ok_or_else(|| refused(&at, "missing mapping"))?;

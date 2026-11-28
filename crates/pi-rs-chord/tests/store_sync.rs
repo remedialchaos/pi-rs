@@ -262,7 +262,7 @@ async fn open_with_outbox_toggles_recording_and_drops_pending_commits_when_disab
     let store = pi_rs_chord::store::StoreEngine::open_with_outbox(db, false).await?;
     let meta = store.meta().await?;
     assert!(!meta.outbox);
-    assert_eq!(meta.outbox_floor, 1);
+    assert_eq!(meta.outbox_floor, 0);
     assert!(
         store::read_outbox(store.database(), 1, 10)
             .await?
@@ -271,7 +271,7 @@ async fn open_with_outbox_toggles_recording_and_drops_pending_commits_when_disab
     store.commit(Vec::new()).await?;
     let after = store.meta().await?;
     assert_eq!(after.last_seq, 2);
-    assert_eq!(after.outbox_floor, 2);
+    assert_eq!(after.outbox_floor, 0);
     assert!(
         store::read_outbox(store.database(), 2, 10)
             .await?

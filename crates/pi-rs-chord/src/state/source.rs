@@ -472,7 +472,12 @@ impl Source {
                 let ops = explicit.unwrap_or_else(|| {
                     before.as_ref().map_or_else(
                         || vec![Op::Replace(value.to_json())],
-                        |before| diff_shared(before, &value),
+                        |before| {
+                            lock(&self.0.batch).as_ref().map_or_else(
+                                || diff_shared(before, &value),
+                                |b| b.diff_cached(before, &value),
+                            )
+                        },
                     )
                 });
                 if ops.is_empty() && !retired && !publish_empty {

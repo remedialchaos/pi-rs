@@ -133,7 +133,7 @@ pub fn describe_message(m: &Message) -> Result<String> {
                     .iter()
                     .map(|(n, p)| Ok(tuple(vec![js(n)?, part(p)?])))
                     .collect::<Result<Vec<_>>>()?;
-                let mut fields = vec![js(e.hold)?, js(e.variant)?, tuple(members)];
+                let mut fields = vec![js(e.hold)?, js(&e.granted)?, tuple(members)];
                 if !e.failed.is_empty() {
                     fields.push(failures(&e.failed)?);
                 }
@@ -443,7 +443,10 @@ pub fn decode_text(bytes: &[u8]) -> Result<Message> {
                 arity(e, &[3, 4])?;
                 entries.push(BoundEntry {
                     hold: number(&e[0])?,
-                    variant: number(&e[1])?,
+                    granted: list(&e[1])?
+                        .iter()
+                        .map(number)
+                        .collect::<Result<Vec<_>>>()?,
                     members: pairs(&e[2])?
                         .into_iter()
                         .map(|p| Ok((number(&p[0])?, read_part(&p[1])?)))

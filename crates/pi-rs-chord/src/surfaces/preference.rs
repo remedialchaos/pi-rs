@@ -16,13 +16,11 @@ pub fn preference_contract(name: &str, pick: JsonValue) -> Result<Contract> {
         name,
         1,
         vec![],
-        IndexMap::from([(
-            "main".into(),
-            IndexMap::from([
-                ("pick".into(), Member::State(pick.clone())),
-                ("choose".into(), method(Some(pick), None)),
-            ]),
-        )]),
+        IndexMap::from([
+            ("pick".into(), Member::State(pick.clone())),
+            ("choose".into(), method(Some(pick), None)),
+        ]),
+        IndexMap::new(),
         Arc::new(|_| {
             HostKind::new("server", read_params(&[], "server")?)?
                 .address(JsonValue::Object(IndexMap::new()))
@@ -155,7 +153,7 @@ pub fn preference_facet(
                     },
                     |_| {},
                 );
-                let mut members = Members::variant("main");
+                let mut members = Members::new();
                 members.state("pick", source)?;
                 members.method("choose", move |pick, ctx| {
                     let held = held.clone();

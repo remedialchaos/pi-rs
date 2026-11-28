@@ -15,7 +15,7 @@ impl Guest {
             let mut members = IndexMap::new();
             for (name, member) in &declaration.members {
                 let schema = JsonValue::from_serde(member.schema.clone());
-                let kind = match member.kind.as_str() {
+                let base = match member.kind.as_str() {
                     "state" | "document" => Member::State(schema),
                     "event" => Member::Event(schema),
                     "keyed" => Member::Keyed { schema, key: None },
@@ -24,6 +24,11 @@ impl Guest {
                         member.result.clone().map(JsonValue::from_serde),
                     ),
                     _ => return Err(failure("unknown member kind")),
+                };
+                let kind = if member.grantable {
+                    crate::contracts::schema::grantable(base)
+                } else {
+                    base
                 };
                 members.insert(name.clone(), kind);
             }
@@ -52,7 +57,8 @@ impl Guest {
                     &declaration.name,
                     u64::from(declaration.version),
                     params,
-                    IndexMap::from([(remote.variant.clone(), members)]),
+                    members,
+                    declaration.flags.clone(),
                     Arc::new(move |params| {
                         let fields = kind
                             .params
@@ -72,6 +78,9 @@ impl Guest {
                     }),
                 )?
             } else {
+                if !declaration.flags.is_empty() {
+                    return Err(failure("local contract cannot declare flags"));
+                }
                 Contract::local(
                     &declaration.name,
                     u64::from(declaration.version),
@@ -155,6 +164,8 @@ struct TypeDeclaration {
     params: IndexMap<String, serde_json::Value>,
     remote: Option<RemoteDeclaration>,
     members: IndexMap<String, MemberDeclaration>,
+    #[serde(default)]
+    flags: IndexMap<String, crate::contracts::MessageData>,
 }
 #[derive(Clone, serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -162,12 +173,19 @@ struct RemoteDeclaration {
     host_kind: String,
     #[serde(default)]
     host_params: Vec<String>,
-    variant: String,
+    #[serde(default)]
+    #[expect(
+        dead_code,
+        reason = "legacy manifest compatibility for pre-built test fixtures"
+    )]
+    variant: Option<String>,
 }
 #[derive(Clone, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct MemberDeclaration {
     kind: String,
+    #[serde(default)]
+    grantable: bool,
     #[serde(default)]
     schema: serde_json::Value,
     #[serde(default)]

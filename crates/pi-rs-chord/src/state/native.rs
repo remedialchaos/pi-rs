@@ -34,6 +34,11 @@ struct Inner<T> {
 }
 #[derive(Clone)]
 pub struct NativeSource<T>(Arc<Inner<T>>);
+impl<T> NativeSource<T> {
+    pub(crate) fn ptr_id(&self) -> usize {
+        Arc::as_ptr(&self.0) as usize
+    }
+}
 pub struct NativeObservation<T> {
     pub value: T,
     detach: Mutex<Option<Box<dyn FnOnce() + Send>>>,

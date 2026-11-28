@@ -18,7 +18,8 @@ fn remote_contract(name: &str, members: IndexMap<String, Member>) -> Result<Arc<
         name,
         1,
         vec![],
-        IndexMap::from([("main".into(), members)]),
+        members,
+        IndexMap::new(),
         Arc::new(|_| {
             pi_rs_chord::contracts::HostKind::new(
                 "server",
@@ -113,7 +114,7 @@ async fn holds_before_handshake_bind_and_replay_after_reconnect() -> Result<()> 
                 setup.serve(
                     contract.clone(),
                     |_, _, _| {
-                        let mut members = Members::variant("main");
+                        let mut members = Members::new();
                         members
                             .method("get", |_, _| Box::pin(async { Ok(JsonValue::Number(4.)) }))?;
                         Ok(members)
@@ -281,7 +282,7 @@ async fn memory_peer_calls_subscriptions_deltas_and_reconnect() -> Result<()> {
                                 })
                             },
                         );
-                        let mut members = Members::variant("main");
+                        let mut members = Members::new();
                         members.state("value", source.clone())?;
                         let source = source.clone();
                         members.method("add", move |args, _| {
@@ -402,7 +403,7 @@ async fn replica_batches_publish_related_members_atomically_past_the_ack_window(
                 setup.serve(
                     ty.clone(),
                     move |_, _, _| {
-                        let mut members = Members::variant("main");
+                        let mut members = Members::new();
                         members.state("left", l.clone())?;
                         members.state("right", r.clone())?;
                         Ok(members)
@@ -493,7 +494,7 @@ async fn child_links_stamp_principals_and_abort_drops_the_server_call() -> Resul
                 setup.serve(
                     contract.clone(),
                     move |_, _, _| {
-                        let mut members = Members::variant("main");
+                        let mut members = Members::new();
                         members.method("principal", |_, ctx| {
                             Box::pin(async move {
                                 Ok(JsonValue::from_serde(
@@ -566,7 +567,8 @@ async fn child_links_stamp_principals_and_abort_drops_the_server_call() -> Resul
 #[tokio::test]
 async fn remote_wire_indexes_state_and_methods_in_sorted_utf16_order() -> Result<()> {
     use pi_rs_chord::link::{
-        Body, Channel, ChannelHandler, ChannelOptions, Codec, Limits, Message, Part, Payload,
+        Body, Channel, ChannelHandler, ChannelOptions, Codec, Limits, LinkCloseReason, Message,
+        Part, Payload,
     };
 
     // Declare state and method names in reverse alphabetical order to verify wire links
@@ -604,7 +606,7 @@ async fn remote_wire_indexes_state_and_methods_in_sorted_utf16_order() -> Result
                 setup.serve(
                     ty.clone(),
                     move |_, _, _| {
-                        let mut members = Members::variant("main");
+                        let mut members = Members::new();
                         members.state("zebra", zebra.clone())?;
                         members.state("alpha", alpha.clone())?;
                         members.method("z_call", |_, _| {
@@ -633,7 +635,7 @@ async fn remote_wire_indexes_state_and_methods_in_sorted_utf16_order() -> Result
             let _ = self.0.send(message);
             Box::pin(async { Ok(()) })
         }
-        fn closed(&self) {}
+        fn closed(&self, _reason: LinkCloseReason) {}
     }
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let channel = Channel::start(
@@ -738,7 +740,7 @@ async fn remote_byte_echo_and_event_timestamp_survive_a_link() -> Result<()> {
                 setup.serve(
                     ty.clone(),
                     |_, _, _| {
-                        let mut members = Members::variant("main");
+                        let mut members = Members::new();
                         let channel = EventChannel::new();
                         members.event("size", channel.clone())?;
                         members.method("echo", move |value, _| {

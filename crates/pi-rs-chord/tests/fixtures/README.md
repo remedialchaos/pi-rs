@@ -1,9 +1,10 @@
 # Upstream link codec fixtures
 
-`link-binary-upstream.json` was generated on 2026-11-22 from the untouched
-TypeScript oracle at fork commit `780bf31fc`. The recorder imported upstream
-`packages/chord/src/link/binary.ts` and `text.ts` using Node's
-`--conditions=source`. No upstream source was edited.
+`link-binary-upstream.json` was generated on 2026-11-28 from the untouched
+TypeScript oracle at upstream commit `ede8bdca0` (`PROTOCOL_VERSION = 2`,
+grantable members replacing variants). The recorder imported upstream
+`packages/chord/src/link/binary.ts` and `text.ts` using Node.js.
+No upstream source was edited.
 
 Each of the 19 message tags has its tag name, binary bytes in `hex`, and
 segmented text bytes in `textHex`. The matching Rust message constructors
@@ -17,8 +18,8 @@ of exhaustive malformed-input or performance equivalence.
 
 Source SHA-256 at recording:
 
-- `binary.ts`: `1e8b03bfd3cba804efef525ac69eef9a907926ee19627299fafc8cec4350c2d0`
-- `text.ts`: `671bd4cfc92c6f44bc88e014878e7028bd9f6354f1cc77242ab1a4ac98fb9156`
+- `binary.ts`: `c0d6d68064a852beb3085142e4af1de35d3e1eee79550d4f99244b7b6358d915`
+- `text.ts`: `15d68bb95724466b9fa3df61c18659295b15e196ca6247de9a118a2cfdddd378`
 
 The temporary recorder lived under this crate's ignored `target/` directory
 and is removed after verification. The durable fixture is JSON data only.

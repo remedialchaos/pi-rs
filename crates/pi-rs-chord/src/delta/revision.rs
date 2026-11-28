@@ -37,6 +37,9 @@ impl Revision {
     pub fn array(elements: Vec<Revision>) -> Self {
         Self(Arc::new(Node::Array(elements)))
     }
+    pub fn object(entries: IndexMap<JsonString, Revision>) -> Self {
+        Self(Arc::new(Node::Object(entries)))
+    }
     pub fn from_json(value: JsonValue) -> DeltaResult<Self> {
         let node = match value {
             JsonValue::Array(a) => Node::Array(

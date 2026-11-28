@@ -2,10 +2,139 @@
 use super::{
     OutboxCommit, StoreWrite, TableRecord, applier, read_meta,
     runtime::persist_commit,
-    table::{invalid, safe},
+    table::{invalid, safe, scalar},
 };
 use crate::Result;
 use rusqlite::{Connection, params_from_iter, types::Value as SqlValue};
+#[derive(Clone, Debug)]
+pub(crate) enum Change {
+    Put {
+        table: String,
+        key: Vec<SqlValue>,
+    },
+    Update {
+        table: String,
+        key: Vec<SqlValue>,
+        assigned: Vec<String>,
+    },
+    Delete {
+        table: String,
+        key: Vec<SqlValue>,
+    },
+    Bulk {
+        table: String,
+        assigned: Option<Vec<String>>,
+    },
+}
+impl Change {
+    pub(crate) fn table(&self) -> &str {
+        match self {
+            Self::Put { table, .. }
+            | Self::Update { table, .. }
+            | Self::Delete { table, .. }
+            | Self::Bulk { table, .. } => table,
+        }
+    }
+}
+pub(crate) fn change_for_write(
+    tables: &applier::Catalog,
+    write: &StoreWrite,
+) -> Result<Option<Change>> {
+    match write {
+        StoreWrite::Put { table, row, .. } => {
+            let record = tables
+                .get(table)
+                .ok_or_else(|| invalid("missing table for change tracking"))?;
+            let key = record
+                .key
+                .iter()
+                .map(|k| {
+                    let col = record
+                        .columns
+                        .get(k)
+                        .ok_or_else(|| invalid("missing key column"))?;
+                    let val = row
+                        .get(k)
+                        .ok_or_else(|| invalid("missing key cell in put"))?;
+                    scalar(col.kind, val)
+                })
+                .collect::<Result<Vec<_>>>()?;
+            Ok(Some(Change::Put {
+                table: table.clone(),
+                key,
+            }))
+        }
+        StoreWrite::Update {
+            table, key, set, ..
+        } => {
+            let record = tables
+                .get(table)
+                .ok_or_else(|| invalid("missing table for change tracking"))?;
+            let key_vals = record
+                .key
+                .iter()
+                .map(|k| {
+                    let col = record
+                        .columns
+                        .get(k)
+                        .ok_or_else(|| invalid("missing key column"))?;
+                    let val = key
+                        .get(k)
+                        .ok_or_else(|| invalid("missing key cell in update"))?;
+                    scalar(col.kind, val)
+                })
+                .collect::<Result<Vec<_>>>()?;
+            Ok(Some(Change::Update {
+                table: table.clone(),
+                key: key_vals,
+                assigned: set.keys().cloned().collect(),
+            }))
+        }
+        StoreWrite::Delete { table, key, .. } => {
+            let record = tables
+                .get(table)
+                .ok_or_else(|| invalid("missing table for change tracking"))?;
+            let key_vals = record
+                .key
+                .iter()
+                .map(|k| {
+                    let col = record
+                        .columns
+                        .get(k)
+                        .ok_or_else(|| invalid("missing key column"))?;
+                    let val = key
+                        .get(k)
+                        .ok_or_else(|| invalid("missing key cell in delete"))?;
+                    scalar(col.kind, val)
+                })
+                .collect::<Result<Vec<_>>>()?;
+            Ok(Some(Change::Delete {
+                table: table.clone(),
+                key: key_vals,
+            }))
+        }
+        StoreWrite::UpdateWhere { table, set, .. } => Ok(Some(Change::Bulk {
+            table: table.clone(),
+            assigned: Some(set.keys().cloned().collect()),
+        })),
+        StoreWrite::DeleteWhere { table, .. } => Ok(Some(Change::Bulk {
+            table: table.clone(),
+            assigned: None,
+        })),
+        StoreWrite::Table { table, .. } | StoreWrite::Alter { table, .. } => {
+            Ok(Some(Change::Bulk {
+                table: table.clone(),
+                assigned: None,
+            }))
+        }
+        StoreWrite::Index { .. }
+        | StoreWrite::DropIndex { .. }
+        | StoreWrite::DocumentCreate { .. }
+        | StoreWrite::DocumentChange { .. }
+        | StoreWrite::DocumentRetire { .. }
+        | StoreWrite::DocumentRevision { .. } => Ok(None),
+    }
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum WriteOrder {
     Retire,
@@ -19,6 +148,7 @@ pub struct Step<'a> {
     outbox: bool,
     tables: applier::Catalog,
     writes: Vec<StoreWrite>,
+    changes: Vec<Change>,
     pub created: Vec<i64>,
 }
 impl<'a> Step<'a> {
@@ -36,6 +166,7 @@ impl<'a> Step<'a> {
             outbox: meta.outbox,
             tables: applier::catalog(connection)?,
             writes: vec![],
+            changes: vec![],
             created: vec![],
         })
     }
@@ -72,6 +203,9 @@ impl<'a> Step<'a> {
             false,
             false,
         )?;
+        if let Some(change) = change_for_write(&self.tables, &write)? {
+            self.changes.push(change);
+        }
         self.writes.push(write);
         Ok(())
     }
@@ -91,6 +225,9 @@ impl<'a> Step<'a> {
             .collect::<rusqlite::Result<Vec<_>>>()?)
     }
     pub fn finish(self) -> Result<OutboxCommit> {
+        Ok(self.finish_with_changes()?.0)
+    }
+    pub(crate) fn finish_with_changes(self) -> Result<(OutboxCommit, Vec<Change>)> {
         applier::write_catalog(self.connection, &self.tables)?;
         let commit = OutboxCommit {
             seq: self.seq,
@@ -102,7 +239,7 @@ impl<'a> Step<'a> {
                 .collect::<std::result::Result<Vec<_>, _>>()?,
         };
         persist_commit(self.connection, &commit, self.outbox)?;
-        Ok(commit)
+        Ok((commit, self.changes))
     }
 }
 /// A staged mutation serializes its wire form before admission. SQL and in-memory adoption remain separate.

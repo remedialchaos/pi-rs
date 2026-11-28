@@ -2,6 +2,7 @@
 mod applier;
 mod archive;
 mod claims;
+pub(crate) mod decoded_rows;
 mod evolution;
 mod expression;
 mod host_data;
@@ -12,13 +13,16 @@ pub use evolution::{DataStep, MIGRATION_CHUNK, RowPatch, TableEditor, TableHisto
 pub use json_column::{JsonColumn, JsonMigration};
 pub(crate) mod live_query;
 mod query;
+pub(crate) mod read_index;
 mod read_plan;
 pub use live_query::{LiveQuery, LiveShape};
 pub use read_plan::{
-    Bindings, Bound, ColumnSet, Joined, Projection, ReadPlan, ReadRange, ReadRole, StoredRead,
-    TableUse,
+    Bindings, Bound, ColumnSet, Joined, PlanShape, Projection, ReadPlan, ReadRange, ReadRole,
+    ShapeSlot, StoredRead, TableUse,
 };
 mod runtime;
+pub mod shared_read;
+pub(crate) mod skip;
 mod step;
 mod table;
 mod writes;

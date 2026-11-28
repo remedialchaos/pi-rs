@@ -6,10 +6,14 @@ use crate::{
     host::{Held, Host},
     json::JsonValue,
     state::{NativeSource, Source},
+    surfaces::{LiveRef, live_grant},
 };
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicBool, Ordering},
+use std::{
+    collections::HashSet,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 type Release = Box<dyn FnOnce() + Send>;
@@ -22,6 +26,7 @@ pub struct TuiScope {
     changed: Changed,
     disposed: Arc<AtomicBool>,
     releases: Mutex<Vec<Release>>,
+    watched_states: Mutex<HashSet<usize>>,
 }
 impl TuiScope {
     pub fn new(host: Host, changed: impl Fn() + Send + Sync + 'static) -> Self {
@@ -33,6 +38,7 @@ impl TuiScope {
             changed: Arc::new(changed),
             disposed: Arc::new(AtomicBool::new(false)),
             releases: Mutex::new(Vec::new()),
+            watched_states: Mutex::new(HashSet::new()),
         }
     }
     fn redraw(&self) -> Changed {
@@ -44,12 +50,37 @@ impl TuiScope {
             }
         })
     }
+    fn follow_state(&self, state: NativeSource<crate::host::RefState>) -> Result<()> {
+        let id = state.ptr_id();
+        if !lock(&self.watched_states).insert(id) {
+            return Ok(());
+        }
+        let changed = self.redraw();
+        let observation = state.observe(
+            &self.context,
+            move |_, _| {
+                changed();
+                Ok(())
+            },
+            |_| {},
+        )?;
+        lock(&self.releases).push(Box::new(move || drop(observation)));
+        Ok(())
+    }
     pub fn hold(&self, contract: Arc<Contract>, params: JsonValue) -> Result<Held> {
         let held = self.host.hold(contract, params, &self.context)?;
-        let _reader = self.watch_native(held.state())?;
+        self.follow_state(held.state())?;
         let release = held.clone();
         lock(&self.releases).push(Box::new(move || release.release()));
+        self.redraw()();
         Ok(held)
+    }
+    pub fn live<R: LiveRef + Clone + Send + Sync + 'static>(
+        &self,
+        reference: R,
+    ) -> Result<impl Fn() -> Option<R> + Send + Sync + 'static> {
+        self.follow_state(reference.ref_state())?;
+        Ok(move || live_grant(Some(&reference)).map(|_| reference.clone()))
     }
     /// A redraw reads `None` while a source is failed or has no value.
     pub fn watch(&self, source: Source) -> impl Fn() -> Option<JsonValue> + Send + Sync + 'static {
