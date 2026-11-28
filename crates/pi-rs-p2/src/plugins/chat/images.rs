@@ -66,7 +66,7 @@ pub(super) fn worker(host: &mut FacetHost) -> Result<()> {
                 .as_u64()
                 .ok_or_else(|| Error::Invalid("Invalid conversation ID".into()))?;
             let worker = worker.clone();
-            let mut members = Members::variant("server");
+            let mut members = Members::new();
             members.method("image", move |args, ctx| {
                 let worker = worker.clone();
                 Box::pin(async move {

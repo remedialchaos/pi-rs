@@ -560,7 +560,7 @@ pub fn worker_facet() -> Result<Facet> {
                 let seen = ctrl_seen.clone();
                 let endings = ctrl_endings.clone();
 
-                let mut members = Members::variant("participant");
+                let mut members = Members::new();
                 members.method("archive", move |args, ctx| {
                     let proc = proc.clone();
                     let feed_host = feed_host.clone();

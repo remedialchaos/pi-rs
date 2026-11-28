@@ -88,6 +88,44 @@ pub type WorkerInitProvider = Arc<
         + Sync,
 >;
 
+pub const WORKER_INIT_CONTRIBUTORS_SERVICE: &str = "p2.worker-init-contributors";
+
+pub type WorkerInitContributor =
+    Arc<dyn Fn(&str, &Context) -> SyncFuture<Vec<(String, serde_json::Value)>> + Send + Sync>;
+
+#[derive(Default)]
+pub struct WorkerInitContributors(Mutex<IndexMap<String, WorkerInitContributor>>);
+
+impl WorkerInitContributors {
+    pub fn insert(&self, key: impl Into<String>, contributor: WorkerInitContributor) {
+        self.0
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .insert(key.into(), contributor);
+    }
+
+    pub async fn collect(
+        &self,
+        session: &str,
+        context: &Context,
+    ) -> Result<serde_json::Map<String, serde_json::Value>> {
+        let contributors: Vec<WorkerInitContributor> = self
+            .0
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .values()
+            .cloned()
+            .collect();
+        let mut out = serde_json::Map::new();
+        for contributor in contributors {
+            for (key, value) in contributor(session, context).await? {
+                out.insert(key, value);
+            }
+        }
+        Ok(out)
+    }
+}
+
 impl Drop for Session {
     fn drop(&mut self) {
         self.peer.close();
@@ -527,7 +565,8 @@ impl SessionWorkers {
             if stopping.is_some() {
                 state.crashes.clear();
                 state.failure = None;
-            } else if !closed && matches!(outcome, Ok(Err(_))) {
+            } else if let (false, Ok(Err(error))) = (closed, &outcome) {
+                eprintln!("p2 worker ({session}): start failed: {error}");
                 let failure = ChordError::new("unavailable", "worker failed to start");
                 state.failure = Some(failure.clone());
                 let _ = peer.fail_child(failure);

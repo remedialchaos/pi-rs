@@ -525,6 +525,12 @@ impl BuiltinPanels {
                         "server",
                         json!({}),
                     );
+                    let _ = view.ensure_hold(
+                        "p2.share-invite",
+                        json!({ "session": sid }),
+                        "server",
+                        json!({}),
+                    );
                     let parts: Vec<&str> = args.split_whitespace().collect();
                     if let Some(email) = parts.first().copied() {
                         let full = parts.get(1).copied() == Some("full");
@@ -1847,6 +1853,34 @@ fn build_sharing(
             on_enter: None,
             shortcuts: Vec::new(),
         });
+    }
+    if view
+        .dynamic_state("p2.share-invite", "invites")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
+        for (mode, label) in [("view", "Read-only"), ("full", "Read/write")] {
+            for (seconds, duration_label) in
+                crate::plugins::shard_a::sharing::durations::INVITE_DURATIONS
+            {
+                let suffix = if *seconds
+                    == crate::plugins::shard_a::sharing::durations::DEFAULT_INVITE_SECONDS
+                {
+                    " (default)"
+                } else {
+                    ""
+                };
+                rows.push(InteractiveRow {
+                    display: format!("invite ({label}, {duration_label}{suffix})"),
+                    on_enter: Some(PanelAction::CallContract {
+                        contract: "p2.share-invite".into(),
+                        method: "invite".into(),
+                        args: json!({ "mode": mode, "validFor": seconds }),
+                    }),
+                    shortcuts: Vec::new(),
+                });
+            }
+        }
     }
     if rows.is_empty() {
         rows = plain_rows(vec![theme.fg("muted", "No active share links or guests.")]);

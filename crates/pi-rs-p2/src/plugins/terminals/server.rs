@@ -255,7 +255,7 @@ pub(super) fn facet() -> Result<Facet> {
                 view.closed.send_replace(true);
                 Ok(())
             }));
-            let mut members = Members::variant("owner");
+            let mut members = Members::new();
             for method in ["channel","list","open","attach","close","resize","theme","ack","restartHost"] {
                 let view = view.clone();
                 let service = owner_service.clone();
@@ -355,7 +355,7 @@ pub(super) fn facet() -> Result<Facet> {
                     .map(|_| object.get(children_contract.clone(), json!({}).into()))
                     .transpose()?;
                 let host = object.host().downgrade();
-                let mut members = Members::variant("worker");
+                let mut members = Members::new();
                 for method in ["list", "open", "send", "cursor", "read", "capture", "close"] {
                     let (service, host, session, catalog, child_store) = (
                         service.clone(),

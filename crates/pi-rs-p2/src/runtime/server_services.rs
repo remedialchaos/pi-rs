@@ -250,6 +250,12 @@ pub struct RelayUser {
     pub email: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RelayGuest {
+    pub admission: String,
+    pub invite: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RequestOrigin {
     pub origin: String,
@@ -257,6 +263,7 @@ pub struct RequestOrigin {
     pub port: u16,
     pub relay_shell_origin: Option<String>,
     pub relay_user: Option<RelayUser>,
+    pub relay_guest: Option<RelayGuest>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -272,6 +279,7 @@ pub struct ResolvedRequest {
     pub origin: String,
     pub shell_origin: Option<String>,
     pub user: Option<RelayUser>,
+    pub guest: Option<RelayGuest>,
     pub principal: Option<Principal>,
 }
 
@@ -439,6 +447,7 @@ fn request_origin(
         port,
         relay_shell_origin: relay.and_then(|access| access.shell_origin.clone()),
         relay_user: relay.and_then(|access| access.user.clone()),
+        relay_guest: relay.and_then(|access| access.guest.clone()),
     }
 }
 
@@ -462,7 +471,7 @@ async fn authenticate(
     }
     let relay = verified_relay(&host, &request)?;
     if let Some(relay) = &relay
-        && (relay.principal.is_some() || relay.user.is_none())
+        && (relay.principal.is_some() || (relay.user.is_none() && relay.guest.is_none()))
     {
         return Ok(relay.principal.clone());
     }

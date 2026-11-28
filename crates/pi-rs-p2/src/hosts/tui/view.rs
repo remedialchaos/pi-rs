@@ -39,7 +39,7 @@ impl ChannelHandler for Incoming {
             .map_err(|_| Error::Invalid("Terminal event queue full or closed".into()));
         Box::pin(async move { queued })
     }
-    fn closed(&self) {}
+    fn closed(&self, _reason: pi_rs_chord::link::LinkCloseReason) {}
 }
 
 #[derive(Default)]
@@ -806,7 +806,7 @@ impl View {
                 ack = true;
                 for e in entries {
                     if e.hold == self.chat && self.selected.is_some() {
-                        let names = bound_names(&self.conversation, e.variant)?;
+                        let names = wire_member_names(&self.conversation, &e.granted);
                         self.chat_methods.clear();
                         for (idx, name) in names.methods.iter().enumerate() {
                             self.chat_methods.insert(name.clone(), idx as u64);
@@ -836,22 +836,22 @@ impl View {
                             self.submit(&text)?;
                         }
                     } else if e.hold == 1 {
-                        let names = bound_names(&self.sessions, e.variant)?;
+                        let names = wire_member_names(&self.sessions, &e.granted);
                         self.catalog_index = names
                             .state
                             .iter()
                             .position(|n| n == "sessions")
-                            .map(|index| index as u64);
+                            .map(|i| i as u64);
                         self.default_cwd_index = names
                             .state
                             .iter()
                             .position(|n| n == "defaultCwd")
-                            .map(|index| index as u64);
+                            .map(|i| i as u64);
                         self.default_env_index = names
                             .state
                             .iter()
                             .position(|n| n == "defaultEnv")
-                            .map(|index| index as u64);
+                            .map(|i| i as u64);
                         self.session_methods.clear();
                         for (idx, name) in names.methods.iter().enumerate() {
                             self.session_methods.insert(name.clone(), idx as u64);
@@ -861,7 +861,7 @@ impl View {
                             self.create_session(title.as_deref())?;
                         }
                     } else if Some(e.hold) == self.models_state.hold {
-                        let names = bound_names(&self.models_contract, e.variant)?;
+                        let names = wire_member_names(&self.models_contract, &e.granted);
                         self.models_state.models_index = names
                             .state
                             .iter()
@@ -899,14 +899,14 @@ impl View {
                             .map(|i| i as u64);
                         self.models_ready = true;
                     } else if Some(e.hold) == self.status_state.hold {
-                        let names = bound_names(&self.status_contract, e.variant)?;
+                        let names = wire_member_names(&self.status_contract, &e.granted);
                         self.status_state.statuses_index = names
                             .state
                             .iter()
                             .position(|n| n == "statuses")
                             .map(|i| i as u64);
                     } else if Some(e.hold) == self.tree_state.hold {
-                        let names = bound_names(&self.tree_contract, e.variant)?;
+                        let names = wire_member_names(&self.tree_contract, &e.granted);
                         self.tree_state.tree_method = names
                             .methods
                             .iter()
@@ -928,7 +928,7 @@ impl View {
                             self.call_method(e.hold, method, json!({}), CallKind::TreeFetch)?;
                         }
                     } else if Some(e.hold) == self.costs_state.hold {
-                        let names = bound_names(&self.costs_contract, e.variant)?;
+                        let names = wire_member_names(&self.costs_contract, &e.granted);
                         self.costs_state.costs_method = names
                             .methods
                             .iter()
@@ -942,7 +942,7 @@ impl View {
                     } else if let Some(cname) = self.dynamic_by_hold.get(&e.hold).cloned()
                         && let Some(dyn_hold) = self.dynamic_holds.get_mut(&cname)
                     {
-                        let names = bound_names(&dyn_hold.contract, e.variant)?;
+                        let names = wire_member_names(&dyn_hold.contract, &e.granted);
                         dyn_hold.state_names.clear();
                         for (idx, sname) in names.state.iter().enumerate() {
                             dyn_hold.state_names.insert(idx as u64, sname.clone());
@@ -1054,8 +1054,23 @@ impl View {
                             }
                         }
                         CallKind::Dynamic { contract, method } => {
-                            self.dynamic_results
-                                .insert((contract, method), Ok(parsed.unwrap_or(Value::Null)));
+                            let value = parsed.unwrap_or(Value::Null);
+                            if contract == "p2.share-invite"
+                                && method == "invite"
+                                && let Some(url) = value["url"].as_str()
+                            {
+                                let notice = match value["expiresAt"].as_i64() {
+                                    Some(expires_at) => format!(
+                                        "Invite ready (valid until {}): {url}",
+                                        crate::plugins::shard_a::sharing::durations::valid_until(
+                                            expires_at
+                                        )
+                                    ),
+                                    None => format!("Share link ready: {url}"),
+                                };
+                                self.flash_notice = Some(notice);
+                            }
+                            self.dynamic_results.insert((contract, method), Ok(value));
                         }
                     }
                     true
@@ -1742,13 +1757,17 @@ fn clean(s: &str) -> String {
         .collect()
 }
 
-fn bound_names(
+fn wire_member_names(
     contract: &pi_rs_chord::contracts::Contract,
-    variant: u64,
-) -> Result<pi_rs_chord::contracts::MemberNames> {
-    let variants = contract.variant_order();
-    let name = variants
-        .get(variant as usize)
-        .ok_or_else(|| Error::Invalid("Unknown terminal contract variant".into()))?;
-    contract.variant_member_names(Some(name))
+    granted: &[u64],
+) -> pi_rs_chord::contracts::MemberNames {
+    let grants = &contract.current().grants;
+    let allowed: std::collections::BTreeSet<String> = granted
+        .iter()
+        .filter_map(|&index| grants.get(index as usize).cloned())
+        .collect();
+    pi_rs_chord::contracts::member_order(&pi_rs_chord::contracts::granted_members(
+        contract.current(),
+        &allowed,
+    ))
 }

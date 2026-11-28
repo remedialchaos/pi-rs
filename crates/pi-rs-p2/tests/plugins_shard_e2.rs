@@ -908,9 +908,11 @@ async fn discord_server_facet_access() -> TestResult {
         .wait(&ctx)
         .await
         .map_err(|e| format!("owner wait: {e}"))?;
-    assert_eq!(
-        owner.variant().map_err(|e| format!("owner variant: {e}"))?,
-        "owner"
+    assert!(
+        owner
+            .granted()
+            .map_err(|e| format!("owner granted: {e}"))?
+            .is_empty()
     );
 
     let mut view_sessions = IndexMap::new();

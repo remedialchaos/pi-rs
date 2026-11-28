@@ -457,7 +457,7 @@ fn feed_members(object: &mut ObjectSelf, principal: Option<&Value>) -> Result<Me
         return Err(ChordError::new("forbidden", "The search feed is for session workers").into());
     };
     let index = object.get(index_contract()?, JsonValue::from_serde(json!({})))?;
-    let mut members = Members::variant("worker");
+    let mut members = Members::new();
     members.method("cursor", {
         let index = index.clone();
         let session = session.clone();
@@ -549,7 +549,9 @@ fn search_members(object: &mut ObjectSelf, principal: Option<&Value>) -> Result<
         return Err(ChordError::new("forbidden", "Search is owner-only").into());
     };
     let index = object.get(index_contract()?, JsonValue::from_serde(json!({})))?;
-    let mut members = Members::variant("owner");
+    let rebuilds = mirror(object, index.clone(), "rebuilds")?;
+    let mut members = Members::new();
+    members.state("rebuilds", rebuilds)?;
     members.method("search", {
         let index = index.clone();
         move |args: JsonValue, ctx: Ctx| {
@@ -652,7 +654,7 @@ fn reads_members(object: &mut ObjectSelf, principal: Option<&Value>) -> Result<M
     let index = object.get(index_contract()?, JsonValue::from_serde(json!({})))?;
     let answers = mirror(object, index.clone(), "answers")?;
     let reads = mirror(object, index.clone(), "reads")?;
-    let mut members = Members::variant("owner");
+    let mut members = Members::new();
     members.state("answers", answers)?;
     members.state("reads", reads)?;
     members.method("markRead", {

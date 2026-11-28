@@ -21,10 +21,18 @@ pub struct PluginSources {
     origins: BTreeMap<String, PathBuf>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PluginRefusal {
+    pub plugin: String,
+    pub builtin: bool,
+    pub error: String,
+}
+
 pub struct PluginUpdate {
     pub selected: Vec<String>,
     pub problems: Vec<DiscoveryProblem>,
     pub report: ReloadReport,
+    pub refused: Vec<PluginRefusal>,
 }
 
 struct Scan {
@@ -176,6 +184,7 @@ impl PluginSources {
                 selected: scan.selected.into_iter().collect(),
                 problems: scan.problems,
                 report,
+                refused: Vec::new(),
             },
         ))
     }
@@ -212,38 +221,52 @@ impl PluginSources {
         ctx: &Context,
     ) -> Result<PluginUpdate> {
         let mut scan = self.scan(&self.origins)?;
+        let mut refused = Vec::new();
         if !requested.is_empty() {
+            let mut valid = Vec::new();
             for name in requested {
                 if !scan.selected.contains(name)
                     && !self.active.contains_key(name)
                     && !self.origins.contains_key(name)
                 {
-                    let reason = if self.builtins.contains(name) {
-                        "Cannot reload unloaded p2 plugin"
+                    let builtin = self.builtins.contains(name);
+                    let error = if builtin {
+                        "Cannot reload unloaded p2 plugin".to_owned()
                     } else {
-                        "Unknown p2 plugin"
+                        "No such plugin".to_owned()
                     };
-                    return Err(pi_rs_chord::Error::Invalid(format!("{reason}: {name}")));
+                    refused.push(PluginRefusal {
+                        plugin: name.clone(),
+                        builtin,
+                        error,
+                    });
+                } else {
+                    valid.push(name.clone());
                 }
             }
-            scan.scripts.retain(|name, _| requested.contains(name));
-            scan.origins.retain(|name, _| requested.contains(name));
+            scan.scripts.retain(|name, _| valid.contains(name));
+            scan.origins.retain(|name, _| valid.contains(name));
             scan.scripts.extend(
                 self.active
                     .iter()
-                    .filter(|(name, _)| !requested.contains(name))
+                    .filter(|(name, _)| !valid.contains(name))
                     .map(|(k, v)| (k.clone(), v.clone())),
             );
             scan.origins.extend(
                 self.origins
                     .iter()
-                    .filter(|(name, _)| !requested.contains(name))
+                    .filter(|(name, _)| !valid.contains(name))
                     .map(|(k, v)| (k.clone(), v.clone())),
             );
         }
-        let report = runtime
-            .reload(scan.scripts.values().cloned().collect(), ctx)
-            .await?;
+        let report =
+            if !requested.is_empty() && !refused.is_empty() && refused.len() == requested.len() {
+                ReloadReport::default()
+            } else {
+                runtime
+                    .reload(scan.scripts.values().cloned().collect(), ctx)
+                    .await?
+            };
         for failure in &report.failed {
             if let Some(previous) = self.active.get(&failure.plugin) {
                 scan.scripts
@@ -258,6 +281,7 @@ impl PluginSources {
             selected: scan.selected.into_iter().collect(),
             problems: scan.problems,
             report,
+            refused,
         })
     }
 }

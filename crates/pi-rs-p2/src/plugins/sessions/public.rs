@@ -1,21 +1,35 @@
 use std::sync::Arc;
 
-use indexmap::IndexMap;
 use pi_rs_chord::{
     Error, Result,
-    contracts::{
-        AcceptsTable, Contract, MethodMapping, ValueAdapter, ValueMapping, VersionMappings,
-    },
+    contracts::Contract,
     data::ChordError,
     delta::Revision,
-    host::{FacetHost, Members, ServeOptions},
+    host::{FacetHost, Members, ServeOptions, allow, deny},
     state::Source,
 };
 use serde_json::{Value, json};
 
 use crate::api::v1::{Principal, p2_contracts::lookup};
 
-use super::{arg, clean_title, old_row, wire};
+use super::{arg, clean_title, wire};
+
+const OWNER_GRANTS: &[&str] = &[
+    "sessions",
+    "defaultCwd",
+    "defaultEnv",
+    "operations",
+    "create",
+    "relocate",
+    "rename",
+    "pin",
+    "archive",
+    "restore",
+    "clone",
+    "fork",
+    "dismissOperation",
+];
+const WORKER_GRANTS: &[&str] = &["session", "renameSelf", "configureSelf", "treeSelf"];
 
 pub(super) fn serve(
     host: &mut FacetHost,
@@ -24,16 +38,18 @@ pub(super) fn serve(
 ) -> Result<()> {
     let sessions = Arc::new(lookup("p2.sessions")?);
     let operations = Arc::new(lookup("p2.session-operations")?);
+    let batch = host.host().batch();
     host.serve(
         sessions,
         move |_, principal, object| {
             let principal = principal.cloned().map(serde_json::from_value).transpose()?;
-            let mut members = match principal {
-                Some(Principal::Worker { .. }) => Members::variant("worker"),
-                Some(Principal::Guest { .. }) => Members::variant("guest"),
-                Some(Principal::Owner { .. }) => Members::variant("owner"),
-                _ => return Err(ChordError::new("forbidden", "sessions are owner-only").into()),
-            };
+            if !matches!(
+                principal,
+                Some(Principal::Worker { .. } | Principal::Guest { .. } | Principal::Owner { .. })
+            ) {
+                return Err(ChordError::new("forbidden", "sessions are owner-only").into());
+            }
+            let mut members = Members::new();
             let catalog = object.get(catalog.clone(), wire(json!({})))?;
             if let Some(Principal::Worker { session, .. }) = principal {
                 let by_id = object.get(index.clone(), wire(json!({})))?.member("byId")?;
@@ -177,65 +193,23 @@ pub(super) fn serve(
             Ok(members)
         },
         ServeOptions {
-            accepts: accepts(),
+            admit: Some(crate::api::v1::static_admit(batch, |_, principal| {
+                match serde_json::from_value::<Principal>(principal.clone()).ok() {
+                    Some(Principal::Worker { .. }) => allow(
+                        pi_rs_chord::json::JsonValue::Null,
+                        WORKER_GRANTS.iter().copied(),
+                    ),
+                    Some(Principal::Guest { .. }) => {
+                        allow(pi_rs_chord::json::JsonValue::Null, ["sessions"])
+                    }
+                    Some(Principal::Owner { .. }) => allow(
+                        pi_rs_chord::json::JsonValue::Null,
+                        OWNER_GRANTS.iter().copied(),
+                    ),
+                    _ => deny("sessions are owner-only", None),
+                }
+            })),
             ..Default::default()
         },
     )
-}
-
-fn accepts() -> AcceptsTable {
-    (3..=6)
-        .map(|version| {
-            let row_version = (version - 1).min(4);
-            let one: ValueAdapter = Arc::new(move |row| Ok(old_row(row_version, row)));
-            let rows: ValueAdapter = Arc::new(move |rows| {
-                let pi_rs_schema::Value::Array(rows) = rows else {
-                    return Err(Error::Invalid("Expected session rows".into()));
-                };
-                Ok(pi_rs_schema::Value::Array(
-                    rows.into_iter()
-                        .map(|row| old_row(row_version, row))
-                        .collect(),
-                ))
-            });
-            (
-                version,
-                VersionMappings {
-                    state: IndexMap::from([
-                        (
-                            ("owner".into(), "sessions".into()),
-                            ValueMapping::Map(rows.clone()),
-                        ),
-                        (("guest".into(), "sessions".into()), ValueMapping::Map(rows)),
-                        (
-                            ("worker".into(), "session".into()),
-                            ValueMapping::Map(one.clone()),
-                        ),
-                    ]),
-                    methods: ["create", "clone", "fork"]
-                        .into_iter()
-                        .map(|method| {
-                            (
-                                method.into(),
-                                MethodMapping::Adapt {
-                                    args: (version <= 5).then(|| Arc::new(Ok) as ValueAdapter),
-                                    result: Some(one.clone()),
-                                },
-                            )
-                        })
-                        .chain((version == 4 || version == 5 || version == 6).then(|| {
-                            (
-                                "treeSelf".into(),
-                                MethodMapping::Adapt {
-                                    args: Some(Arc::new(Ok)),
-                                    result: None,
-                                },
-                            )
-                        }))
-                        .collect(),
-                    ..Default::default()
-                },
-            )
-        })
-        .collect()
 }

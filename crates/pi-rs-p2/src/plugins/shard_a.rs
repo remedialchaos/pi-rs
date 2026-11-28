@@ -7,7 +7,7 @@ mod login;
 #[path = "sessions/mod.rs"]
 pub(crate) mod sessions;
 #[path = "sharing/mod.rs"]
-pub(crate) mod sharing;
+pub mod sharing;
 
 pub use chat::{SendRouter, SendRouters};
 pub use login::{LoginResources, MODEL_RESOURCES};

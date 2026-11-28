@@ -392,7 +392,7 @@ pub(super) fn facet() -> Result<Facet> {
             if params.to_serde()?["session"] != id {
                 return Err(Error::Invalid("Session transfer address mismatch".into()));
             }
-            let mut members = Members::variant("server");
+            let mut members = Members::new();
             for method in ["history", "copyFiles", "seed"] {
                 let worker = worker.clone();
                 members.method(method, move |args, ctx| {

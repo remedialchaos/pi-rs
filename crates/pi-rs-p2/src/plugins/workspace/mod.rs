@@ -316,8 +316,7 @@ fn worker() -> Result<Facet> {
                         backend.clone(),
                         json!({"conversation":params["conversation"]}).into(),
                     )?;
-                    let mut members =
-                        Members::variant(if is_transfer { "server" } else { "reader" });
+                    let mut members = Members::new();
                     if !is_transfer {
                         members
                             .state("changes", object.follow_source(backend.member("changes")?)?)?;

@@ -304,18 +304,21 @@ pub fn server_facet() -> Result<Facet> {
 
                 let config =
                     object.get(cfg_contract.clone(), JsonValue::Object(Default::default()))?;
-                let mut members = Members::variant("owner");
+                let mut members = Members::new();
 
                 let summary_src = config.member("summary")?;
                 let snapshot_src = config.member("snapshot")?;
 
                 {
+                    let cfg = config.clone();
                     let src = summary_src.clone();
                     members.state(
                         "models",
                         object.follow(move |target, ctx| {
+                            let cfg = cfg.clone();
                             let src = src.clone();
                             Box::pin(async move {
+                                cfg.wait(&ctx.context).await?;
                                 let initial = src
                                     .value()?
                                     .to_json()
@@ -349,12 +352,15 @@ pub fn server_facet() -> Result<Facet> {
                 }
 
                 {
+                    let cfg = config.clone();
                     let src = summary_src.clone();
                     members.state(
                         "defaultModel",
                         object.follow(move |target, ctx| {
+                            let cfg = cfg.clone();
                             let src = src.clone();
                             Box::pin(async move {
+                                cfg.wait(&ctx.context).await?;
                                 let initial = src
                                     .value()?
                                     .to_json()
@@ -388,12 +394,15 @@ pub fn server_facet() -> Result<Facet> {
                 }
 
                 {
+                    let cfg = config.clone();
                     let src = summary_src.clone();
                     members.state(
                         "errors",
                         object.follow(move |target, ctx| {
+                            let cfg = cfg.clone();
                             let src = src.clone();
                             Box::pin(async move {
+                                cfg.wait(&ctx.context).await?;
                                 let initial = src
                                     .value()?
                                     .to_json()
@@ -427,12 +436,15 @@ pub fn server_facet() -> Result<Facet> {
                 }
 
                 {
+                    let cfg = config.clone();
                     let src = snapshot_src.clone();
                     members.state(
                         "enabledModels",
                         object.follow(move |target, ctx| {
+                            let cfg = cfg.clone();
                             let src = src.clone();
                             Box::pin(async move {
+                                cfg.wait(&ctx.context).await?;
                                 let initial = enabled_models_from_snapshot(
                                     &src.value()?.to_json().to_serde()?,
                                 );
@@ -459,14 +471,17 @@ pub fn server_facet() -> Result<Facet> {
                 }
 
                 {
+                    let cfg = config.clone();
                     let sum = summary_src.clone();
                     let snap = snapshot_src.clone();
                     members.state(
                         "scopedModels",
                         object.follow(move |target, ctx| {
+                            let cfg = cfg.clone();
                             let sum = sum.clone();
                             let snap = snap.clone();
                             Box::pin(async move {
+                                cfg.wait(&ctx.context).await?;
                                 let compute = |sum_val: &Value, snap_val: &Value| -> Value {
                                     let models: Vec<crate::plugins::models::resources::ModelInfo> =
                                         sum_val

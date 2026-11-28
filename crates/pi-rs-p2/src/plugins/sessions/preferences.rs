@@ -3,11 +3,11 @@ use crate::api::v1::{Principal, p2_contracts::lookup};
 use indexmap::IndexSet;
 use pi_rs_chord::{
     Error, Result,
-    contracts::{Contract, LOCAL, schema},
+    contracts::{Contract, schema},
     data::ChordError,
     delta::{Revision, Segment},
     documents::Definition,
-    host::{FacetHost, Members, ObjectSelf, ServeOptions},
+    host::{FacetHost, Members, ObjectSelf, ServeOptions, allow, deny},
     json::JsonValue,
     state::Source,
 };
@@ -27,9 +27,9 @@ pub(super) struct Preferences {
 fn schema_of(contract: &Contract, member: &str) -> Result<schema::Property> {
     contract
         .current()
-        .variants
-        .get(LOCAL)
-        .and_then(|local| local.state.get(member))
+        .members
+        .state
+        .get(member)
         .map(|snapshot| schema::required(snapshot.schema.clone()))
         .ok_or_else(|| Error::Invalid(format!("Missing {} state {member}", contract.name())))
 }
@@ -120,6 +120,7 @@ impl Preferences {
         )?;
 
         let store = self.lock_store.clone();
+        let lock_batch = host.host().batch();
         host.serve(
             self.lock.clone(),
             move |_, principal, object| match principal.map(Principal::deserialize).transpose()? {
@@ -127,7 +128,7 @@ impl Preferences {
                     let locks = object
                         .get(store.clone(), wire(json!({})))?
                         .member("locks")?;
-                    let mut members = Members::variant("worker");
+                    let mut members = Members::new();
                     members.state("lock", field(object, locks, session))?;
                     Ok(members)
                 }
@@ -136,7 +137,16 @@ impl Preferences {
                 }
                 _ => Err(ChordError::new("forbidden", "session locks are the owner's").into()),
             },
-            ServeOptions::default(),
+            ServeOptions {
+                admit: Some(crate::api::v1::static_admit(lock_batch, |_, principal| {
+                    match Principal::deserialize(principal).ok() {
+                        Some(Principal::Worker { .. }) => allow(JsonValue::Null, ["lock"]),
+                        Some(Principal::Owner { .. }) => allow(JsonValue::Null, ["locks", "set"]),
+                        _ => deny("session locks are the owner's", None),
+                    }
+                })),
+                ..Default::default()
+            },
         )?;
 
         let layout = self.layout.clone();
@@ -230,7 +240,7 @@ fn mirror(
     methods: &[&'static str],
 ) -> Result<Members> {
     let held = object.get(store, wire(json!({})))?;
-    let mut members = Members::variant("owner");
+    let mut members = Members::new();
     for name in states {
         members.state(*name, held.member(name)?)?;
     }

@@ -197,7 +197,8 @@ async fn ports_owner_methods_round_trip_and_persist() -> Result<(), Box<dyn StdE
     tokio::time::timeout(std::time::Duration::from_secs(8), owner.wait(&context))
         .await
         .map_err(|_| "owner did not go live")??;
-    assert_eq!(owner.variant().as_deref(), Some("owner"));
+    assert!(owner.granted().contains("forwards"));
+    assert!(!owner.granted().contains("query"));
 
     // The empty list, with unknown addresses.
     let list = owner.member("forwards")?.value()?.to_json().to_serde()?;
@@ -306,7 +307,8 @@ async fn ports_worker_query_opens_and_closes_with_refusals() -> Result<(), Box<d
     )
     .await?;
     worker.wait(&context).await?;
-    assert_eq!(worker.variant().as_deref(), Some("worker"));
+    assert!(worker.granted().contains("query"));
+    assert!(!worker.granted().contains("forwards"));
 
     let reply = worker
         .call(

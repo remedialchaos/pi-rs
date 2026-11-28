@@ -268,7 +268,7 @@ pub fn server_facet() -> Result<Facet> {
                     let catalog =
                         object.get(cat_contract.clone(), JsonValue::Object(Default::default()))?;
 
-                    let mut members = Members::variant("owner");
+                    let mut members = Members::new();
 
                     let configs_src = service.member("configs")?;
                     let tests_src = service.member("tests")?;
@@ -648,7 +648,7 @@ pub fn server_facet() -> Result<Facet> {
                             ChordError::new("forbidden", "sandbox secrets are owner-only").into(),
                         );
                     }
-                    let mut members = Members::variant("owner");
+                    let mut members = Members::new();
                     {
                         let mgr_cell = mgr_cell.clone();
                         members.method("list", move |args, _| {

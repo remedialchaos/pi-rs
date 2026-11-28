@@ -429,7 +429,7 @@ async fn start_worker_with_search_mock(
             host.serve(
                 search_contract.clone(),
                 move |_, _, _| {
-                    let mut members = Members::variant("worker");
+                    let mut members = Members::new();
                     members.method("history", move |args, _| {
                         Box::pin(async move {
                             let v = args.to_serde()?;
@@ -920,6 +920,7 @@ fn rollups_input_of_and_fingerprint_of_track_reads_and_exclude_familiar() {
 
     let facts = RollupFacts {
         familiar: Some("fam".into()),
+        coordinators: Default::default(),
         sessions: vec![
             json!({
                 "id": "fam", "title": "Ask Pi", "cwd": "/", "env": null,
@@ -1097,9 +1098,13 @@ async fn rollups_server_executes_scripts_and_enforces_owner_and_familiar_auth() 
                     "sessions",
                     object.writable(JsonValue::from_serde(json!({})))?,
                 )?;
+                members.state(
+                    "coordinators",
+                    object.writable(JsonValue::from_serde(json!({})))?,
+                )?;
                 for m in [
                     "assign", "copy", "create", "rename", "locate", "move", "archive", "restore",
-                    "remove",
+                    "remove", "open",
                 ] {
                     members.method(m, |_, _| Box::pin(async move { Ok(JsonValue::Null) }))?;
                 }

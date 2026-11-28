@@ -173,7 +173,7 @@ fn provider_members(
     let owner = principal.key();
     let config = object.get(config.clone(), json!({}).into())?;
     let service = object.get(service.clone(), json!({}).into())?;
-    let mut members = Members::variant("owner");
+    let mut members = Members::new();
     let viewer = owner.clone();
     members.state(
         "login",

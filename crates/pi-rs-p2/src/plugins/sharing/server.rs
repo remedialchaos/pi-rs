@@ -1,11 +1,12 @@
 use super::{
+    durations::MAX_INVITE_SECONDS,
     http,
     store::Tables,
     store_data::{self, Link},
 };
 use crate::{
     api::v1::{GrantMode, Principal, p2_contracts::lookup},
-    runtime::server::server_of,
+    runtime::server::{install_service, server_of, service_of},
 };
 use indexmap::IndexMap;
 use pi_rs_chord::{
@@ -18,12 +19,108 @@ use pi_rs_chord::{
     json::JsonValue,
     state::Source,
     store::{Query, StoreEngine, TableDefinition, WhereNode},
+    sync::SyncFuture,
     watch::NativeWatchCall,
 };
 use serde_json::{Value, json};
-use std::{collections::BTreeSet, sync::Arc};
+use std::{
+    collections::BTreeSet,
+    sync::{Arc, Mutex},
+};
+use tokio::sync::watch;
 
 pub(super) const OWNER: &str = "p2.shares";
+pub const SHARE_INVITERS_SERVICE: &str = "p2.share-inviters";
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InviteLink {
+    pub url: String,
+    pub expires_at: Option<u64>,
+}
+
+pub type InviteFn = Arc<dyn Fn(String, String, u64) -> SyncFuture<InviteLink> + Send + Sync>;
+pub type WithdrawFn = Arc<dyn Fn(String) -> SyncFuture<()> + Send + Sync>;
+
+#[derive(Clone)]
+pub struct ShareInviter {
+    pub invite: InviteFn,
+    pub withdraw: WithdrawFn,
+}
+
+pub struct ShareInviters {
+    entries: Mutex<IndexMap<String, ShareInviter>>,
+    changed: watch::Sender<u64>,
+}
+
+impl Default for ShareInviters {
+    fn default() -> Self {
+        Self {
+            entries: Mutex::default(),
+            changed: watch::channel(0).0,
+        }
+    }
+}
+
+impl ShareInviters {
+    pub fn insert(&self, key: impl Into<String>, inviter: ShareInviter) {
+        self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key.into(), inviter);
+        self.changed.send_modify(|n| *n = n.wrapping_add(1));
+    }
+
+    pub fn remove(&self, key: &str) {
+        if self
+            .entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .shift_remove(key)
+            .is_some()
+        {
+            self.changed.send_modify(|n| *n = n.wrapping_add(1));
+        }
+    }
+
+    pub fn first(&self) -> Option<ShareInviter> {
+        self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .next()
+            .cloned()
+    }
+
+    pub fn list(&self) -> Vec<ShareInviter> {
+        self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .cloned()
+            .collect()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+    }
+
+    pub fn subscribe(&self) -> watch::Receiver<u64> {
+        self.changed.subscribe()
+    }
+}
+
+pub fn get_or_install_share_inviters(host: &Host) -> Result<Arc<ShareInviters>> {
+    if let Ok(existing) = service_of::<ShareInviters>(host, SHARE_INVITERS_SERVICE) {
+        return Ok(existing);
+    }
+    let created = Arc::new(ShareInviters::default());
+    install_service(host, SHARE_INVITERS_SERVICE, &created)?;
+    Ok(created)
+}
 
 fn wire(value: Value) -> JsonValue {
     JsonValue::from_serde(value)
@@ -99,12 +196,28 @@ struct Shares {
     host: pi_rs_chord::host::WeakHost,
     store: StoreEngine,
     tables: Arc<Tables>,
+    inviters: Arc<ShareInviters>,
     publishing: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl Shares {
     fn host(&self) -> Result<Host> {
         self.host.upgrade().ok_or(Error::Closed)
+    }
+
+    async fn link_by_id(&self, id: &str, ctx: &Context) -> Result<Option<Link>> {
+        let found = rows(&self.store, &self.tables.links, equals("id", id))
+            .await?
+            .into_iter()
+            .next()
+            .map(link_row)
+            .transpose()?;
+        let Some(link) = found else {
+            return Ok(None);
+        };
+        Ok(catalog_row(&self.host()?, &link.session, ctx)
+            .await?
+            .map(|_| link))
     }
 
     async fn active(&self, token: &str, ctx: &Context) -> Result<Option<Link>> {
@@ -207,8 +320,12 @@ impl Shares {
             "active" => Ok(serde_json::to_value(
                 self.active(arg(&args, "token")?, ctx).await?,
             )?),
-            "grant" | "authenticate" | "authenticateEmail" => {
+            "invited" => Ok(serde_json::to_value(
+                self.link_by_id(arg(&args, "id")?, ctx).await?,
+            )?),
+            "grant" | "authenticate" | "authenticateEmail" | "authenticateAdmission" => {
                 let mut cookie_secret = None;
+                let mut admission_only = false;
                 let condition = match method {
                     "authenticate" => {
                         let Some((id, digest)) = store_data::cookie_hash(arg(&args, "cookie")?)
@@ -219,6 +336,10 @@ impl Shares {
                         equals("id", id)
                     }
                     "authenticateEmail" => equals("email", arg(&args, "email")?),
+                    "authenticateAdmission" => {
+                        admission_only = true;
+                        equals("id", arg(&args, "admission")?)
+                    }
                     _ => equals("id", arg(&args, "id")?),
                 };
                 let Some(guest) = rows(&self.store, &self.tables.guests, condition)
@@ -228,6 +349,9 @@ impl Shares {
                 else {
                     return Ok(Value::Null);
                 };
+                if admission_only && (!guest["secretHash"].is_null() || !guest["email"].is_null()) {
+                    return Ok(Value::Null);
+                }
                 if cookie_secret
                     .as_ref()
                     .is_some_and(|digest| guest["secretHash"].as_str() != Some(digest))
@@ -244,18 +368,23 @@ impl Shares {
             }
             "link" => {
                 let (session, mode) = self.confirm(&args, ctx).await?;
+                let reset = args["reset"] == true;
+                let previous = if reset {
+                    store_data::link_of(&self.store, &session, mode).await?
+                } else {
+                    None
+                };
                 self.revoke(
-                    store_data::link(
-                        &self.store,
-                        self.tables.clone(),
-                        session,
-                        mode,
-                        args["reset"] == true,
-                    )
-                    .await?,
+                    store_data::link(&self.store, self.tables.clone(), session, mode, reset)
+                        .await?,
                     ctx,
                 )
                 .await?;
+                if let Some(prev) = previous {
+                    for inviter in self.inviters.list() {
+                        (inviter.withdraw)(prev.id.clone()).await?;
+                    }
+                }
                 Ok(Value::Null)
             }
             "share" => {
@@ -302,27 +431,99 @@ impl Shares {
                     link,
                     arg(&args, "name")?.into(),
                     args["cookie"].as_str().map(str::to_owned),
+                    None,
                 )
                 .await?;
                 self.revoke(changed, ctx).await?;
                 Ok(serde_json::to_value(joined)?)
             }
+            "joinAdmission" => {
+                let link = self
+                    .link_by_id(arg(&args, "link")?, ctx)
+                    .await?
+                    .ok_or_else(|| store_data::join_error("This share has ended"))?;
+                let (joined, changed) = store_data::join(
+                    &self.store,
+                    self.tables.clone(),
+                    link,
+                    arg(&args, "name")?.into(),
+                    None,
+                    Some(arg(&args, "admission")?.into()),
+                )
+                .await?;
+                self.revoke(changed, ctx).await?;
+                Ok(json!({ "session": joined.session }))
+            }
+            "invite" => {
+                let session = arg(&args, "session")?;
+                let mode: GrantMode = serde_json::from_value(args["mode"].clone())?;
+                let valid_for = args["validFor"]
+                    .as_u64()
+                    .ok_or_else(|| Error::Invalid("Missing validFor".into()))?;
+                if !(60..=MAX_INVITE_SECONDS).contains(&valid_for) {
+                    return Err(Error::Invalid("Invalid invite duration".into()));
+                }
+                let exists = store_data::link_of(&self.store, session, mode)
+                    .await?
+                    .is_some();
+                let mut confirm_args = args.clone();
+                if exists {
+                    confirm_args["remoteConfirmed"] = json!(true);
+                }
+                self.confirm(&confirm_args, ctx).await?;
+                let link =
+                    store_data::ensure_link(&self.store, self.tables.clone(), session.into(), mode)
+                        .await?;
+                let host = self.host()?;
+                let allowed_empty = server_of(&host)
+                    .map(|s| s.info.allowed_hosts.is_empty())
+                    .unwrap_or(true);
+                if allowed_empty && let Some(inviter) = self.inviters.first() {
+                    let invite =
+                        (inviter.invite)(link.id, "/join/radius".to_owned(), valid_for).await?;
+                    return Ok(serde_json::to_value(invite)?);
+                }
+                let origin = server_of(&host).map_or_else(
+                    |_| "http://127.0.0.1:8788".to_owned(),
+                    |natives| {
+                        natives.info.allowed_hosts.first().map_or_else(
+                            || format!("http://127.0.0.1:{}", natives.info.port),
+                            |h| format!("https://{h}"),
+                        )
+                    },
+                );
+                Ok(json!({
+                    "url": format!("{origin}/join/{}", link.token),
+                    "expiresAt": Value::Null,
+                }))
+            }
             _ => Err(Error::Invalid("Unknown sharing method".into())),
         }
     }
 
-    async fn publish(&self, catalog: &Source, source: &Source, ctx: &Context) -> Result<()> {
+    async fn publish(
+        &self,
+        catalog: &Source,
+        presence: &Source,
+        source: &Source,
+        ctx: &Context,
+    ) -> Result<()> {
         let _permit = self.publishing.lock().await;
-        source.set(wire(self.snapshot(catalog).await?), ctx)
+        source.set(wire(self.snapshot(catalog, presence).await?), ctx)
     }
 
-    async fn snapshot(&self, catalog: &Source) -> Result<Value> {
+    async fn snapshot(&self, catalog: &Source, presence: &Source) -> Result<Value> {
         let catalog: Vec<Value> = serde_json::from_value(catalog.value()?.to_json().to_serde()?)?;
         let open = catalog
             .iter()
             .filter(|row| row["archivedAt"].is_null())
             .filter_map(|row| row["id"].as_str())
             .collect::<BTreeSet<_>>();
+        let connected = presence
+            .value()
+            .ok()
+            .and_then(|v| v.to_json().to_serde().ok())
+            .unwrap_or_else(|| json!({}));
         let mut links = rows(&self.store, &self.tables.links, None)
             .await?
             .into_iter()
@@ -360,7 +561,29 @@ impl Shares {
             );
         }
         people.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
-        Ok(json!({"links":links,"people":people,"emails":emails}))
+        let mut admissions: Vec<String> = guests
+            .iter()
+            .filter(|(id, guest)| {
+                guest["secretHash"].is_null()
+                    && guest["email"].is_null()
+                    && connected.get(id.as_str()).is_some()
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        admissions.sort();
+        let invites = self.host().ok().is_some_and(|host| {
+            let allowed_empty = server_of(&host)
+                .map(|s| s.info.allowed_hosts.is_empty())
+                .unwrap_or(true);
+            allowed_empty && !self.inviters.is_empty()
+        });
+        Ok(json!({
+            "links": links,
+            "people": people,
+            "emails": emails,
+            "admissions": admissions,
+            "invites": invites,
+        }))
     }
 }
 
@@ -442,10 +665,12 @@ fn shares_members(object: &mut ObjectSelf, tables: Arc<Tables>) -> Result<Member
         .store()
         .cloned()
         .ok_or_else(|| Error::Invalid("Server store unavailable".into()))?;
+    let inviters = get_or_install_share_inviters(&object.host())?;
     let api = Shares {
         host: object.host().downgrade(),
         store,
         tables,
+        inviters: inviters.clone(),
         publishing: Default::default(),
     };
     for table in [&api.tables.links, &api.tables.guests, &api.tables.grants] {
@@ -453,13 +678,16 @@ fn shares_members(object: &mut ObjectSelf, tables: Arc<Tables>) -> Result<Member
     }
     let catalog = object.get(Arc::new(lookup("p2.catalog")?), wire(json!({})))?;
     let sessions = catalog.member("sessions")?;
+    let presence = object.get(Arc::new(lookup("p2.share-presence")?), wire(json!({})))?;
+    let present_guests = presence.member("guests")?;
     let changes = api.store.changes();
     let open_api = api.clone();
     let open_sessions = sessions.clone();
+    let open_presence = present_guests.clone();
     let snapshot = object.follow(move |state, ctx| {
         Box::pin(async move {
             open_api
-                .publish(&open_sessions, &state, &ctx.context)
+                .publish(&open_sessions, &open_presence, &state, &ctx.context)
                 .await?;
             Ok(Box::new(|| {}) as Box<dyn FnOnce() + Send>)
         })
@@ -467,23 +695,48 @@ fn shares_members(object: &mut ObjectSelf, tables: Arc<Tables>) -> Result<Member
     let state = snapshot.clone();
     let observer = api.clone();
     let catalog_state = sessions.clone();
+    let live_presence = present_guests.clone();
+    let inviter_watch = inviters.subscribe();
     object.on_live(move |ctx| {
         let observer = observer.clone();
         let state = state.clone();
         let catalog = catalog.clone();
         let catalog_state = catalog_state.clone();
+        let presence = presence.clone();
+        let live_presence = live_presence.clone();
         let mut changes = changes.clone();
+        let mut inviter_rx = inviter_watch.clone();
         Box::pin(async move {
             catalog.wait(&ctx.context).await?;
+            let _ = presence.wait(&ctx.context).await;
             let (changed, mut updates) = tokio::sync::watch::channel(());
-            let _watch = catalog_state.subscribe(move |_, _| { changed.send_replace(()); Ok(()) }, |_| {});
+            let changed_presence = changed.clone();
+            let _watch = catalog_state.subscribe(
+                move |_, _| {
+                    changed.send_replace(());
+                    Ok(())
+                },
+                |_| {},
+            );
+            let _watch_presence = live_presence.subscribe(
+                move |_, _| {
+                    changed_presence.send_replace(());
+                    Ok(())
+                },
+                |_| {},
+            );
             let mut previous = None::<BTreeSet<String>>;
             loop {
                 changes.borrow_and_update();
                 updates.borrow_and_update();
-                let rows: Vec<Value> = serde_json::from_value(catalog_state.value()?.to_json().to_serde()?)?;
-                let archived = rows.iter().filter(|row| !row["archivedAt"].is_null())
-                    .filter_map(|row| row["id"].as_str().map(str::to_owned)).collect::<BTreeSet<_>>();
+                inviter_rx.borrow_and_update();
+                let rows: Vec<Value> =
+                    serde_json::from_value(catalog_state.value()?.to_json().to_serde()?)?;
+                let archived = rows
+                    .iter()
+                    .filter(|row| !row["archivedAt"].is_null())
+                    .filter_map(|row| row["id"].as_str().map(str::to_owned))
+                    .collect::<BTreeSet<_>>();
                 if let Some(before) = &previous {
                     for session in before.symmetric_difference(&archived) {
                         let ids = store_data::bump(&observer.store, session.clone()).await?;
@@ -491,9 +744,15 @@ fn shares_members(object: &mut ObjectSelf, tables: Arc<Tables>) -> Result<Member
                     }
                 }
                 previous = Some(archived);
-                observer.publish(&catalog_state, &state, &ctx.context).await?;
+                observer
+                    .publish(&catalog_state, &live_presence, &state, &ctx.context)
+                    .await?;
                 let wake = async {
-                    tokio::select! { value = changes.changed() => value, value = updates.changed() => value }
+                    tokio::select! {
+                        value = changes.changed() => value,
+                        value = updates.changed() => value,
+                        value = inviter_rx.changed() => value,
+                    }
                 };
                 if !matches!(ctx.context.await_with(wake).await, Ok(Ok(()))) {
                     return Ok(());
@@ -502,7 +761,7 @@ fn shares_members(object: &mut ObjectSelf, tables: Arc<Tables>) -> Result<Member
         })
     });
     let mut members = Members::new();
-    for name in ["links", "people", "emails"] {
+    for name in ["links", "people", "emails", "admissions", "invites"] {
         members.state(
             name,
             derive(object, snapshot.clone(), move |value| {
@@ -513,24 +772,34 @@ fn shares_members(object: &mut ObjectSelf, tables: Arc<Tables>) -> Result<Member
     for name in [
         "authenticate",
         "authenticateEmail",
+        "authenticateAdmission",
         "grant",
         "active",
+        "invited",
         "link",
         "share",
         "remove",
         "join",
+        "joinAdmission",
+        "invite",
     ] {
         let api = api.clone();
         let sessions = sessions.clone();
+        let present_guests = present_guests.clone();
         let snapshot = snapshot.clone();
         members.method(name, move |args, ctx| {
             let api = api.clone();
             let sessions = sessions.clone();
+            let present_guests = present_guests.clone();
             let snapshot = snapshot.clone();
             Box::pin(async move {
                 let value = api.execute(name, args.to_serde()?, &ctx.context).await?;
-                if matches!(name, "link" | "share" | "remove" | "join") {
-                    api.publish(&sessions, &snapshot, &ctx.context).await?;
+                if matches!(
+                    name,
+                    "link" | "share" | "remove" | "join" | "joinAdmission" | "invite"
+                ) {
+                    api.publish(&sessions, &present_guests, &snapshot, &ctx.context)
+                        .await?;
                 }
                 Ok(wire(value))
             })
@@ -595,7 +864,7 @@ fn sharing_members(
         || format!("http://127.0.0.1:{}", natives.info.port),
         |host| format!("https://{host}"),
     );
-    let mut members = Members::variant("owner");
+    let mut members = Members::new();
     let id = session.clone();
     members.state(
         "links",
@@ -693,9 +962,55 @@ type ResolvePeopleUrl = dyn Fn(&str) -> Option<String> + Send + Sync;
 
 pub struct PeopleUrl(pub Box<ResolvePeopleUrl>);
 
+fn share_invite_members(
+    params: &JsonValue,
+    principal: Option<&Value>,
+    object: &mut ObjectSelf,
+) -> Result<Members> {
+    if !principal.is_some_and(|p| p["kind"] == "owner") {
+        return Err(ChordError::new("forbidden", "sharing is owner-only").into());
+    }
+    let params = params.to_serde()?;
+    let session = arg(&params, "session")?.to_owned();
+    let shares = object.get(Arc::new(lookup(OWNER)?), wire(json!({})))?;
+    let shares_ready = shares.clone();
+    let shares_invites = shares.member("invites")?;
+    let mut members = Members::new();
+    members.state(
+        "invites",
+        object.follow(move |target, ctx| {
+            Box::pin(async move {
+                shares_ready.wait(&ctx.context).await?;
+                target.set(shares_invites.value()?.to_json(), &ctx.context)?;
+                let target_sub = target.clone();
+                let source_sub = shares_invites.clone();
+                let sub = shares_invites.subscribe(
+                    move |_, ctx| {
+                        let _ = target_sub.set(source_sub.value()?.to_json(), ctx);
+                        Ok(())
+                    },
+                    |_| {},
+                );
+                Ok(Box::new(move || drop(sub)) as Box<dyn FnOnce() + Send>)
+            })
+        })?,
+    )?;
+    members.method("invite", move |args, ctx| {
+        let shares = shares.clone();
+        let session = session.clone();
+        Box::pin(async move {
+            let mut args = args.to_serde()?;
+            args["session"] = json!(session);
+            shares.call("invite", wire(args), &ctx.context).await
+        })
+    })?;
+    Ok(members)
+}
+
 pub(super) fn facet(tables: Arc<Tables>) -> Result<Facet> {
     let shares = Arc::new(lookup(OWNER)?);
     let sharing = Arc::new(lookup("p2.sharing")?);
+    let share_invite = Arc::new(lookup("p2.share-invite")?);
     let guest = Arc::new(lookup("p2.guest-presence")?);
     let presence = Arc::new(lookup("p2.share-presence")?);
     Ok(define_facet(move |host| {
@@ -707,6 +1022,11 @@ pub(super) fn facet(tables: Arc<Tables>) -> Result<Facet> {
         )?;
         host.serve(sharing.clone(), sharing_members, ServeOptions::default())?;
         host.serve(
+            share_invite.clone(),
+            share_invite_members,
+            ServeOptions::default(),
+        )?;
+        host.serve(
             presence.clone(),
             |_, _, object| presence_members(object),
             ServeOptions::default(),
@@ -714,7 +1034,7 @@ pub(super) fn facet(tables: Arc<Tables>) -> Result<Facet> {
         host.serve(
             guest.clone(),
             |_, principal, _| match principal.and_then(|p| p["kind"].as_str()) {
-                Some(kind @ ("guest" | "owner")) => Ok(Members::variant(kind)),
+                Some("guest" | "owner") => Ok(Members::new()),
                 _ => Err(ChordError::new("forbidden", "owners and guests only").into()),
             },
             ServeOptions::default(),

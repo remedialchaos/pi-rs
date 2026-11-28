@@ -512,7 +512,7 @@ pub fn register(registry: &mut PluginRegistry) -> Result<()> {
                     };
                     let _dep =
                         object.get(access_for_devices.clone(), JsonValue::from_serde(json!({})))?;
-                    let mut members = Members::variant("owner");
+                    let mut members = Members::new();
                     members.state("canMint", object.writable(JsonValue::from_serde(json!(local)))?)?;
                     let token_slot = devices_access.clone();
                     members.method("token", move |_, _| {

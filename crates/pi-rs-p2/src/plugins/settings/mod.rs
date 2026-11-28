@@ -114,7 +114,7 @@ pub fn register(registry: &mut PluginRegistry) -> Result<()> {
                     })?;
 
                     let host_handle = object.host();
-                    let mut members = Members::variant("owner");
+                    let mut members = Members::new();
                     members.state("settings", settings_src)?;
                     members.state("error", error_src)?;
                     members.method("update", move |args, _| {

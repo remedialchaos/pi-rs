@@ -5,7 +5,7 @@
 use indexmap::IndexMap;
 use pi_rs_chord::{
     Error, Result,
-    contracts::{Contract, HostKind, Member, MemberKind, read_params, schema},
+    contracts::{Contract, HostKind, Member, MemberKind, MessageData, read_params, schema},
     json::JsonValue,
 };
 use serde::Deserialize;
@@ -46,8 +46,8 @@ enum RemovedKind {
 #[derive(Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum Edit {
-    Put(String, String, WireMember, bool),
-    Remove(String, String, RemovedKind),
+    Put(String, WireMember, bool),
+    Remove(String, RemovedKind),
     Args(String, usize),
     Result(String, usize),
     Method(String, usize, usize),
@@ -57,7 +57,11 @@ struct Declaration {
     version: u64,
     params: Vec<(String, usize)>,
     route: Option<Route>,
-    variants: Vec<(String, Members)>,
+    members: Members,
+    #[serde(default)]
+    grantable: Vec<String>,
+    #[serde(default)]
+    flags: Vec<(String, MessageData)>,
     history: Vec<Vec<Edit>>,
     admission: Option<usize>,
     schemas: Vec<Value>,
@@ -104,23 +108,24 @@ pub fn lookup(name: &str) -> Result<Contract> {
         .into_iter()
         .map(|(k, i)| Ok((k, schema(i)?)))
         .collect::<Result<_>>()?;
-    let mut variants = IndexMap::new();
-    for (v, members) in declaration.variants {
-        variants.insert(
-            v,
-            members
-                .into_iter()
-                .map(|(k, m)| Ok((k, member(m)?)))
-                .collect::<Result<_>>()?,
-        );
+    let grantable: std::collections::BTreeSet<String> = declaration.grantable.into_iter().collect();
+    let mut members = IndexMap::new();
+    for (k, m) in declaration.members {
+        let mut built = member(m)?;
+        if grantable.contains(&k) {
+            built = schema::grantable(built);
+        }
+        members.insert(k, built);
     }
+    let flags: IndexMap<String, MessageData> = declaration.flags.into_iter().collect();
     let mut contract = if let Some(route) = declaration.route {
         let host = route.host()?;
         Contract::remote(
             name,
             declaration.version,
             params,
-            variants,
+            members,
+            flags,
             Arc::new(move |params| {
                 let fields = match route {
                     Route::Server => IndexMap::new(),
@@ -136,22 +141,14 @@ pub fn lookup(name: &str) -> Result<Contract> {
             }),
         )?
     } else {
-        Contract::local(
-            name,
-            declaration.version,
-            params,
-            variants
-                .shift_remove("members")
-                .ok_or_else(|| Error::Invalid(format!("{name}: missing members")))?,
-        )?
+        Contract::local(name, declaration.version, params, members)?
     };
     for edits in declaration.history {
         contract = contract.evolve(|editor| {
             for edit in edits {
                 match edit {
-                    Edit::Put(v, k, m, add) => editor.put(&v, &k, member(m)?, add)?,
-                    Edit::Remove(v, k, kind) => editor.remove(
-                        &v,
+                    Edit::Put(k, m, add) => editor.put(&k, member(m)?, add)?,
+                    Edit::Remove(k, kind) => editor.remove(
                         &k,
                         match kind {
                             RemovedKind::State => MemberKind::State,

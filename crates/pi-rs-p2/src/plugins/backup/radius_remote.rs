@@ -1,9 +1,12 @@
-//! `sync` built-in plugin: Radius HTTP adapter for Chord's session-sync remote contract
-//! (`apps/p2/plugins/sync/radius-remote.ts`).
+//! Radius HTTP adapter for Chord's session-sync remote contract
+//! (`apps/p2/plugins/backup/radius-remote.ts`).
 
 use std::sync::Arc;
 
-use pi_rs_chord::{context::Context, sync::SyncFuture};
+use pi_rs_chord::{
+    context::Context,
+    sync::{Body, RefusalReason, SyncFuture},
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -43,6 +46,7 @@ pub enum PutBatchResult {
     Created,
     Exists { to: u64, device: String },
     NotHead { head: u64 },
+    Refused { reason: RefusalReason },
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -98,6 +102,17 @@ pub struct RadiusSyncRemote {
     client: reqwest::Client,
 }
 
+fn stream_of(body: Body) -> reqwest::Body {
+    let stream = futures_util::stream::try_unfold(body, |mut body| async move {
+        match body.next_chunk().await {
+            Some(Ok(chunk)) => Ok(Some((chunk, body))),
+            Some(Err(err)) => Err(std::io::Error::other(err.to_string())),
+            None => Ok(None),
+        }
+    });
+    reqwest::Body::wrap_stream(stream)
+}
+
 impl RadiusSyncRemote {
     pub fn new(access: AccessProvider) -> Self {
         Self {
@@ -128,7 +143,7 @@ impl RadiusSyncRemote {
         method: reqwest::Method,
         path: &str,
         content_type: Option<&str>,
-        body: Option<Vec<u8>>,
+        body: Option<reqwest::Body>,
         context: &Context,
     ) -> std::result::Result<reqwest::Response, RadiusSyncError> {
         if context.is_aborted() {
@@ -143,8 +158,8 @@ impl RadiusSyncRemote {
         if let Some(ct) = content_type {
             req = req.header("content-type", ct);
         }
-        if let Some(bytes) = body {
-            req = req.body(bytes);
+        if let Some(body) = body {
+            req = req.body(body);
         }
         context
             .await_with(req.send())
@@ -161,6 +176,40 @@ impl RadiusSyncRemote {
         after: u64,
         to: u64,
         body: Vec<u8>,
+        archive: bool,
+        context: &Context,
+    ) -> std::result::Result<PutBatchResult, RadiusSyncError> {
+        self.put_batch_stream(
+            session_id,
+            after,
+            to,
+            reqwest::Body::from(body),
+            archive,
+            context,
+        )
+        .await
+    }
+
+    /// Streams a gzip batch upload lazily from `body` without buffering the whole payload in RAM.
+    pub async fn put_batch_body(
+        &self,
+        session_id: &str,
+        after: u64,
+        to: u64,
+        body: Body,
+        archive: bool,
+        context: &Context,
+    ) -> std::result::Result<PutBatchResult, RadiusSyncError> {
+        self.put_batch_stream(session_id, after, to, stream_of(body), archive, context)
+            .await
+    }
+
+    async fn put_batch_stream(
+        &self,
+        session_id: &str,
+        after: u64,
+        to: u64,
+        body: reqwest::Body,
         archive: bool,
         context: &Context,
     ) -> std::result::Result<PutBatchResult, RadiusSyncError> {
@@ -318,7 +367,7 @@ impl RadiusSyncRemote {
                 reqwest::Method::PUT,
                 &format!("/{encoded_id}/meta"),
                 Some("application/json"),
-                Some(body),
+                Some(reqwest::Body::from(body)),
                 context,
             )
             .await?;
@@ -428,18 +477,17 @@ impl pi_rs_chord::sync::AsyncRemote for RadiusSyncRemote {
         &self,
         id: String,
         batch: pi_rs_chord::sync::BatchInfo,
-        body: pi_rs_chord::sync::Body,
+        body: Body,
     ) -> SyncFuture<pi_rs_chord::sync::PutBatchResult> {
         let remote = self.clone();
         Box::pin(async move {
             let ctx = Context::background();
-            let bytes = body.collect().await?;
-            let result = RadiusSyncRemote::put_batch(
+            let result = RadiusSyncRemote::put_batch_body(
                 &remote,
                 &id,
                 batch.after,
                 batch.to,
-                bytes,
+                body,
                 batch.archive.unwrap_or(false),
                 &ctx,
             )
@@ -452,6 +500,9 @@ impl pi_rs_chord::sync::AsyncRemote for RadiusSyncRemote {
                 }
                 PutBatchResult::NotHead { head } => {
                     pi_rs_chord::sync::PutBatchResult::NotHead { head }
+                }
+                PutBatchResult::Refused { reason } => {
+                    pi_rs_chord::sync::PutBatchResult::Refused { reason }
                 }
             })
         })

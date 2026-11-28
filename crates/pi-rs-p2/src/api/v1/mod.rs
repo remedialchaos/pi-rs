@@ -12,11 +12,27 @@ use pi_rs_chord::sync::SyncFuture;
 pub use pi_rs_chord::{
     Error, Result, context, contracts, data, documents,
     host::{
-        Ctx, EventChannel, EventSubscription, Facet, FacetHost, Held, Host, Members, ObjectSelf,
-        PluginFacet, ServeOptions, define_facet,
+        Admission, Admit, Ctx, EventChannel, EventSubscription, Facet, FacetHost, Held, Host,
+        Members, ObjectSelf, PluginFacet, ServeOptions, allow, define_facet, deny,
     },
     jobs, json, registries, state, store, watch,
 };
+
+pub(crate) fn static_admit(
+    batch: state::Batch,
+    rule: impl Fn(&json::JsonValue, &serde_json::Value) -> Admission<json::JsonValue>
+    + Send
+    + Sync
+    + 'static,
+) -> Admit {
+    Arc::new(move |params, principal| {
+        Ok(state::NativeSource::new(
+            batch.clone(),
+            rule(params, principal),
+            PartialEq::eq,
+        ))
+    })
+}
 
 pub const API_NAME: &str = "@p2/app";
 pub const API_VERSION: &str = "v1";
@@ -153,7 +169,9 @@ pub mod node {
 
 pub mod server {
     pub use crate::hosts::session_workers::{
-        SessionSuspendGuard, SessionWorkers, WORKER_INIT_PROVIDER_SERVICE, WorkerInitProvider,
+        SessionSuspendGuard, SessionWorkers, WORKER_INIT_CONTRIBUTORS_SERVICE,
+        WORKER_INIT_PROVIDER_SERVICE, WorkerInitContributor, WorkerInitContributors,
+        WorkerInitProvider,
     };
     pub use crate::runtime::{
         http::*,

@@ -9,7 +9,9 @@ use pi_rs_chord::{
     contracts::Contract,
     data::ChordError,
     delta::Revision,
-    host::{Ctx, Facet, Held, Members, ObjectSelf, ServeOptions, WeakHost, define_facet},
+    host::{
+        Ctx, Facet, Held, Members, ObjectSelf, ServeOptions, WeakHost, allow, define_facet, deny,
+    },
     json::JsonValue,
     state::Source,
     sync::SyncFuture,
@@ -96,6 +98,8 @@ pub(super) fn worker() -> Result<Facet> {
         let (public_worker, contract, shells) =
             (worker.clone(), conversation.clone(), shells.clone());
         let weak = host.host().downgrade();
+        let chat_batch = host.host().batch();
+        let chat_worker = worker.clone();
         host.serve(
             chat.clone(),
             move |params, principal, object| {
@@ -114,8 +118,7 @@ pub(super) fn worker() -> Result<Facet> {
                     },
                     |_| {},
                 );
-                let mut members =
-                    Members::variant(if participant { "participant" } else { "viewer" });
+                let mut members = Members::new();
                 for name in ["view", "stats", "model"] {
                     members.state(name, conversation.member(name)?)?;
                 }
@@ -159,7 +162,41 @@ pub(super) fn worker() -> Result<Facet> {
                 }
                 Ok(members)
             },
-            ServeOptions::default(),
+            ServeOptions {
+                admit: Some(crate::api::v1::static_admit(
+                    chat_batch,
+                    move |params, principal| {
+                        let Ok(params) = params.to_serde() else {
+                            return deny("missing session", None);
+                        };
+                        match permit(&chat_worker, Some(principal), &params, false) {
+                            Ok(p) => {
+                                let granted: &[&str] = if conversation::text(&params, "session")
+                                    .is_ok_and(|s| p.can_send(s))
+                                {
+                                    &[
+                                        "send",
+                                        "stop",
+                                        "dequeue",
+                                        "configure",
+                                        "compact",
+                                        "abortCompaction",
+                                        "reset",
+                                        "dequeueOwn",
+                                        "shell",
+                                        "abortShell",
+                                    ]
+                                } else {
+                                    &[]
+                                };
+                                allow(JsonValue::Null, granted.iter().copied())
+                            }
+                            Err(err) => deny(err.to_string(), None),
+                        }
+                    },
+                )),
+                ..Default::default()
+            },
         )?;
         let cost_contract = conversation.clone();
         let cost_worker = worker.clone();
@@ -169,7 +206,7 @@ pub(super) fn worker() -> Result<Facet> {
                 let params = params.to_serde()?;
                 permit(&cost_worker, principal, &params, false)?;
                 let id = conversation::id_at(&params, "conversation")?;
-                let mut members = Members::variant("viewer");
+                let mut members = Members::new();
                 forward(
                     &mut members,
                     "costs",
@@ -188,7 +225,7 @@ pub(super) fn worker() -> Result<Facet> {
                 let id = conversation::id_at(&params, "conversation")?;
                 let conversation = hold_conversation(object, contract.clone(), id)?;
                 let worker = worker.clone();
-                let mut members = Members::variant("participant");
+                let mut members = Members::new();
                 members.method("stop", move |_, ctx| {
                     let (worker, conversation) = (worker.clone(), conversation.clone());
                     Box::pin(async move {

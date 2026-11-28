@@ -228,7 +228,7 @@ pub fn register(registry: &mut PluginRegistry) -> Result<()> {
                         return Err(ChordError::new("forbidden", "viewers only").into());
                     }
                     let host_handle = object.host();
-                    let mut members = Members::variant("reader");
+                    let mut members = Members::new();
                     members.method("preview", move |args, _| {
                         let host_handle = host_handle.clone();
                         Box::pin(async move {

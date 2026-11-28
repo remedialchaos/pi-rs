@@ -12,7 +12,7 @@ use pi_rs_chord::{
     data::{ChordError, Validator},
     delta::Segment,
     documents::Definition,
-    host::{Facet, Held, Members, ServeOptions, define_facet},
+    host::{Facet, Held, Members, ServeOptions, allow, define_facet, deny},
     json::JsonValue,
     watch::WatchCall,
 };
@@ -185,6 +185,11 @@ async fn read_facts(
     let reads_val = search.member("reads")?.value()?.to_json().to_serde()?;
     let projects_val = projects.member("projects")?.value()?.to_json().to_serde()?;
     let memberships_val = projects.member("sessions")?.value()?.to_json().to_serde()?;
+    let coordinators_val = projects
+        .member("coordinators")?
+        .value()?
+        .to_json()
+        .to_serde()?;
     let familiar_val = familiar.member("session")?.value()?.to_json().to_serde()?;
 
     Ok(RollupFacts {
@@ -195,6 +200,7 @@ async fn read_facts(
         projects: projects_val.as_array().cloned().unwrap_or_default(),
         memberships: memberships_val,
         familiar: familiar_val.as_str().map(str::to_owned),
+        coordinators: serde_json::from_value(coordinators_val).unwrap_or_default(),
     })
 }
 
@@ -532,6 +538,7 @@ pub fn server_facet() -> Facet {
                             (&search, "reads"),
                             (&projects, "projects"),
                             (&projects, "sessions"),
+                            (&projects, "coordinators"),
                             (&familiar, "session"),
                         ] {
                             if held.wait(&ctx.context).await.is_ok()
@@ -755,6 +762,7 @@ pub fn server_facet() -> Facet {
             ServeOptions::default(),
         )?;
 
+        let rollups_batch = host.host().batch();
         host.serve(
             sidebar_contract,
             move |_, principal, object| {
@@ -807,7 +815,7 @@ pub fn server_facet() -> Facet {
                             Ok(Box::new(move || drop(subscription)) as Box<dyn FnOnce() + Send>)
                         })
                     })?;
-                    let mut members = Members::variant("owner");
+                    let mut members = Members::new();
                     members.state("rollups", rollups_state)?;
                     for method_name in ["save", "remove", "refresh", "preview"] {
                         let store = store.clone();
@@ -862,7 +870,7 @@ pub fn server_facet() -> Facet {
                     Ok(())
                 };
 
-                let mut members = Members::variant("familiar");
+                let mut members = Members::new();
                 let list_store = store.clone();
                 let list_hosts = hosts.clone();
                 let list_familiar = familiar.clone();
@@ -902,7 +910,17 @@ pub fn server_facet() -> Facet {
                 }
                 Ok(members)
             },
-            ServeOptions::default(),
+            ServeOptions {
+                admit: Some(crate::api::v1::static_admit(
+                    rollups_batch,
+                    |_, principal| match Principal::deserialize(principal) {
+                        Ok(Principal::Owner { .. }) => allow(JsonValue::Null, ["rollups"]),
+                        Ok(Principal::Worker { .. }) => allow(JsonValue::Null, ["list"]),
+                        _ => deny("rollups are the owner's and the Familiar's", None),
+                    },
+                )),
+                ..Default::default()
+            },
         )?;
 
         Ok(())

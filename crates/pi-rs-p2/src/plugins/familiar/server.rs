@@ -202,7 +202,7 @@ pub fn server_facet() -> Facet {
                     })
                 })?;
 
-                let mut members = Members::variant("owner");
+                let mut members = Members::new();
                 members.state("session", session_state)?;
                 members.method("open", move |_, ctx| {
                     let store = store.clone();

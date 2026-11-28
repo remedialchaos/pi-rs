@@ -11,7 +11,7 @@ use pi_rs_chord::{
     context::Context,
     data::ChordError,
     delta::Segment,
-    host::{Facet, Members, ServeOptions, define_facet},
+    host::{Facet, Members, ServeOptions, allow, define_facet, deny},
     json::JsonValue,
     watch::WatchCall,
 };
@@ -387,7 +387,7 @@ pub fn worker_facet() -> Result<Facet> {
                         })
                     })?;
 
-                    let mut members = Members::variant("owner");
+                    let mut members = Members::new();
                     members.state("enabled", enabled_source)?;
                     members.state("voice", voice_source)?;
 
@@ -533,7 +533,7 @@ pub fn worker_facet() -> Result<Facet> {
                         },
                     );
 
-                    let mut members = Members::variant("participant");
+                    let mut members = Members::new();
                     members.state("enabled", enabled_source)?;
                     members.state("voice", voice_source)?;
                     members.method("set", move |args, ctx| {
@@ -574,6 +574,28 @@ pub fn worker_facet() -> Result<Facet> {
                 }
             },
             ServeOptions {
+                admit: Some(crate::api::v1::static_admit(
+                    host.host().batch(),
+                    |params, principal| {
+                        let Ok(val) = params.to_serde() else {
+                            return deny("missing session", None);
+                        };
+                        let Some(session) = val.get("session").and_then(Value::as_str) else {
+                            return deny("missing session", None);
+                        };
+                        let Ok(parsed) = serde_json::from_value::<Principal>(principal.clone())
+                        else {
+                            return deny("participants only", None);
+                        };
+                        if !parsed.can_send(session) {
+                            deny("participants only", None)
+                        } else if parsed.is_owner() {
+                            allow(JsonValue::Null, ["choose"])
+                        } else {
+                            allow(JsonValue::Null, Vec::<&str>::new())
+                        }
+                    },
+                )),
                 linger: Duration::from_secs(30),
                 ..Default::default()
             },

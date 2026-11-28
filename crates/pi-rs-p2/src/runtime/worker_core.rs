@@ -19,6 +19,7 @@ use serde_json::{Map, Value, json};
 use tokio::sync::{Mutex as AsyncMutex, watch};
 
 use crate::runtime::{
+    harness_models::{CONFIGURATION_WAIT_MS, ModelConfigurationSource, PluginLoad},
     main_conversation::top_level_conversations,
     session_store::durable_storage,
     session_worker::{
@@ -62,6 +63,8 @@ pub struct ConversationLocations {
 /// Native worker plugins configure these entries before opening, and may update them while live.
 pub struct WorkerRegistries {
     pub models: Models,
+    pub plugin_load: Arc<PluginLoad>,
+    pub model_source: Arc<ModelConfigurationSource>,
     pub settings: watch::Sender<Value>,
     pub extensions: DurableRegistry,
     pub input_gates: Mutex<IndexMap<String, InputGate>>,
@@ -74,8 +77,15 @@ pub struct WorkerRegistries {
 
 impl WorkerRegistries {
     pub fn new(models: Models) -> Self {
+        let plugin_load = Arc::new(PluginLoad::default());
+        let model_source = Arc::new(ModelConfigurationSource::new(
+            Some(models.clone()),
+            plugin_load.clone(),
+        ));
         Self {
             models,
+            plugin_load,
+            model_source,
             settings: watch::channel(json!({})).0,
             extensions: DurableRegistry::default(),
             input_gates: Mutex::default(),
@@ -88,6 +98,10 @@ impl WorkerRegistries {
     }
 
     pub async fn wait_for_input(&self, context: &Context) -> Result<()> {
+        let _ = self
+            .model_source
+            .wait_ready(CONFIGURATION_WAIT_MS, context)
+            .await?;
         let gates = entries(&self.input_gates);
         for gate in gates {
             gate(context.clone()).await?;
@@ -320,6 +334,8 @@ impl WorkerProcess {
         };
         let envs = environments.clone();
         let settings = self.registries.settings.subscribe();
+        let fallback_models = self.registries.models.clone();
+        let model_source = self.registries.model_source.clone();
         let options = HarnessOptions {
             env: Some(Arc::new(move |target, context| {
                 let envs = envs.clone();
@@ -336,7 +352,11 @@ impl WorkerProcess {
                         .map_err(|error| DurableError::Callback(Box::new(error)))
                 })
             })),
-            models: self.registries.models.clone().into(),
+            models: pi_rs_durable::ModelsInput::Dynamic(Arc::new(move || {
+                model_source
+                    .lookup()
+                    .unwrap_or_else(|_| fallback_models.clone())
+            })),
             settings: Arc::new(move || settings.borrow().clone()),
             registry: Arc::new(self.registries.extensions.reader(&Context::background())?),
             ..Default::default()

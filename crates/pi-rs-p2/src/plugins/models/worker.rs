@@ -25,6 +25,7 @@ pub fn worker_facet() -> Result<Facet> {
             worker_models.clone(),
             move |_, _, object| {
                 let worker = worker.clone();
+                let worker_close = worker.clone();
                 let settings_holder = object.writable(JsonValue::from_serde(json!({})))?;
                 let settings_open = settings_holder.clone();
 
@@ -38,6 +39,7 @@ pub fn worker_facet() -> Result<Facet> {
                                 worker.init.fake,
                             )
                             .await?;
+                            worker.registries.model_source.install(res.models.clone());
                             let initial = res.settings();
                             let _ = worker.registries.settings.send(initial.clone());
                             settings_open.set(JsonValue::from_serde(initial), &ctx.context)?;
@@ -56,9 +58,11 @@ pub fn worker_facet() -> Result<Facet> {
                             Ok((task.abort_handle(), res))
                         })
                     },
-                    |state, _| {
+                    move |state, _| {
+                        let worker = worker_close.clone();
                         Box::pin(async move {
                             state.0.abort();
+                            worker.registries.model_source.withdraw();
                             Ok(())
                         })
                     },

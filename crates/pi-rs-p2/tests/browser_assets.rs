@@ -90,7 +90,8 @@ async fn access_over_chord_exposes_only_the_authenticated_browsers_own_grant() -
             assert!(matches!(ready, Err(pi_rs_chord::Error::Chord(e)) if e.code == "forbidden"));
         } else {
             ready?;
-            assert_eq!(held.variant().as_deref(), Some(variant));
+            let expected_grant = variant == "guest";
+            assert_eq!(held.granted().contains("grant"), expected_grant);
             if let Some(grant) = grant {
                 assert_eq!(held.member("grant")?.value()?.to_json().to_serde()?, grant);
             } else {
@@ -172,7 +173,7 @@ async fn signing_out_closes_only_selected_live_clients_and_permits_fresh_authent
         })
         .await?;
         clients[3].0.fence().await?;
-        assert_eq!(clients[3].2.variant().as_deref(), Some("guest"));
+        assert!(clients[3].2.granted().contains("grant"));
         if target == 0 {
             clients[1].0.fence().await?;
             clients[2].0.fence().await?;
@@ -183,7 +184,7 @@ async fn signing_out_closes_only_selected_live_clients_and_permits_fresh_authent
     let (fresh, _) = browser_link(server.address, "fixture=device").await?;
     let held = fresh.hold(access, empty, &ctx)?;
     tokio::time::timeout(Duration::from_secs(5), held.wait(&ctx)).await??;
-    assert_eq!(held.variant().as_deref(), Some("owner"));
+    assert!(!held.granted().contains("grant"));
     fresh.close();
     for (client, _, _) in clients {
         client.close();

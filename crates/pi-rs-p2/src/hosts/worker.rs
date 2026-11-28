@@ -289,10 +289,27 @@ async fn start(
             return Err(error);
         }
     };
+    let mut failed_plugins = Vec::new();
     for (name, digest) in delivered {
         if app.plugins.digest(&name).as_ref() != Some(&digest) {
-            eprintln!("p2 worker: optional component {name} was not registered");
+            let message = format!(
+                "p2 plugins: {name} failed to load in this worker: optional component {name} was not registered"
+            );
+            eprintln!("{message}");
+            crate::runtime::logs::process_logs().append(
+                "worker",
+                crate::runtime::logs::LogLevel::Stderr,
+                &message,
+            );
+            if !failed_plugins.contains(&name) {
+                failed_plugins.push(name);
+            }
         }
+    }
+    let models_failed = failed_plugins.iter().any(|name| name == "models");
+    process.registries.plugin_load.mark_loaded(failed_plugins);
+    if models_failed {
+        process.registries.model_source.withdraw();
     }
     Ok(SessionWorker {
         app,

@@ -115,11 +115,7 @@ impl BackupStore {
         check_session_id(&name)?;
         check_session_id(target_key)?;
         store
-            .database()
-            .call(|connection| {
-                connection.execute("UPDATE chord_meta SET outbox=1 WHERE outbox=0", [])?;
-                Ok(())
-            })
+            .set_outbox(true, &pi_rs_chord::context::Context::background())
             .await?;
         let bookmarks = Arc::new(Bookmarks(directory.join("backup").join(target_key)));
         Ok(Self {
@@ -214,6 +210,17 @@ impl BackupStore {
                     report(stopped_status(
                         "behind",
                         "the store lost commits the backup holds",
+                        synced_head,
+                    ));
+                }
+                UploadResult::Refused { reason } => {
+                    *stopped = true;
+                    report(stopped_status(
+                        "refused",
+                        &format!(
+                            "the backup refused the slot ({})",
+                            super::refusal_label(reason)
+                        ),
                         synced_head,
                     ));
                 }

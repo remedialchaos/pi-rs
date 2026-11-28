@@ -3,6 +3,7 @@
 
 pub mod config;
 pub mod place;
+pub mod worker;
 
 use std::{
     collections::{BTreeMap, HashSet},
@@ -11,9 +12,12 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+use indexmap::IndexMap;
 use pi_rs_chord::{
     Error, Result,
+    contracts::{AcceptsTable, VersionMappings},
     data::ChordError,
+    delta::Revision,
     documents::Definition,
     host::{Members, ServeOptions, define_facet},
     json::JsonValue,
@@ -22,11 +26,17 @@ use pi_rs_chord::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::api::v1::{FacetKind, PluginRegistry, Principal, p2_contracts::lookup};
+use crate::api::v1::{
+    FacetKind, PluginRegistry, Principal,
+    p2_contracts::lookup,
+    server::{WORKER_INIT_CONTRIBUTORS_SERVICE, WorkerInitContributors, service_of},
+};
 
 use config::{ArchivedProject, Project, ProjectPlace, load_projects, parse_places};
 use place::project_at;
 
+pub const COORDINATOR_INIT: &str = "projectCoordinator";
+pub const COORDINATOR_TITLE: &str = "Project coordinator";
 const GAP: i64 = 1024;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -47,6 +57,8 @@ struct ProjectsState {
     imported: bool,
     projects: BTreeMap<String, ProjectRow>,
     members: BTreeMap<String, String>,
+    #[serde(default)]
+    coordinators: BTreeMap<String, String>,
 }
 
 impl ProjectsState {
@@ -113,6 +125,13 @@ impl ProjectsState {
             return Err(Error::Invalid(format!("Project \"{name}\" is archived")));
         }
         Ok(row)
+    }
+
+    fn coordinated_by(&self, session: &str) -> Option<&str> {
+        self.coordinators
+            .iter()
+            .find(|(_, each)| each.as_str() == session)
+            .map(|(project, _)| project.as_str())
     }
 
     fn free_name(&self, name: &str, except: Option<&str>) -> Result<String> {
@@ -250,6 +269,7 @@ fn publish_sources(
     projects_src: &Source,
     archived_src: &Source,
     sessions_src: &Source,
+    coordinators_src: &Source,
     ctx: &pi_rs_chord::context::Context,
 ) -> Result<()> {
     projects_src.set(
@@ -264,12 +284,19 @@ fn publish_sources(
         JsonValue::from_serde(serde_json::to_value(&state.members)?),
         ctx,
     )?;
+    coordinators_src.set(
+        JsonValue::from_serde(serde_json::to_value(&state.coordinators)?),
+        ctx,
+    )?;
     Ok(())
 }
 
 pub fn register(registry: &mut PluginRegistry) -> Result<()> {
     let service_contract = Arc::new(lookup("p2.project-service")?);
     let projects_contract = Arc::new(lookup("p2.projects")?);
+    let coordinators_contract = Arc::new(lookup("p2.project-coordinators")?);
+    let coordinated_contract = Arc::new(lookup("p2.coordinated-project")?);
+    let hosts_contract = Arc::new(lookup("p2.hosts")?);
     let server_contract = Arc::new(lookup("p2.server")?);
     let catalog_contract = Arc::new(lookup("p2.catalog")?);
     let ops_contract = Arc::new(lookup("p2.session-operations")?);
@@ -278,11 +305,52 @@ pub fn register(registry: &mut PluginRegistry) -> Result<()> {
         "projects",
         FacetKind::Server,
         define_facet(move |host| {
+            let service_for_init = service_contract.clone();
             let service_for_remote = service_contract.clone();
+            let service_for_coords = service_contract.clone();
+            let service_for_coord = service_contract.clone();
+            let hosts_for_coord = hosts_contract.clone();
             let server_ref = server_contract.clone();
             let catalog_ref = catalog_contract.clone();
             let ops_ref = ops_contract.clone();
 
+            let host_handle = host.host();
+            if let Ok(contributors) =
+                service_of::<WorkerInitContributors>(&host_handle, WORKER_INIT_CONTRIBUTORS_SERVICE)
+            {
+                let weak_host = host_handle.downgrade();
+                contributors.insert(
+                    "projects.coordinator",
+                    Arc::new(move |session, context| {
+                        let weak_host = weak_host.clone();
+                        let service_contract = service_for_init.clone();
+                        let session = session.to_owned();
+                        let context = context.clone();
+                        Box::pin(async move {
+                            let Some(host) = weak_host.upgrade() else {
+                                return Ok(Vec::new());
+                            };
+                            let service = host
+                                .get(service_contract, JsonValue::from_serde(json!({})), &context)
+                                .await?;
+                            service.wait(&context).await?;
+                            let coords = crate::runtime::server::read_source_ready(
+                                &service.member("coordinators")?,
+                                &context,
+                            )
+                            .await?
+                            .to_serde()?;
+                            service.release();
+                            let is_coord = coords.as_object().is_some_and(|map| {
+                                map.values().any(|v| v.as_str() == Some(&session))
+                            });
+                            Ok(vec![(COORDINATOR_INIT.to_owned(), Value::Bool(is_coord))])
+                        })
+                    }),
+                );
+            }
+
+            let accepts: AcceptsTable = IndexMap::from([(2, VersionMappings::default())]);
             host.serve(
                 service_contract.clone(),
                 move |_, _, object| {
@@ -310,6 +378,7 @@ pub fn register(registry: &mut PluginRegistry) -> Result<()> {
                         .unwrap_or_default();
 
                     let mem = Arc::new(Mutex::new(initial_state.clone()));
+                    let lifecycle = Arc::new(tokio::sync::Mutex::new(()));
                     let projects_src = object.writable(JsonValue::from_serde(
                         serde_json::to_value(initial_state.live_projects())?,
                     ))?;
@@ -318,6 +387,9 @@ pub fn register(registry: &mut PluginRegistry) -> Result<()> {
                     ))?;
                     let sessions_src = object.writable(JsonValue::from_serde(
                         serde_json::to_value(&initial_state.members)?,
+                    ))?;
+                    let coordinators_src = object.writable(JsonValue::from_serde(
+                        serde_json::to_value(&initial_state.coordinators)?,
                     ))?;
 
                     let server = object
@@ -344,6 +416,7 @@ pub fn register(registry: &mut PluginRegistry) -> Result<()> {
                         let p_src = projects_src.clone();
                         let a_src = archived_src.clone();
                         let s_src = sessions_src.clone();
+                        let c_src = coordinators_src.clone();
                         object.on_live(move |ctx| {
                             let server_held = server_held.clone();
                             let catalog_held = catalog_held.clone();
@@ -352,9 +425,16 @@ pub fn register(registry: &mut PluginRegistry) -> Result<()> {
                             let p_src = p_src.clone();
                             let a_src = a_src.clone();
                             let s_src = s_src.clone();
+                            let c_src = c_src.clone();
                             Box::pin(async move {
-                                let info =
-                                    server_held.member("info")?.value()?.to_json().to_serde()?;
+                                server_held.wait(&ctx.context).await?;
+                                let _ = catalog_held.wait(&ctx.context).await;
+                                let info = crate::runtime::server::read_source_ready(
+                                    &server_held.member("info")?,
+                                    &ctx.context,
+                                )
+                                .await?
+                                .to_serde()?;
                                 let Some(data_dir) = info.get("dataDir").and_then(Value::as_str)
                                 else {
                                     return Ok(());
@@ -385,7 +465,14 @@ pub fn register(registry: &mut PluginRegistry) -> Result<()> {
                                         })
                                     })
                                     .await;
-                                publish_sources(&snapshot, &p_src, &a_src, &s_src, &ctx.context)?;
+                                publish_sources(
+                                    &snapshot,
+                                    &p_src,
+                                    &a_src,
+                                    &s_src,
+                                    &c_src,
+                                    &ctx.context,
+                                )?;
                                 Ok(())
                             })
                         });
@@ -395,6 +482,7 @@ pub fn register(registry: &mut PluginRegistry) -> Result<()> {
                     members.state("projects", projects_src.clone())?;
                     members.state("archived", archived_src.clone())?;
                     members.state("sessions", sessions_src.clone())?;
+                    members.state("coordinators", coordinators_src.clone())?;
 
                     macro_rules! mutate_method {
                         ($name:expr, $arg_ty:ty, $body:expr) => {{
@@ -403,12 +491,14 @@ pub fn register(registry: &mut PluginRegistry) -> Result<()> {
                             let ps = projects_src.clone();
                             let asrc = archived_src.clone();
                             let ss = sessions_src.clone();
+                            let cs = coordinators_src.clone();
                             members.method($name, move |args, ctx| {
                                 let m = m.clone();
                                 let d = d.clone();
                                 let ps = ps.clone();
                                 let asrc = asrc.clone();
                                 let ss = ss.clone();
+                                let cs = cs.clone();
                                 Box::pin(async move {
                                     let parsed: $arg_ty = serde_json::from_value(args.to_serde()?)?;
                                     let next_snapshot = {
@@ -431,7 +521,14 @@ pub fn register(registry: &mut PluginRegistry) -> Result<()> {
                                             })
                                         })
                                         .await;
-                                    publish_sources(&next_snapshot, &ps, &asrc, &ss, &ctx.context)?;
+                                    publish_sources(
+                                        &next_snapshot,
+                                        &ps,
+                                        &asrc,
+                                        &ss,
+                                        &cs,
+                                        &ctx.context,
+                                    )?;
                                     Ok(JsonValue::Null)
                                 })
                             })?;
@@ -439,6 +536,13 @@ pub fn register(registry: &mut PluginRegistry) -> Result<()> {
                     }
 
                     mutate_method!("assign", AssignArgs, |state, args| {
+                        if let Some(coordinates) = state.coordinated_by(&args.session)
+                            && Some(coordinates) != args.project.as_deref()
+                        {
+                            return Err(Error::Invalid(format!(
+                                "The coordinator of \"{coordinates}\" stays in its project"
+                            )));
+                        }
                         match args.project {
                             None => {
                                 state.members.remove(&args.session);
@@ -487,6 +591,9 @@ pub fn register(registry: &mut PluginRegistry) -> Result<()> {
                         state.projects.insert(free.clone(), updated);
                         for session in state.members_of(&args.name) {
                             state.members.insert(session, free.clone());
+                        }
+                        if let Some(coord) = state.coordinators.remove(&args.name) {
+                            state.coordinators.insert(free, coord);
                         }
                         Ok(())
                     });
@@ -553,33 +660,100 @@ pub fn register(registry: &mut PluginRegistry) -> Result<()> {
                         Ok(())
                     });
 
-                    mutate_method!("remove", NameArgs, |state, args| {
-                        state.named(&args.name)?;
-                        state.projects.remove(&args.name);
-                        for session in state.members_of(&args.name) {
-                            state.members.remove(&session);
-                        }
-                        Ok(())
-                    });
-
-                    // Archive & restore coordinate with p2.catalog & p2.session-operations when present.
+                    // remove, open, archive & restore serialize through `lifecycle` and coordinate with catalog/ops.
                     {
                         let m = mem.clone();
                         let d = doc.clone();
+                        let l = lifecycle.clone();
                         let ps = projects_src.clone();
                         let asrc = archived_src.clone();
                         let ss = sessions_src.clone();
+                        let cs = coordinators_src.clone();
+                        let cat = catalog.clone();
+                        let op = ops.clone();
+                        members.method("remove", move |args, ctx| {
+                            let (m, d, l) = (m.clone(), d.clone(), l.clone());
+                            let (ps, asrc, ss, cs) =
+                                (ps.clone(), asrc.clone(), ss.clone(), cs.clone());
+                            let (cat, op) = (cat.clone(), op.clone());
+                            Box::pin(async move {
+                                let _guard = l.lock().await;
+                                let args: NameArgs = serde_json::from_value(args.to_serde()?)?;
+                                let coordinator = {
+                                    let guard = m.lock().unwrap_or_else(|p| p.into_inner());
+                                    guard.named(&args.name)?;
+                                    guard.coordinators.get(&args.name).cloned()
+                                };
+                                if let (Some(coord_id), Some(cat_held), Some(op_held)) =
+                                    (coordinator, cat, op)
+                                {
+                                    cat_held.wait(&ctx.context).await?;
+                                    let rows = crate::runtime::server::read_source_ready(
+                                        &cat_held.member("sessions")?,
+                                        &ctx.context,
+                                    )
+                                    .await?
+                                    .to_serde()?;
+                                    let live = rows.as_array().is_some_and(|list| {
+                                        list.iter().any(|row| {
+                                            row.get("id").and_then(Value::as_str)
+                                                == Some(coord_id.as_str())
+                                                && row.get("archivedAt").is_none_or(Value::is_null)
+                                        })
+                                    });
+                                    if live {
+                                        op_held
+                                            .call(
+                                                "archive",
+                                                JsonValue::from_serde(json!({ "id": coord_id })),
+                                                &ctx.context,
+                                            )
+                                            .await?;
+                                    }
+                                }
+                                let snapshot = {
+                                    let mut guard = m.lock().unwrap_or_else(|p| p.into_inner());
+                                    guard.named(&args.name)?;
+                                    guard.projects.remove(&args.name);
+                                    guard.coordinators.remove(&args.name);
+                                    for session in guard.members_of(&args.name) {
+                                        guard.members.remove(&session);
+                                    }
+                                    guard.clone()
+                                };
+                                let serialized =
+                                    JsonValue::from_serde(serde_json::to_value(&snapshot)?);
+                                let _ = d
+                                    .change(&ctx.context, |draft| {
+                                        Box::pin(async move {
+                                            draft.set(&[], serialized)?;
+                                            Ok(())
+                                        })
+                                    })
+                                    .await;
+                                publish_sources(&snapshot, &ps, &asrc, &ss, &cs, &ctx.context)?;
+                                Ok(JsonValue::Null)
+                            })
+                        })?;
+                    }
+
+                    {
+                        let m = mem.clone();
+                        let d = doc.clone();
+                        let l = lifecycle.clone();
+                        let ps = projects_src.clone();
+                        let asrc = archived_src.clone();
+                        let ss = sessions_src.clone();
+                        let cs = coordinators_src.clone();
                         let cat = catalog.clone();
                         let op = ops.clone();
                         members.method("archive", move |args, ctx| {
-                            let m = m.clone();
-                            let d = d.clone();
-                            let ps = ps.clone();
-                            let asrc = asrc.clone();
-                            let ss = ss.clone();
-                            let cat = cat.clone();
-                            let op = op.clone();
+                            let (m, d, l) = (m.clone(), d.clone(), l.clone());
+                            let (ps, asrc, ss, cs) =
+                                (ps.clone(), asrc.clone(), ss.clone(), cs.clone());
+                            let (cat, op) = (cat.clone(), op.clone());
                             Box::pin(async move {
+                                let _guard = l.lock().await;
                                 let args: NameArgs = serde_json::from_value(args.to_serde()?)?;
                                 let member_set: HashSet<String> = {
                                     let guard = m.lock().unwrap_or_else(|p| p.into_inner());
@@ -588,11 +762,13 @@ pub fn register(registry: &mut PluginRegistry) -> Result<()> {
                                 };
                                 let mut archived_ids = Vec::new();
                                 if let (Some(cat_held), Some(op_held)) = (cat, op) {
-                                    let rows = cat_held
-                                        .member("sessions")?
-                                        .value()?
-                                        .to_json()
-                                        .to_serde()?;
+                                    cat_held.wait(&ctx.context).await?;
+                                    let rows = crate::runtime::server::read_source_ready(
+                                        &cat_held.member("sessions")?,
+                                        &ctx.context,
+                                    )
+                                    .await?
+                                    .to_serde()?;
                                     if let Some(list) = rows.as_array() {
                                         for row in list {
                                             let id = row.get("id").and_then(Value::as_str);
@@ -633,7 +809,7 @@ pub fn register(registry: &mut PluginRegistry) -> Result<()> {
                                         })
                                     })
                                     .await;
-                                publish_sources(&snapshot, &ps, &asrc, &ss, &ctx.context)?;
+                                publish_sources(&snapshot, &ps, &asrc, &ss, &cs, &ctx.context)?;
                                 Ok(JsonValue::Null)
                             })
                         })?;
@@ -642,20 +818,20 @@ pub fn register(registry: &mut PluginRegistry) -> Result<()> {
                     {
                         let m = mem.clone();
                         let d = doc.clone();
+                        let l = lifecycle.clone();
                         let ps = projects_src.clone();
                         let asrc = archived_src.clone();
                         let ss = sessions_src.clone();
+                        let cs = coordinators_src.clone();
                         let cat = catalog.clone();
                         let op = ops.clone();
                         members.method("restore", move |args, ctx| {
-                            let m = m.clone();
-                            let d = d.clone();
-                            let ps = ps.clone();
-                            let asrc = asrc.clone();
-                            let ss = ss.clone();
-                            let cat = cat.clone();
-                            let op = op.clone();
+                            let (m, d, l) = (m.clone(), d.clone(), l.clone());
+                            let (ps, asrc, ss, cs) =
+                                (ps.clone(), asrc.clone(), ss.clone(), cs.clone());
+                            let (cat, op) = (cat.clone(), op.clone());
                             Box::pin(async move {
+                                let _guard = l.lock().await;
                                 let args: NameArgs = serde_json::from_value(args.to_serde()?)?;
                                 let archived_set: HashSet<String> = {
                                     let guard = m.lock().unwrap_or_else(|p| p.into_inner());
@@ -666,11 +842,13 @@ pub fn register(registry: &mut PluginRegistry) -> Result<()> {
                                     row.archived_sessions.iter().cloned().collect()
                                 };
                                 if let (Some(cat_held), Some(op_held)) = (cat, op) {
-                                    let rows = cat_held
-                                        .member("sessions")?
-                                        .value()?
-                                        .to_json()
-                                        .to_serde()?;
+                                    cat_held.wait(&ctx.context).await?;
+                                    let rows = crate::runtime::server::read_source_ready(
+                                        &cat_held.member("sessions")?,
+                                        &ctx.context,
+                                    )
+                                    .await?
+                                    .to_serde()?;
                                     if let Some(list) = rows.as_array() {
                                         for row in list {
                                             let id = row.get("id").and_then(Value::as_str);
@@ -711,15 +889,114 @@ pub fn register(registry: &mut PluginRegistry) -> Result<()> {
                                         })
                                     })
                                     .await;
-                                publish_sources(&snapshot, &ps, &asrc, &ss, &ctx.context)?;
+                                publish_sources(&snapshot, &ps, &asrc, &ss, &cs, &ctx.context)?;
                                 Ok(JsonValue::Null)
+                            })
+                        })?;
+                    }
+
+                    {
+                        let m = mem.clone();
+                        let d = doc.clone();
+                        let l = lifecycle.clone();
+                        let ps = projects_src.clone();
+                        let asrc = archived_src.clone();
+                        let ss = sessions_src.clone();
+                        let cs = coordinators_src.clone();
+                        let cat = catalog.clone();
+                        let op = ops.clone();
+                        members.method("open", move |args, ctx| {
+                            let (m, d, l) = (m.clone(), d.clone(), l.clone());
+                            let (ps, asrc, ss, cs) =
+                                (ps.clone(), asrc.clone(), ss.clone(), cs.clone());
+                            let (cat, op) = (cat.clone(), op.clone());
+                            Box::pin(async move {
+                                let _guard = l.lock().await;
+                                let args: NameArgs = serde_json::from_value(args.to_serde()?)?;
+                                let (id, place, created_mapping) = {
+                                    let mut guard = m.lock().unwrap_or_else(|p| p.into_inner());
+                                    let project = guard.live(&args.name)?.clone();
+                                    let place =
+                                        project.places.first().cloned().ok_or_else(|| {
+                                            Error::Invalid(format!(
+                                                "Project \"{}\" has no place",
+                                                args.name
+                                            ))
+                                        })?;
+                                    if let Some(chosen) =
+                                        guard.coordinators.get(&args.name).cloned()
+                                    {
+                                        (chosen, place, None)
+                                    } else {
+                                        let fresh = uuid::Uuid::new_v4().to_string();
+                                        guard.coordinators.insert(args.name.clone(), fresh.clone());
+                                        guard.members.insert(fresh.clone(), args.name.clone());
+                                        (fresh, place, Some(guard.clone()))
+                                    }
+                                };
+                                if let Some(snapshot) = created_mapping {
+                                    let serialized =
+                                        JsonValue::from_serde(serde_json::to_value(&snapshot)?);
+                                    let _ = d
+                                        .change(&ctx.context, |draft| {
+                                            Box::pin(async move {
+                                                draft.set(&[], serialized)?;
+                                                Ok(())
+                                            })
+                                        })
+                                        .await;
+                                    publish_sources(&snapshot, &ps, &asrc, &ss, &cs, &ctx.context)?;
+                                }
+                                if let (Some(cat_held), Some(op_held)) = (cat, op) {
+                                    cat_held.wait(&ctx.context).await?;
+                                    let rows = crate::runtime::server::read_source_ready(
+                                        &cat_held.member("sessions")?,
+                                        &ctx.context,
+                                    )
+                                    .await?
+                                    .to_serde()?;
+                                    let existing = rows.as_array().and_then(|list| {
+                                        list.iter().find(|row| {
+                                            row.get("id").and_then(Value::as_str)
+                                                == Some(id.as_str())
+                                        })
+                                    });
+                                    if let Some(row) = existing {
+                                        if row.get("archivedAt").is_some_and(|v| !v.is_null()) {
+                                            op_held
+                                                .call(
+                                                    "restore",
+                                                    JsonValue::from_serde(json!({ "id": id })),
+                                                    &ctx.context,
+                                                )
+                                                .await?;
+                                        }
+                                    } else {
+                                        op_held
+                                            .call(
+                                                "create",
+                                                JsonValue::from_serde(json!({
+                                                    "id": id,
+                                                    "env": place.env,
+                                                    "cwd": place.path,
+                                                    "title": COORDINATOR_TITLE,
+                                                })),
+                                                &ctx.context,
+                                            )
+                                            .await?;
+                                    }
+                                }
+                                Ok(JsonValue::from_serde(json!({ "id": id })))
                             })
                         })?;
                     }
 
                     Ok(members)
                 },
-                ServeOptions::default(),
+                ServeOptions {
+                    accepts,
+                    ..Default::default()
+                },
             )?;
 
             host.serve(
@@ -734,7 +1011,7 @@ pub fn register(registry: &mut PluginRegistry) -> Result<()> {
                     let service =
                         object.get(service_for_remote.clone(), JsonValue::from_serde(json!({})))?;
                     let label = local_hostname();
-                    let mut members = Members::variant("owner");
+                    let mut members = Members::new();
                     members.state(
                         "projects",
                         object.follow_source(service.member("projects")?)?,
@@ -764,7 +1041,110 @@ pub fn register(registry: &mut PluginRegistry) -> Result<()> {
                     Ok(members)
                 },
                 ServeOptions::default(),
+            )?;
+
+            host.serve(
+                coordinators_contract.clone(),
+                move |_, principal, object| {
+                    let parsed = principal
+                        .and_then(|v| Principal::deserialize(v).ok())
+                        .ok_or_else(|| {
+                            ChordError::new("forbidden", "project coordinators are the owner's")
+                        })?;
+                    if !parsed.is_owner() {
+                        return Err(ChordError::new(
+                            "forbidden",
+                            "project coordinators are the owner's",
+                        )
+                        .into());
+                    }
+                    let service =
+                        object.get(service_for_coords.clone(), JsonValue::from_serde(json!({})))?;
+                    let mut members = Members::new();
+                    members.state(
+                        "sessions",
+                        object.follow_source(service.member("coordinators")?)?,
+                    )?;
+                    members.method("open", move |args, ctx| {
+                        let service = service.clone();
+                        Box::pin(async move { service.call("open", args, &ctx.context).await })
+                    })?;
+                    Ok(members)
+                },
+                ServeOptions::default(),
+            )?;
+
+            host.serve(
+                coordinated_contract.clone(),
+                move |_, principal, object| {
+                    let Some(Principal::Worker {
+                        session,
+                        generation,
+                    }) = principal.and_then(|v| Principal::deserialize(v).ok())
+                    else {
+                        return Err(ChordError::new("forbidden", "for session workers").into());
+                    };
+                    let service =
+                        object.get(service_for_coord.clone(), JsonValue::from_serde(json!({})))?;
+                    let coordinators_src = service.member("coordinators")?;
+                    let project = if object.host().served_contract("p2.hosts").is_some() {
+                        let hosts = object
+                            .get(hosts_for_coord.clone(), JsonValue::from_serde(json!({})))?;
+                        let workers_src = hosts.member("workers")?;
+                        Source::derive(
+                            object.batch(),
+                            vec![workers_src, coordinators_src],
+                            move |values| {
+                                let workers: Value = values[0].to_json().to_serde()?;
+                                let coords: Value = values[1].to_json().to_serde()?;
+                                let running = workers.get(&session).is_some_and(|w| {
+                                    w.get("running").and_then(Value::as_bool) == Some(true)
+                                        && w.get("generation").and_then(Value::as_u64)
+                                            == Some(generation)
+                                });
+                                let found = if running {
+                                    coords
+                                        .as_object()
+                                        .and_then(|map| {
+                                            map.iter()
+                                                .find(|(_, v)| v.as_str() == Some(&session))
+                                                .map(|(k, _)| Value::String(k.clone()))
+                                        })
+                                        .unwrap_or(Value::Null)
+                                } else {
+                                    Value::Null
+                                };
+                                Ok(Revision::from_json(JsonValue::from_serde(found))?)
+                            },
+                            |_| {},
+                        )
+                    } else {
+                        Source::derive(
+                            object.batch(),
+                            vec![coordinators_src],
+                            move |values| {
+                                let coords: Value = values[0].to_json().to_serde()?;
+                                let found = coords
+                                    .as_object()
+                                    .and_then(|map| {
+                                        map.iter()
+                                            .find(|(_, v)| v.as_str() == Some(&session))
+                                            .map(|(k, _)| Value::String(k.clone()))
+                                    })
+                                    .unwrap_or(Value::Null);
+                                Ok(Revision::from_json(JsonValue::from_serde(found))?)
+                            },
+                            |_| {},
+                        )
+                    };
+                    let mut members = Members::new();
+                    members.state("project", project)?;
+                    Ok(members)
+                },
+                ServeOptions::default(),
             )
         }),
-    )
+    )?;
+
+    registry.register("projects", FacetKind::Worker, worker::worker_facet()?)
 }

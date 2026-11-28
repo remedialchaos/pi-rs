@@ -539,7 +539,7 @@ async fn chat_mode_worker_permissions_settings_and_routing() -> TestResult {
         .wait(&context)
         .await
         .map_err(|e| format!("reader wait: {e}"))?;
-    assert_eq!(reader_held.variant()?, "reader");
+    assert!(reader_held.granted()?.is_empty());
     assert_eq!(
         reader_held
             .member("enabled")?
@@ -578,7 +578,14 @@ async fn chat_mode_worker_permissions_settings_and_routing() -> TestResult {
         .wait(&context)
         .await
         .map_err(|e| format!("owner wait: {e}"))?;
-    assert_eq!(owner_held.variant()?, "owner");
+    assert_eq!(
+        owner_held
+            .granted()?
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        vec!["rename", "set"]
+    );
 
     // Register a tiny local test contract to obtain a real Chord `Ctx` for invoking `SendRoutersService`.
     let route_contract = Arc::new(pi_rs_chord::contracts::Contract::local(
@@ -1035,7 +1042,7 @@ async fn views_worker_permissions_methods_and_send_router() -> TestResult {
         &context,
     )?;
     reader.wait(&context).await?;
-    assert_eq!(reader.variant()?, "reader");
+    assert!(reader.granted()?.is_empty());
     assert!(
         reader
             .call(
@@ -1054,7 +1061,7 @@ async fn views_worker_permissions_methods_and_send_router() -> TestResult {
     };
     let editor = host.hold_as(views_c, params, owner_caller.clone(), &context)?;
     editor.wait(&context).await?;
-    assert_eq!(editor.variant()?, "editor");
+    assert!(editor.granted()?.contains("open"));
 
     let opened = editor
         .call(
@@ -1264,10 +1271,11 @@ async fn tree_worker_permissions_branch_select_rename_and_read_only() -> TestRes
         FacetKind::Worker,
         define_facet(move |h| {
             let tr = tree_reports_w.clone();
+            let batch = h.host().batch();
             h.serve(
                 sessions_c.clone(),
                 move |_, _, object| {
-                    let mut members = Members::variant("worker");
+                    let mut members = Members::new();
                     let session_state = object.writable(JsonValue::Null)?;
                     members.state("session", session_state)?;
                     for m in ["renameSelf", "configureSelf"] {
@@ -1285,7 +1293,19 @@ async fn tree_worker_permissions_branch_select_rename_and_read_only() -> TestRes
                     })?;
                     Ok(members)
                 },
-                ServeOptions::default(),
+                ServeOptions {
+                    admit: Some(Arc::new(move |_, _| {
+                        Ok(pi_rs_chord::state::NativeSource::new(
+                            batch.clone(),
+                            pi_rs_chord::host::allow(
+                                JsonValue::Null,
+                                ["session", "renameSelf", "configureSelf", "treeSelf"],
+                            ),
+                            PartialEq::eq,
+                        ))
+                    })),
+                    ..Default::default()
+                },
             )
         }),
     )?;
@@ -1323,7 +1343,7 @@ async fn tree_worker_permissions_branch_select_rename_and_read_only() -> TestRes
         &context,
     )?;
     owner_held.wait(&context).await?;
-    assert_eq!(owner_held.variant()?, "owner");
+    assert!(owner_held.granted()?.is_empty());
 
     // Seed root conversation with two entries (user + assistant) via Durable.
     let session = &worker.process.harness()?.durable.session;
@@ -1621,7 +1641,7 @@ async fn prompt_worker_permissions_and_expand() -> TestResult {
         &context,
     )?;
     participant.wait(&context).await?;
-    assert_eq!(participant.variant()?, "participant");
+    assert!(participant.granted()?.is_empty());
 
     let tpl_exp = participant
         .call(

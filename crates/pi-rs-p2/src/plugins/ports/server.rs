@@ -13,7 +13,7 @@ use pi_rs_chord::{
     Error, Result,
     contracts::Contract,
     delta::Revision,
-    host::{Ctx, Facet, Held, Members, ObjectSelf, ServeOptions, define_facet},
+    host::{Ctx, Facet, Held, Members, ObjectSelf, ServeOptions, allow, define_facet, deny},
     json::JsonValue,
     state::{NativeSource, Source},
 };
@@ -156,6 +156,7 @@ pub fn server_facet() -> Result<Facet> {
             catalog.clone(),
             hosts.clone(),
         );
+        let ports_batch = host.host().batch();
         host.serve(
             ports.clone(),
             move |_, principal, object| {
@@ -168,7 +169,19 @@ pub fn server_facet() -> Result<Facet> {
                     &hosts_ports,
                 )
             },
-            ServeOptions::default(),
+            ServeOptions {
+                admit: Some(crate::api::v1::static_admit(ports_batch, |_, principal| {
+                    match serde_json::from_value::<Principal>(principal.clone()) {
+                        Ok(Principal::Owner { .. }) => allow(
+                            JsonValue::Null,
+                            ["forwards", "radiusOrigin", "add", "remove", "setPublic"],
+                        ),
+                        Ok(Principal::Worker { .. }) => allow(JsonValue::Null, ["query"]),
+                        _ => deny("ports are owner-only", None),
+                    }
+                })),
+                ..Default::default()
+            },
         )?;
         Ok(())
     }))
@@ -364,7 +377,7 @@ fn ports_members(
                 },
                 report,
             );
-            let mut members = Members::variant("owner");
+            let mut members = Members::new();
             members.state("forwards", view)?;
             // The store's own Radius origin, as its state holds it.
             members.state("radiusOrigin", store.member("radiusOrigin")?)?;
@@ -378,7 +391,7 @@ fn ports_members(
             let catalog_held = object.get(catalog.clone(), params())?;
             let workers_held = object.get(hosts.clone(), params())?;
             let server_held = object.get(server.clone(), params())?;
-            let mut members = Members::variant("worker");
+            let mut members = Members::new();
             let cell = forwards.clone();
             members.method("query", move |args, ctx| {
                 let (cell, session, deps) = (
