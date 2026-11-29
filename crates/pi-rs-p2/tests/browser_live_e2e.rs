@@ -1187,15 +1187,78 @@ struct P2Process {
     address: std::net::SocketAddr,
 }
 
+#[cfg(unix)]
+fn set_own_process_group(cmd: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    cmd.process_group(0);
+}
+
+#[cfg(not(unix))]
+fn set_own_process_group(_cmd: &mut Command) {}
+
+fn kill_process_tree(child: &mut Child, signal: &str) {
+    #[cfg(unix)]
+    {
+        let pgid = format!("-{}", child.id());
+        let _ = Command::new("kill")
+            .args([signal, "--", &pgid])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = signal;
+        let _ = child.kill();
+    }
+}
+
+fn force_kill_and_reap(child: &mut Child) {
+    kill_process_tree(child, "-KILL");
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+struct ProcessGroupGuard {
+    child: Option<Child>,
+}
+
+impl ProcessGroupGuard {
+    fn new(child: Child) -> Self {
+        Self { child: Some(child) }
+    }
+
+    fn child_mut(&mut self) -> &mut Child {
+        // INFALLIBLE: `child` is only taken in `into_inner` or `Drop`.
+        self.child.as_mut().expect("child still owned")
+    }
+
+    fn into_inner(mut self) -> Child {
+        // INFALLIBLE: `child` is present until consumed here.
+        self.child.take().expect("child still owned")
+    }
+}
+
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            force_kill_and_reap(&mut child);
+        }
+    }
+}
+
 fn spawn_p2_server(bin: &Path, data_dir: &Path) -> TestResult<P2Process> {
-    let mut child = Command::new(bin)
-        .env("PORT", "0")
-        .env("P2_FAKE", "1")
-        .env("P2_DATA_DIR", data_dir)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .spawn()?;
-    let stdout = child.stdout.take().ok_or("missing p2 stdout")?;
+    let mut cmd = Command::new(bin);
+    set_own_process_group(&mut cmd);
+    let mut guard = ProcessGroupGuard::new(
+        cmd.env("PORT", "0")
+            .env("P2_FAKE", "1")
+            .env("P2_DATA_DIR", data_dir)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()?,
+    );
+    let stdout = guard.child_mut().stdout.take().ok_or("missing p2 stdout")?;
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let reader = BufReader::new(stdout);
@@ -1212,7 +1275,10 @@ fn spawn_p2_server(bin: &Path, data_dir: &Path) -> TestResult<P2Process> {
     let address = rx
         .recv_timeout(Duration::from_secs(30))
         .map_err(|_| "timed out waiting for p2 listening address on stdout")?;
-    Ok(P2Process { child, address })
+    Ok(P2Process {
+        child: guard.into_inner(),
+        address,
+    })
 }
 
 struct ChildGuard<'a> {
@@ -1227,26 +1293,18 @@ impl<'a> ChildGuard<'a> {
 
     fn terminate_and_wait(&mut self) -> TestResult {
         self.done = true;
-        #[cfg(unix)]
-        {
-            let pid = self.child.id().to_string();
-            let _ = Command::new("kill").args(["-TERM", &pid]).status();
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = self.child.kill();
-        }
+        kill_process_tree(self.child, "-TERM");
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         loop {
             if let Some(status) = self.child.try_wait()? {
+                kill_process_tree(self.child, "-KILL");
                 if !status.success() {
                     return Err(format!("p2 exited with non-zero status: {status}").into());
                 }
                 return Ok(());
             }
             if std::time::Instant::now() >= deadline {
-                let _ = self.child.kill();
-                let _ = self.child.wait();
+                force_kill_and_reap(self.child);
                 return Err("timed out waiting for p2 clean shutdown on SIGTERM".into());
             }
             std::thread::sleep(Duration::from_millis(25));
@@ -1257,8 +1315,16 @@ impl<'a> ChildGuard<'a> {
 impl Drop for ChildGuard<'_> {
     fn drop(&mut self) {
         if !self.done {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
+            kill_process_tree(self.child, "-TERM");
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while std::time::Instant::now() < deadline {
+                if self.child.try_wait().ok().flatten().is_some() {
+                    kill_process_tree(self.child, "-KILL");
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            force_kill_and_reap(self.child);
         }
     }
 }
@@ -1270,8 +1336,10 @@ struct ChromiumProcess {
 
 impl ChromiumProcess {
     fn spawn(user_data_dir: &Path) -> TestResult<Self> {
-        let mut child = Command::new(CHROMIUM_BIN)
-            .args([
+        let mut cmd = Command::new(CHROMIUM_BIN);
+        set_own_process_group(&mut cmd);
+        let mut guard = ProcessGroupGuard::new(
+            cmd.args([
                 "--headless=new",
                 "--no-sandbox",
                 "--disable-gpu",
@@ -1284,35 +1352,53 @@ impl ChromiumProcess {
             .arg("about:blank")
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
-            .spawn()?;
+            .spawn()?,
+        );
 
-        let stderr = child.stderr.take().ok_or("missing Chromium stderr")?;
+        let stderr = guard
+            .child_mut()
+            .stderr
+            .take()
+            .ok_or("missing Chromium stderr")?;
         let (tx, rx) = std::sync::mpsc::channel();
+        let captured = Arc::new(Mutex::new(Vec::<String>::new()));
+        let captured_bg = Arc::clone(&captured);
         std::thread::spawn(move || {
             let reader = BufReader::new(stderr);
+            let mut sent = false;
             for line in reader.lines().map_while(Result::ok) {
-                if let Some(ws) = line.strip_prefix("DevTools listening on ") {
+                if !sent && let Some(ws) = line.strip_prefix("DevTools listening on ") {
                     let _ = tx.send(ws.trim().to_owned());
-                    break;
+                    sent = true;
+                }
+                if let Ok(mut buf) = captured_bg.lock()
+                    && buf.len() < 40
+                {
+                    buf.push(line);
                 }
             }
         });
-        let ws_url = rx
-            .recv_timeout(Duration::from_secs(30))
-            .map_err(|_| "timed out waiting for Chromium DevTools WebSocket URL")?;
-        Ok(Self { child, ws_url })
+        let ws_url = rx.recv_timeout(Duration::from_secs(30)).map_err(|_| {
+            let lines = captured
+                .lock()
+                .map(|buf| buf.join(" | "))
+                .unwrap_or_default();
+            format!("timed out waiting for Chromium DevTools WebSocket URL; stderr=[{lines}]")
+        })?;
+        Ok(Self {
+            child: guard.into_inner(),
+            ws_url,
+        })
     }
 
     fn close(mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        force_kill_and_reap(&mut self.child);
     }
 }
 
 impl Drop for ChromiumProcess {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        force_kill_and_reap(&mut self.child);
     }
 }
 
