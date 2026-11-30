@@ -26,7 +26,7 @@ use tokio::sync::Notify;
 use crate::{
     api::v1::{
         p2_contracts::lookup,
-        worker::{WorkerProcess, worker_of},
+        worker::{WorkerProcess, pending_work, worker_of},
     },
     plugins::locations::{
         BoxedFuture, DirectoryListing, EnvInfo, LocationMoveState, LocationServer,
@@ -207,7 +207,9 @@ async fn run_location_mover(
                 continue;
             }
         };
-        if !inspection.tasks.is_empty() || !inspection.submissions.is_empty() {
+        // A stopped or archived subagent's kept messages wait for its next input, not for this
+        // move (`pending_work`).
+        if pending_work(&inspection) > 0 {
             tokio::select! {
                 () = notify.notified() => {}
                 () = tokio::time::sleep(RETRY_DELAY) => {}

@@ -477,6 +477,7 @@ pub fn create_views_extension() -> Extension {
 
     Extension {
         name: "p2-views".into(),
+        namespace: None,
         hooks: Vec::new(),
         wraps: Vec::new(),
         tasks: Vec::new(),

@@ -1,22 +1,40 @@
 use pi_rs_p2_tui::{
-    KeybindingsConfig, MAX_CUSTOM_THEMES, MAX_PREFERENCE_FILE, ResolveThemeOptions, TerminalState,
-    Theme, TuiSettings, ValidatedThemeJson, detect_terminal_theme, is_privileged, is_theme_setting,
-    resolve_theme, resolve_theme_setting, sanitize_keybindings, sanitize_settings,
-    validate_theme_json,
+    KeyPlatform, KeybindingsConfig, MAX_CUSTOM_THEMES, MAX_PREFERENCE_FILE, ResolveThemeOptions,
+    TerminalState, Theme, TuiSettings, ValidatedThemeJson, detect_terminal_theme, is_privileged,
+    is_theme_setting, resolve_theme, resolve_theme_setting, sanitize_keybindings,
+    sanitize_settings, validate_theme_json,
 };
 use serde_json::{Map, Value};
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     env, fs,
     io::{Read, Write},
     path::{Path, PathBuf},
     time::SystemTime,
 };
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LauncherCapabilities {
+    pub platform: String,
+    pub windows_keys: bool,
+}
+
+/// Computes launcher keybinding capabilities for `(env, platform)` using unified WSL detection.
+pub fn launcher_capabilities(
+    env: &BTreeMap<String, String>,
+    platform: &str,
+) -> LauncherCapabilities {
+    LauncherCapabilities {
+        platform: platform.to_owned(),
+        windows_keys: super::wsl::windows_keys(platform, env),
+    }
+}
+
 pub(super) struct Preferences {
     pub(super) mouse: bool,
     pub(super) theme_path: Option<PathBuf>,
     pub(super) keys: KeybindingsConfig,
+    pub(super) key_platform: KeyPlatform,
     pub(super) settings: TuiSettings,
     pub(super) raw_settings: Value,
     pub(super) theme: Theme,
@@ -159,6 +177,7 @@ impl Preferences {
         .theme;
         Self {
             keys,
+            key_platform: super::wsl::current_key_platform(),
             settings,
             raw_settings,
             theme,

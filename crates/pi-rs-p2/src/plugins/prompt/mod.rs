@@ -123,6 +123,7 @@ pub fn worker_facet() -> Result<Facet> {
         let worker_weak = Arc::downgrade(&worker);
         let ext = Extension {
             name: "p2-prompt".into(),
+            namespace: None,
             hooks: Vec::new(),
             wraps: Vec::new(),
             tasks: Vec::new(),

@@ -3,9 +3,27 @@
 //! contribution, and the `locked: "ports"` / `scope: "main"` guard the runtime applies) needs
 //! the p2 worker-app seam; this module is the production logic that wiring runs.
 
+use std::sync::{Arc, Weak};
+
+use indexmap::IndexMap;
+use pi_rs_ai::{InputContent, Tool};
+use pi_rs_chord::{context::Context, sync::SyncFuture};
+use pi_rs_durable::{
+    harness::{Extension, PromptSection, ToolRegistration, define_extension},
+    session::Error as DurableError,
+    tools::ToolResult,
+};
 use serde_json::{Map, Value, json};
 
-use super::protocol::describe;
+use crate::{
+    api::v1::worker::{
+        WorkerProcess,
+        durable::{LockedTool, ToolAccess},
+    },
+    runtime::{main_conversation::is_top_level, session_lock::LockCapability},
+};
+
+use super::protocol::{MAX_FORWARD_NAME, describe};
 
 /// The guard the runtime applies to the tool, as upstream's P2Tool metadata states it.
 pub const LOCKED: &str = "ports";
@@ -125,4 +143,121 @@ pub fn ports_error(args: &Value, message: &str) -> Value {
         "details": Value::Object(details),
         "isError": true,
     })
+}
+
+/// Server-query callback used by the worker-side `ports` tool extension.
+pub type PortsQueryFn = Arc<dyn Fn(Value, Context) -> SyncFuture<Value> + Send + Sync>;
+
+fn tool_result_from_value(value: Value) -> ToolResult {
+    let text = value["output"][0]["text"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    let details = value.get("details").cloned();
+    let is_error = value.get("isError").and_then(Value::as_bool);
+    ToolResult {
+        output: Some(vec![InputContent::Text(text.into())]),
+        details,
+        is_error,
+        ..Default::default()
+    }
+}
+
+/// Builds the worker-side `p2-ports` extension (`ports` tool + main-conversation prompt section)
+/// and its `ToolAccess` guard (`scope: main`, `locked: ports`).
+pub fn create_ports_extension(
+    query_server: PortsQueryFn,
+    own_session: Arc<dyn Fn() -> String + Send + Sync>,
+    worker: Weak<WorkerProcess>,
+) -> (Extension, IndexMap<String, ToolAccess>) {
+    let prompt_worker = worker;
+    let prompt_section = PromptSection {
+        key: "ports".into(),
+        tag: true,
+        render: Arc::new(move |input, context| {
+            let worker = prompt_worker.clone();
+            Box::pin(async move {
+                let Some(id) = input["conversationId"].as_u64() else {
+                    return Ok(None);
+                };
+                let Some(worker) = worker.upgrade() else {
+                    return Ok(None);
+                };
+                let Ok(parts) = worker.harness() else {
+                    return Ok(None);
+                };
+                let top = is_top_level(&parts.durable.session, id, context)
+                    .await
+                    .map_err(|e| DurableError::invalid(e.to_string()))?;
+                Ok(top.then(|| section().to_owned()))
+            })
+        }),
+    };
+
+    let ports_tool = ToolRegistration {
+        declaration: Tool {
+            name: NAME.into(),
+            description: description(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "action": { "enum": ["list", "open", "close"] },
+                    "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+                    "name": { "type": "string", "minLength": 1, "maxLength": MAX_FORWARD_NAME },
+                    "public": { "type": "boolean" }
+                },
+                "required": ["action"],
+                "additionalProperties": true
+            }),
+            constrained_sampling: None,
+        },
+        sequential: false,
+        prepare_arguments: None,
+        cancel: None,
+        structured_output_schema: None,
+        output_limits: None,
+        replay_safe: REPLAY_SAFE,
+        callers: None,
+        deferred: false,
+        execute: Arc::new(move |args, _invocation, context| {
+            let query_server = query_server.clone();
+            let own_session = own_session.clone();
+            Box::pin(async move {
+                let request = match ports_request(&args) {
+                    Ok(request) => request,
+                    Err(message) => {
+                        return Ok(tool_result_from_value(ports_error(&args, &message)).into());
+                    }
+                };
+                let outcome = query_server(request, context.clone()).await;
+                context
+                    .check()
+                    .map_err(|e| DurableError::invalid(e.to_string()))?;
+                let result = match outcome {
+                    Ok(reply) => tool_result_from_value(ports_reply(&args, &reply, &own_session())),
+                    Err(err) => tool_result_from_value(ports_error(&args, &err.to_string())),
+                };
+                Ok(result.into())
+            })
+        }),
+    };
+
+    let mut access = IndexMap::new();
+    access.insert(
+        NAME.into(),
+        ToolAccess {
+            main_only: SCOPE_MAIN,
+            locked: LockedTool::Capability(LockCapability::Ports),
+        },
+    );
+
+    (
+        define_extension(Extension {
+            name: "p2-ports".into(),
+            tools: vec![ports_tool],
+            sections: vec![prompt_section],
+            ..Default::default()
+        }),
+        access,
+    )
 }

@@ -28,6 +28,7 @@ const VISIBLE_ROWS: usize = 16;
 
 pub struct TreeList {
     nodes: Vec<FlatNode>,
+    labels: std::collections::HashMap<u32, String>,
     selected: usize,
     ctx: SelectorContext,
 }
@@ -108,6 +109,7 @@ impl TreeList {
             .unwrap_or_else(|| flat.len().saturating_sub(1));
         Self {
             nodes: flat,
+            labels: std::collections::HashMap::new(),
             selected,
             ctx,
         }
@@ -153,9 +155,15 @@ impl Component for TreeList {
             } else {
                 String::new()
             };
+            let label_tag = self
+                .labels
+                .get(&node.node.conversation)
+                .filter(|l| !l.trim().is_empty())
+                .map(|l| format!(" {}", theme.fg("dim", &format!("[{}]", line_text(l)))))
+                .unwrap_or_default();
             let line = pi_rs_tui::truncate_to_width(
                 &format!(
-                    "{prefix}{}{marker}{role_marker}{text}",
+                    "{prefix}{}{marker}{role_marker}{text}{label_tag}",
                     theme.fg("dim", &node.prefix)
                 ),
                 width,
@@ -211,7 +219,7 @@ impl Component for LabelInput {
 
     fn handle_input(&mut self, data: &str) {
         let _keys = &self.ctx.keys;
-        if data == "\n" {
+        if data == "\n" || data == "\r" {
             (self.on_save)(self.label.clone());
         } else if data == "\x1b" {
             (self.on_cancel)();
@@ -242,8 +250,10 @@ pub struct TreeSelectorComponent {
     ctx: SelectorContext,
     tree_list: TreeList,
     label_input: Option<LabelInput>,
+    editing_conversation: Option<u32>,
     on_select: Box<dyn Fn(u32) + Send + Sync>,
     on_rename: Box<dyn Fn(String) + Send + Sync>,
+    on_rename_conversation: Option<Box<dyn Fn(u32, String) + Send + Sync>>,
     on_cancel: Box<dyn Fn() + Send + Sync>,
     focused: bool,
 }
@@ -262,10 +272,33 @@ impl TreeSelectorComponent {
             ctx,
             tree_list,
             label_input: None,
+            editing_conversation: None,
             on_select: Box::new(on_select),
             on_rename: Box::new(on_rename),
+            on_rename_conversation: None,
             on_cancel: Box::new(on_cancel),
             focused: false,
+        }
+    }
+
+    pub fn with_labels(mut self, labels: std::collections::HashMap<u32, String>) -> Self {
+        self.tree_list.labels = labels;
+        self
+    }
+
+    pub fn with_on_rename_conversation(
+        mut self,
+        on_rename: impl Fn(u32, String) + Send + Sync + 'static,
+    ) -> Self {
+        self.on_rename_conversation = Some(Box::new(on_rename));
+        self
+    }
+
+    pub fn set_label(&mut self, conversation: u32, label: String) {
+        if label.trim().is_empty() {
+            self.tree_list.labels.remove(&conversation);
+        } else {
+            self.tree_list.labels.insert(conversation, label);
         }
     }
 }
@@ -279,10 +312,18 @@ impl Component for TreeSelectorComponent {
 
     fn handle_input(&mut self, data: &str) {
         if let Some(input) = &mut self.label_input {
-            if self.ctx.keys.matches(data, "tui.select.confirm") {
-                (self.on_rename)(input.label.clone());
+            if self.ctx.keys.matches(data, "tui.select.confirm") || data == "\r" || data == "\n" {
+                let label = input.label.clone();
+                if let Some(conv) = self.editing_conversation.take() {
+                    self.set_label(conv, label.clone());
+                    if let Some(cb) = &self.on_rename_conversation {
+                        cb(conv, label.clone());
+                    }
+                }
+                (self.on_rename)(label);
                 self.label_input = None;
             } else if self.ctx.keys.matches(data, "tui.select.cancel") {
+                self.editing_conversation = None;
                 self.label_input = None;
             } else {
                 input.handle_input(data);
@@ -290,12 +331,21 @@ impl Component for TreeSelectorComponent {
             return;
         }
         if self.ctx.keys.matches(data, "app.tree.editLabel") {
-            self.label_input = Some(LabelInput::new(
-                self.ctx.clone(),
-                String::new(),
-                |_| {},
-                || {},
-            ));
+            let conv = self
+                .tree_list
+                .nodes
+                .get(self.tree_list.selected)
+                .map(|row| row.node.conversation);
+            if let Some(conv) = conv {
+                let initial = self
+                    .tree_list
+                    .labels
+                    .get(&conv)
+                    .cloned()
+                    .unwrap_or_default();
+                self.editing_conversation = Some(conv);
+                self.label_input = Some(LabelInput::new(self.ctx.clone(), initial, |_| {}, || {}));
+            }
             return;
         }
         let keys = &self.ctx.keys;

@@ -3,12 +3,13 @@
 
 use super::facets::{
     ActionQueue, FramedOverlay, InteractiveListPanel, InteractiveRow, PanelAction, PanelRenderCtx,
-    make_fork_overlay, make_scoped_models_overlay, push_action,
+    extract_login_prompt, make_fork_overlay, make_login_prompt_overlay, make_resume_overlay,
+    make_scoped_models_overlay, push_action,
 };
 use super::view::View;
 use pi_rs_p2_tui::{
     ThemeRef,
-    components::{ListAction, ListOverlay, ListRow, PanelFrame, RowColor, SelectorContext},
+    components::{ListOverlay, ListRow, PanelFrame, RowColor, SelectorContext},
     line_text,
 };
 use pi_rs_tui::Component;
@@ -138,7 +139,11 @@ impl BuiltinPanels {
                 "Toggle or configure chat mode",
                 Some("[on|off|<name>]"),
             ),
-            ("reply", "Send a reply in chat mode", Some("<text>")),
+            (
+                "reply",
+                "Reply to a message in chat mode",
+                Some("[entry_id] [message]"),
+            ),
             ("logs", "Inspect server logs", Some("[source]")),
             ("notices", "Inspect and dismiss notices", None),
             ("reindex", "Rebuild search index", None),
@@ -147,7 +152,7 @@ impl BuiltinPanels {
             ("session", "Show active session details", None),
             ("retry-worker", "Restart session worker", None),
             ("dev-reload", "Reload plugins in dev mode", None),
-            ("dev-restart", "Restart active worker", None),
+            ("dev-restart", "Restart the dev server", None),
             ("agents", "Inspect & switch subagents", None),
             ("main", "Return to parent main session", None),
             ("files", "Browse workspace files", Some("[directory]")),
@@ -163,8 +168,8 @@ impl BuiltinPanels {
             ),
             ("new-context", "Start fresh context", Some("[handoff]")),
             ("clone", "Clone active session", None),
-            ("attach", "Attach local path hint", Some("[path]")),
-            ("detach", "Detach active panel/attachment", None),
+            ("attach", "Attach a local file", Some("<path>")),
+            ("detach", "Remove pending attachments", Some("[index|name]")),
             ("copy", "Copy last assistant response", None),
             ("cost", "Show token & cost breakdown", None),
             ("theme", "List or switch TUI color theme", Some("[name]")),
@@ -173,71 +178,7 @@ impl BuiltinPanels {
     }
 
     pub(super) fn open_resume_overlay(&self, view: &View, theme: &ThemeRef) -> Box<dyn Component> {
-        let current_id = view.destination().map(|(id, _)| id.as_str());
-        let rows: Vec<ListRow> = view
-            .catalog_rows()
-            .iter()
-            .filter(|r| r["archivedAt"].is_null())
-            .filter_map(|r| {
-                let id = r["id"].as_str()?;
-                let title = line_text(r["title"].as_str().unwrap_or(id));
-                let marker = if current_id == Some(id) { "● " } else { "" };
-                let env_part = r["env"]
-                    .as_str()
-                    .map(|e| format!("{e}:"))
-                    .unwrap_or_default();
-                let cwd = r["cwd"].as_str().unwrap_or("");
-                let detail = if cwd.is_empty() {
-                    None
-                } else {
-                    Some(format!(" {env_part}{cwd}"))
-                };
-                Some(ListRow {
-                    key: id.to_owned(),
-                    label: format!("{marker}{title}"),
-                    detail,
-                    description: None,
-                    color: (current_id == Some(id)).then_some(RowColor::Accent),
-                })
-            })
-            .collect();
-
-        let actions_select = self.actions.clone();
-        let actions_archive = self.actions.clone();
-        let actions_close = self.actions.clone();
-        let ctx = SelectorContext::new(
-            Box::new(PanelRenderCtx(theme.clone())),
-            Box::new(super::facets::PanelKeys),
-        );
-        let overlay = ListOverlay::new(
-            ctx,
-            rows,
-            vec![ListAction {
-                id: None,
-                key: Some("ctrl+a".into()),
-                label: "archive".into(),
-                run: Box::new(move |row| {
-                    if let Some(row) = row {
-                        push_action(
-                            &actions_archive,
-                            PanelAction::ArchiveSession(row.key.clone()),
-                        );
-                    }
-                }),
-            }],
-            move || {
-                push_action(&actions_close, PanelAction::CloseOverlay);
-            },
-        )
-        .with_on_select(move |row| {
-            push_action(&actions_select, PanelAction::SwitchSession(row.key.clone()));
-            push_action(&actions_select, PanelAction::CloseOverlay);
-        });
-        Box::new(FramedOverlay::new(
-            "Sessions (Enter switch · Ctrl+A archive)",
-            Box::new(overlay),
-            theme.clone(),
-        ))
+        make_resume_overlay(view, theme, &self.actions)
     }
 
     pub(super) fn handle_slash(
@@ -305,9 +246,11 @@ impl BuiltinPanels {
                         },
                     )
                 });
-                let mut payload = json!({ "session": sid, "cwd": cwd });
+                let mut payload = json!({ "id": sid, "cwd": cwd });
                 if let Some(env_val) = env_opt.filter(|e| e != "local") {
                     payload["env"] = json!(env_val);
+                } else {
+                    payload["env"] = Value::Null;
                 }
                 if let Err(err) = view.call_session_op("relocate", payload) {
                     flash = Some(line_text(&err.to_string()));
@@ -328,10 +271,13 @@ impl BuiltinPanels {
                         flash: Some("No active session".into()),
                     };
                 };
-                let mut payload = json!({ "session": sid, "cwd": view.active_cwd() });
-                let env_name = args.trim();
-                if !env_name.is_empty() && env_name != "local" {
-                    payload["env"] = json!(env_name);
+                let target_env = args.trim();
+                let (env_opt, cwd) = resolve_move_destination(view, &sid, target_env);
+                let mut payload = json!({ "id": sid, "cwd": cwd });
+                if let Some(env_val) = env_opt.filter(|e| !e.is_empty() && e != "local") {
+                    payload["env"] = json!(env_val);
+                } else {
+                    payload["env"] = Value::Null;
                 }
                 if let Err(err) = view.call_session_op("relocate", payload) {
                     flash = Some(line_text(&err.to_string()));
@@ -349,7 +295,7 @@ impl BuiltinPanels {
                     flash = Some("Usage: /name <title>".into());
                 } else if let Some((sid, _)) = view.destination().cloned()
                     && let Err(err) =
-                        view.call_session_op("rename", json!({ "session": sid, "title": title }))
+                        view.call_session_op("rename", json!({ "id": sid, "title": title }))
                 {
                     flash = Some(line_text(&err.to_string()));
                 }
@@ -372,7 +318,7 @@ impl BuiltinPanels {
                     .collect();
                 let count = failed.len();
                 for id in failed {
-                    let _ = view.call_session_op("archive", json!({ "session": id }));
+                    let _ = view.call_session_op("archive", json!({ "id": id }));
                 }
                 flash = Some(format!("Dismissed {count} failed session(s)"));
                 return SlashOutcome {
@@ -469,7 +415,7 @@ impl BuiltinPanels {
                 let _ = view.request_models();
                 overlay = Some((
                     "scoped-models".into(),
-                    Box::new(make_scoped_models_overlay(view, theme)),
+                    Box::new(make_scoped_models_overlay(view, theme, &self.actions)),
                     75,
                 ));
                 return SlashOutcome {
@@ -481,14 +427,27 @@ impl BuiltinPanels {
             }
             "login" => {
                 let _ = view.ensure_hold("p2.provider-login", json!({}), "server", json!({}));
-                let prov = args.trim();
-                if !prov.is_empty() {
-                    let _ = view.call_dynamic(
+                let parts: Vec<&str> = args.split_whitespace().collect();
+                if let Some(prov) = parts.first().copied() {
+                    let explicit_auth = parts.get(1).copied();
+                    let auth_type = explicit_auth
+                        .filter(|t| matches!(*t, "api_key" | "oauth"))
+                        .map(str::to_owned)
+                        .or_else(|| resolve_provider_auth_type(view, prov))
+                        .unwrap_or_else(|| "api_key".to_owned());
+                    if let Err(err) = view.call_dynamic(
                         "p2.provider-login",
                         "start",
-                        json!({ "provider": prov }),
-                    );
-                    flash = Some(format!("Starting login for {prov}…"));
+                        json!({ "providerId": prov, "authType": auth_type }),
+                    ) {
+                        flash = Some(line_text(&err.to_string()));
+                    } else {
+                        flash = Some(format!("Starting login for {prov}…"));
+                    }
+                } else if let Some(prompt_overlay) =
+                    make_login_prompt_overlay(view, theme, &self.actions)
+                {
+                    overlay = Some(("login-prompt".into(), Box::new(prompt_overlay), 80));
                 }
                 self.active = Some(ActivePanel::Login);
             }
@@ -499,7 +458,7 @@ impl BuiltinPanels {
                     if let Err(err) = view.call_dynamic(
                         "p2.provider-login",
                         "logout",
-                        json!({ "provider": prov }),
+                        json!({ "providerId": prov }),
                     ) {
                         flash = Some(line_text(&err.to_string()));
                     } else {
@@ -603,15 +562,97 @@ impl BuiltinPanels {
                 self.active = Some(ActivePanel::ChatMode);
             }
             "reply" => {
-                if args.trim().is_empty() {
-                    flash = Some("Usage: /reply <message>".into());
-                } else if let Err(err) = view.submit(args.trim()) {
-                    flash = Some(line_text(&err.to_string()));
+                let trimmed = args.trim();
+                if trimmed.is_empty() {
+                    if view.reply_to.take().is_some() {
+                        flash = Some("Reply cancelled".into());
+                    } else {
+                        let targets = view.reply_targets();
+                        if targets.is_empty() {
+                            flash = Some("No messages to reply to".into());
+                        } else {
+                            let rows: Vec<ListRow> = targets
+                                .iter()
+                                .map(|(entry_id, author, excerpt)| ListRow {
+                                    key: format!("{entry_id}\0{author}"),
+                                    label: format!("#{entry_id} {author}: {}", line_text(excerpt)),
+                                    detail: None,
+                                    description: None,
+                                    color: None,
+                                })
+                                .collect();
+                            let act_sel = self.actions.clone();
+                            let act_close = self.actions.clone();
+                            let ctx = SelectorContext::new(
+                                Box::new(PanelRenderCtx(theme.clone())),
+                                Box::new(super::facets::PanelKeys),
+                            );
+                            let list = ListOverlay::new(ctx, rows, Vec::new(), move || {
+                                push_action(&act_close, PanelAction::CloseOverlay);
+                            })
+                            .with_on_select(move |row| {
+                                if let Some((id_str, author)) = row.key.split_once('\0')
+                                    && let Ok(entry_id) = id_str.parse::<u64>()
+                                {
+                                    push_action(
+                                        &act_sel,
+                                        PanelAction::SetReplyTo {
+                                            entry_id,
+                                            name: author.to_owned(),
+                                        },
+                                    );
+                                    push_action(&act_sel, PanelAction::CloseOverlay);
+                                }
+                            });
+                            overlay = Some((
+                                "reply".into(),
+                                Box::new(FramedOverlay::new(
+                                    "Reply to",
+                                    Box::new(list),
+                                    theme.clone(),
+                                )),
+                                75,
+                            ));
+                        }
+                    }
+                } else {
+                    let (explicit_id, message) = parse_reply_args(trimmed);
+                    match (explicit_id, message) {
+                        (Some(entry_id), "") => {
+                            let author = view
+                                .reply_targets()
+                                .into_iter()
+                                .find(|(id, _, _)| *id == entry_id)
+                                .map(|(_, name, _)| name)
+                                .unwrap_or_else(|| format!("#{entry_id}"));
+                            view.reply_to = Some((entry_id, author.clone()));
+                            flash = Some(format!("Replying to {author} (#{entry_id})"));
+                        }
+                        (Some(entry_id), body) => {
+                            if let Err(err) = view.submit_with_reply(body, Some(entry_id)) {
+                                flash = Some(line_text(&err.to_string()));
+                            }
+                        }
+                        (None, body) => {
+                            let target_id = view
+                                .reply_to
+                                .as_ref()
+                                .map(|(id, _)| *id)
+                                .or_else(|| view.reply_targets().first().map(|(id, _, _)| *id));
+                            if let Some(entry_id) = target_id {
+                                if let Err(err) = view.submit_with_reply(body, Some(entry_id)) {
+                                    flash = Some(line_text(&err.to_string()));
+                                }
+                            } else {
+                                flash = Some("No messages to reply to".into());
+                            }
+                        }
+                    }
                 }
                 return SlashOutcome {
                     handled: true,
                     panel: None,
-                    overlay: None,
+                    overlay,
                     flash,
                 };
             }
@@ -665,7 +706,7 @@ impl BuiltinPanels {
             "session" => {
                 self.active = Some(ActivePanel::SessionInfo);
             }
-            "retry-worker" | "dev-restart" => {
+            "retry-worker" => {
                 if let Some((sid, _)) = view.destination().cloned() {
                     let _ = view.ensure_hold(
                         "p2.worker-control",
@@ -683,6 +724,15 @@ impl BuiltinPanels {
                     panel: None,
                     overlay: None,
                     flash,
+                };
+            }
+            "dev-restart" => {
+                push_action(&self.actions, PanelAction::DevRestart);
+                return SlashOutcome {
+                    handled: true,
+                    panel: None,
+                    overlay: None,
+                    flash: Some("Requesting dev server restart…".into()),
                 };
             }
             "dev-reload" => {
@@ -823,11 +873,16 @@ impl BuiltinPanels {
             }
             "attach" => {
                 let target = args.trim();
-                flash = Some(if target.is_empty() {
-                    "Use @<path> in the editor or Ctrl+V to attach files".into()
+                if target.is_empty() {
+                    flash = Some("Usage: /attach <path> (or Ctrl+V to paste image)".into());
+                } else if view.destination().is_none() {
+                    flash = Some("Open a session to attach files".into());
                 } else {
-                    format!("Queued attachment: {target}")
-                });
+                    push_action(
+                        &self.actions,
+                        PanelAction::AttachLocalFile(target.to_owned()),
+                    );
+                }
                 return SlashOutcome {
                     handled: true,
                     panel: None,
@@ -836,8 +891,9 @@ impl BuiltinPanels {
                 };
             }
             "detach" => {
-                self.close();
-                flash = Some("Detached panel".into());
+                flash = Some(match view.detach_attachments(args) {
+                    Ok(msg) | Err(msg) => msg,
+                });
                 return SlashOutcome {
                     handled: true,
                     panel: None,
@@ -1714,19 +1770,80 @@ fn build_login(panels: &BuiltinPanels, view: &View, theme_ref: &ThemeRef) -> Int
     if let Some(login) = view.dynamic_state("p2.provider-login", "login")
         && !login.is_null()
     {
-        if let Some(url) = login["url"].as_str() {
-            header.push(format!("URL: {url}"));
+        let status = login["status"].as_str().unwrap_or("working");
+        let provider_id = login["providerId"].as_str().unwrap_or("provider");
+        let attempt_id = login["attemptId"].as_str().unwrap_or("");
+        header.push(format!(
+            "{} {} ({status})",
+            theme.fg("muted", "Active:"),
+            theme.fg("accent", provider_id)
+        ));
+        if let Some(spec) = extract_login_prompt(view) {
+            for notice in &spec.notices {
+                header.push(line_text(notice));
+            }
             rows.push(InteractiveRow {
-                display: theme.fg("accent", "Open login URL in browser"),
-                on_enter: Some(PanelAction::OpenBrowser(url.to_owned())),
+                display: theme.fg(
+                    "accent",
+                    &format!("Answer prompt: {} (Enter)", line_text(&spec.message)),
+                ),
+                on_enter: Some(PanelAction::OpenLoginPrompt),
                 shortcuts: vec![],
             });
-        }
-        if let Some(code) = login["code"].as_str() {
-            header.push(format!("Code: {code}"));
+            if let Some(url) = spec.auth_url {
+                rows.push(InteractiveRow {
+                    display: theme.fg("accent", "Open sign-in URL in browser"),
+                    on_enter: Some(PanelAction::OpenBrowser(url.clone())),
+                    shortcuts: vec![("c".into(), PanelAction::CopyText(url))],
+                });
+            }
+        } else {
+            for entry in login["notices"].as_array().into_iter().flatten() {
+                let ev = &entry["event"];
+                if let Some(url) = ev["url"]
+                    .as_str()
+                    .or_else(|| ev["verificationUri"].as_str())
+                {
+                    header.push(format!("URL: {url}"));
+                    rows.push(InteractiveRow {
+                        display: theme.fg("accent", "Open login URL in browser"),
+                        on_enter: Some(PanelAction::OpenBrowser(url.to_owned())),
+                        shortcuts: vec![("c".into(), PanelAction::CopyText(url.to_owned()))],
+                    });
+                }
+                if let Some(code) = ev["userCode"].as_str() {
+                    header.push(format!("Code: {code}"));
+                }
+                if let Some(msg) = ev["message"].as_str() {
+                    header.push(line_text(msg));
+                }
+            }
         }
         if let Some(msg) = login["message"].as_str() {
             header.push(line_text(msg));
+        }
+        if !attempt_id.is_empty() {
+            if status == "working" {
+                rows.push(InteractiveRow {
+                    display: theme.fg("warning", "Cancel active login"),
+                    on_enter: Some(PanelAction::CallContract {
+                        contract: "p2.provider-login".into(),
+                        method: "cancel".into(),
+                        args: json!({ "attemptId": attempt_id }),
+                    }),
+                    shortcuts: vec![],
+                });
+            } else {
+                rows.push(InteractiveRow {
+                    display: theme.fg("muted", "Dismiss login result"),
+                    on_enter: Some(PanelAction::CallContract {
+                        contract: "p2.provider-login".into(),
+                        method: "dismiss".into(),
+                        args: json!({ "attemptId": attempt_id }),
+                    }),
+                    shortcuts: vec![],
+                });
+            }
         }
     }
     for p in view
@@ -1736,28 +1853,65 @@ fn build_login(panels: &BuiltinPanels, view: &View, theme_ref: &ThemeRef) -> Int
         .flatten()
     {
         let id = p["id"].as_str().unwrap_or("?");
-        let logged = p["loggedIn"].as_bool().unwrap_or(false);
-        let mark = if logged {
+        let name = p["name"].as_str().unwrap_or(id);
+        let signed_in = p["signedIn"].as_str();
+        let mark = if signed_in.is_some() {
             theme.fg("accent", "● ")
         } else {
             "  ".to_string()
         };
-        rows.push(InteractiveRow {
-            display: format!("{mark}{id} {}", if logged { "(signed in)" } else { "" }),
-            on_enter: Some(PanelAction::CallContract {
-                contract: "p2.provider-login".into(),
-                method: "start".into(),
-                args: json!({ "provider": id }),
-            }),
-            shortcuts: vec![(
-                "x".into(),
-                PanelAction::CallContract {
+        let badge = match signed_in {
+            Some("oauth") => " (subscription)",
+            Some(_) => " (API key)",
+            None => "",
+        };
+        let methods = p["loginMethods"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        if methods.len() <= 1 {
+            let auth_type = methods
+                .first()
+                .and_then(|m| m["type"].as_str())
+                .unwrap_or("api_key");
+            rows.push(InteractiveRow {
+                display: format!("{mark}{}{badge}", line_text(name)),
+                on_enter: Some(PanelAction::CallContract {
                     contract: "p2.provider-login".into(),
-                    method: "logout".into(),
-                    args: json!({ "provider": id }),
-                },
-            )],
-        });
+                    method: "start".into(),
+                    args: json!({ "providerId": id, "authType": auth_type }),
+                }),
+                shortcuts: vec![(
+                    "x".into(),
+                    PanelAction::CallContract {
+                        contract: "p2.provider-login".into(),
+                        method: "logout".into(),
+                        args: json!({ "providerId": id }),
+                    },
+                )],
+            });
+        } else {
+            for method in methods {
+                let auth_type = method["type"].as_str().unwrap_or("api_key");
+                let label = method["label"].as_str().unwrap_or(auth_type);
+                rows.push(InteractiveRow {
+                    display: format!("{mark}{} · {}{badge}", line_text(name), line_text(label)),
+                    on_enter: Some(PanelAction::CallContract {
+                        contract: "p2.provider-login".into(),
+                        method: "start".into(),
+                        args: json!({ "providerId": id, "authType": auth_type }),
+                    }),
+                    shortcuts: vec![(
+                        "x".into(),
+                        PanelAction::CallContract {
+                            contract: "p2.provider-login".into(),
+                            method: "logout".into(),
+                            args: json!({ "providerId": id }),
+                        },
+                    )],
+                });
+            }
+        }
     }
     if rows.is_empty() {
         rows = plain_rows(vec![theme.fg("muted", "Loading providers…")]);
@@ -1766,7 +1920,10 @@ fn build_login(panels: &BuiltinPanels, view: &View, theme_ref: &ThemeRef) -> Int
         panels,
         header,
         rows,
-        vec![theme.fg("dim", "Enter login · x logout · /login <provider>")],
+        vec![theme.fg(
+            "dim",
+            "Enter login/answer · x logout · /login <provider> [api_key|oauth]",
+        )],
         theme_ref,
     )
 }
@@ -2604,4 +2761,69 @@ fn resolve_relative_path(base: &str, target: &str) -> String {
     } else {
         format!("{}/{}", base.trim_end_matches('/'), target)
     }
+}
+
+fn resolve_provider_auth_type(view: &View, provider_id: &str) -> Option<String> {
+    view.dynamic_state("p2.provider-login", "providers")?
+        .as_array()?
+        .iter()
+        .find(|p| {
+            p["id"].as_str() == Some(provider_id)
+                || p["name"]
+                    .as_str()
+                    .is_some_and(|n| n.eq_ignore_ascii_case(provider_id))
+        })?["loginMethods"]
+        .as_array()?
+        .first()?["type"]
+        .as_str()
+        .map(str::to_owned)
+}
+
+fn parse_reply_args(trimmed: &str) -> (Option<u64>, &str) {
+    let (first, rest) = trimmed
+        .split_once(char::is_whitespace)
+        .map_or((trimmed, ""), |(a, b)| (a, b.trim()));
+    let digits = first.strip_prefix('#').unwrap_or(first);
+    if !digits.is_empty()
+        && digits.bytes().all(|b| b.is_ascii_digit())
+        && let Ok(id) = digits.parse::<u64>()
+        && id >= 1
+    {
+        return (Some(id), rest);
+    }
+    (None, trimmed)
+}
+
+fn resolve_move_destination(
+    view: &View,
+    session_id: &str,
+    target_env: &str,
+) -> (Option<String>, String) {
+    let (local_label, projects, memberships) = view.known_projects();
+    if let Some(project_name) = memberships.get(session_id)
+        && let Some(project) = projects
+            .iter()
+            .find(|p| p["name"].as_str() == Some(project_name.as_str()))
+        && let Some(places) = project["places"].as_array()
+    {
+        let target_place = places.iter().find(|place| {
+            let env = place["env"].as_str();
+            if target_env.is_empty() || target_env == "local" || target_env == local_label {
+                env.is_none()
+            } else {
+                env == Some(target_env)
+            }
+        });
+        if let Some(place) = target_place
+            && let Some(path) = place["path"].as_str()
+        {
+            return (place["env"].as_str().map(str::to_owned), path.to_owned());
+        }
+    }
+    let env_opt = if target_env.is_empty() || target_env == "local" {
+        None
+    } else {
+        Some(target_env.to_owned())
+    };
+    (env_opt, view.active_cwd())
 }

@@ -385,7 +385,7 @@ impl Plugins {
         &self,
         overrides: &pi_rs_p2_tui::KeybindingsConfig,
     ) -> Vec<(String, String, When)> {
-        let builtins = pi_rs_p2_tui::builtin_keybindings(Default::default());
+        let builtins = pi_rs_p2_tui::builtin_keybindings(super::wsl::current_key_platform());
         let reserved = pi_rs_p2_tui::resolve_privileged_keys(&builtins, overrides);
         let mut entries: Vec<_> = self.commands.iter().collect();
         entries.sort_by_key(|(id, (_, command))| {

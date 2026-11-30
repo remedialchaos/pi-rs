@@ -188,7 +188,7 @@ pub mod server {
 
 pub mod worker {
     pub use crate::hosts::worker::{
-        WorkerInit, WorkerProcess, WorkerRegistries, durable, worker_of,
+        WorkerInit, WorkerProcess, WorkerRegistries, durable, pending_work, worker_of,
     };
     pub use crate::runtime::session_worker::*;
     pub use pi_rs_chord::node::workers::{Control, WorkerOptions, WorkerSession};

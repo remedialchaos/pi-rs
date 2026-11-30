@@ -86,6 +86,8 @@ enum CallKind {
     Dynamic { contract: String, method: String },
 }
 
+use super::actions::{MAX_ATTACHMENTS, UploadedAttachment};
+
 #[derive(Default)]
 struct ModelsMembers {
     hold: Option<u64>,
@@ -96,6 +98,7 @@ struct ModelsMembers {
     scoped_index: Option<u64>,
     set_default_method: Option<u64>,
     set_enabled_method: Option<u64>,
+    pending_set_enabled: Option<Vec<String>>,
     models_member: Member,
     default_member: Member,
     errors_member: Member,
@@ -116,7 +119,22 @@ struct TreeMembers {
     tree_method: Option<u64>,
     navigate_method: Option<u64>,
     select_method: Option<u64>,
+    rename_method: Option<u64>,
     pending_fetch: bool,
+    pending_rename: Option<(u64, Option<String>)>,
+}
+
+struct PendingSend {
+    call: u64,
+    text: String,
+    identity: Option<String>,
+    attachments: Vec<UploadedAttachment>,
+    reply_to: Option<(u64, String)>,
+}
+
+struct QueuedSubmit {
+    text: String,
+    explicit_reply_to: Option<u64>,
 }
 
 #[derive(Default)]
@@ -174,10 +192,12 @@ pub(super) struct View {
     live_shell_index: Option<u64>,
     next_call: u64,
     pending_calls: HashMap<u64, CallKind>,
-    pending_send: Option<(u64, String)>,
+    pending_send: Option<PendingSend>,
     pending_switch_session: Option<String>,
     queued_create: Option<Option<String>>,
-    queued_submit: Option<String>,
+    queued_submit: Option<QueuedSubmit>,
+    pub(super) attachments: HashMap<String, Vec<UploadedAttachment>>,
+    pub(super) reply_to: Option<(u64, String)>,
     pub(super) accepted: Option<String>,
     pub(super) restored_draft: Option<String>,
     pub(super) flash_notice: Option<String>,
@@ -269,6 +289,8 @@ impl View {
             pending_switch_session: None,
             queued_create: None,
             queued_submit: None,
+            attachments: HashMap::new(),
+            reply_to: None,
             accepted: None,
             restored_draft: None,
             flash_notice: None,
@@ -588,6 +610,23 @@ impl View {
         Ok(())
     }
 
+    pub(super) fn set_enabled_models(&mut self, patterns: Vec<String>) -> Result<()> {
+        self.request_models()?;
+        if let (Some(hold), Some(method)) =
+            (self.models_state.hold, self.models_state.set_enabled_method)
+        {
+            self.call_method(
+                hold,
+                method,
+                json!({ "patterns": patterns }),
+                CallKind::ModelsOp("setEnabledModels".into()),
+            )?;
+        } else {
+            self.models_state.pending_set_enabled = Some(patterns);
+        }
+        Ok(())
+    }
+
     pub(super) fn navigate_tree(&mut self, entry: u64) -> Result<()> {
         let hold = self
             .tree_state
@@ -604,6 +643,213 @@ impl View {
             CallKind::TreeOp("navigate".into()),
         )?;
         Ok(())
+    }
+
+    pub(super) fn rename_tree(&mut self, conversation: u64, label: Option<&str>) -> Result<()> {
+        let normalized = label
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        if let (Some(hold), Some(method)) = (self.tree_state.hold, self.tree_state.rename_method) {
+            self.call_method(
+                hold,
+                method,
+                json!({ "conversation": conversation, "label": normalized }),
+                CallKind::TreeOp("rename".into()),
+            )?;
+            Ok(())
+        } else {
+            self.tree_state.pending_rename = Some((conversation, normalized));
+            self.request_tree()
+        }
+    }
+
+    pub(super) fn identity_key(&self) -> Option<String> {
+        self.selected
+            .as_ref()
+            .map(|(session, conv)| format!("{session}#{conv}"))
+    }
+
+    pub(super) fn current_attachments(&self) -> &[UploadedAttachment] {
+        self.identity_key()
+            .and_then(|key| self.attachments.get(&key).map(Vec::as_slice))
+            .unwrap_or(&[])
+    }
+
+    pub(super) fn add_attachment(
+        &mut self,
+        file: UploadedAttachment,
+    ) -> std::result::Result<(), String> {
+        let Some(key) = self.identity_key() else {
+            return Err("Open a session to attach files".into());
+        };
+        let list = self.attachments.entry(key).or_default();
+        if list.len() >= MAX_ATTACHMENTS {
+            return Err(format!("Maximum {MAX_ATTACHMENTS} attachments per message"));
+        }
+        if list.iter().any(|existing| existing.id == file.id) {
+            return Err(format!("Already attached: {}", file.name));
+        }
+        list.push(file);
+        Ok(())
+    }
+
+    pub(super) fn detach_attachments(
+        &mut self,
+        selector: &str,
+    ) -> std::result::Result<String, String> {
+        let Some(key) = self.identity_key() else {
+            return Err("No active session".into());
+        };
+        let Some(list) = self.attachments.get_mut(&key) else {
+            return Err("No pending attachments".into());
+        };
+        if list.is_empty() {
+            return Err("No pending attachments".into());
+        }
+        let query = selector.trim();
+        if query.is_empty() {
+            let count = list.len();
+            list.clear();
+            return Ok(format!(
+                "Removed {count} attachment{}",
+                if count == 1 { "" } else { "s" }
+            ));
+        }
+        if let Ok(one_based) = query.parse::<usize>()
+            && (1..=list.len()).contains(&one_based)
+        {
+            let removed = list.remove(one_based - 1);
+            return Ok(format!("Removed attachment: {}", removed.name));
+        }
+        if let Some(pos) = list.iter().position(|item| item.name == query) {
+            let removed = list.remove(pos);
+            return Ok(format!("Removed attachment: {}", removed.name));
+        }
+        let lower = query.to_ascii_lowercase();
+        if let Some(pos) = list
+            .iter()
+            .position(|item| item.name.to_ascii_lowercase() == lower)
+        {
+            let removed = list.remove(pos);
+            return Ok(format!("Removed attachment: {}", removed.name));
+        }
+        let matches: Vec<usize> = list
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, item)| {
+                item.name
+                    .to_ascii_lowercase()
+                    .contains(&lower)
+                    .then_some(idx)
+            })
+            .collect();
+        if matches.len() == 1 {
+            let removed = list.remove(matches[0]);
+            return Ok(format!("Removed attachment: {}", removed.name));
+        }
+        Err(format!("No matching attachment: {query}"))
+    }
+
+    pub(super) fn request_completion_sources(&mut self) {
+        let _ = self.ensure_hold("p2.envs", json!({}), "server", json!({}));
+        let _ = self.ensure_hold("p2.projects", json!({}), "server", json!({}));
+    }
+
+    pub(super) fn known_envs(&self) -> Vec<String> {
+        let mut names = Vec::new();
+        for env in self
+            .dynamic_state("p2.envs", "envs")
+            .and_then(|v| v.as_array())
+            .into_iter()
+            .flatten()
+        {
+            if let Some(name) = env["name"].as_str().filter(|s| !s.is_empty())
+                && !names.iter().any(|existing| existing == name)
+            {
+                names.push(name.to_owned());
+            }
+        }
+        for row in &self.raw_catalog {
+            if let Some(name) = row["env"].as_str().filter(|s| !s.is_empty())
+                && !names.iter().any(|existing| existing == name)
+            {
+                names.push(name.to_owned());
+            }
+        }
+        names
+    }
+
+    pub(super) fn known_projects(&self) -> (String, Vec<Value>, HashMap<String, String>) {
+        let local_label = self
+            .dynamic_state("p2.projects", "local")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("local")
+            .to_owned();
+        let projects = self
+            .dynamic_state("p2.projects", "projects")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let memberships = self
+            .dynamic_state("p2.projects", "sessions")
+            .and_then(|v| v.as_object())
+            .map(|obj| {
+                obj.iter()
+                    .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned())))
+                    .collect()
+            })
+            .unwrap_or_default();
+        (local_label, projects, memberships)
+    }
+
+    pub(super) fn reply_targets(&self) -> Vec<(u64, String, String)> {
+        let mut out = Vec::new();
+        let Some(v) = self
+            .transcript
+            .value
+            .as_ref()
+            .and_then(|v| v.to_serde().ok())
+        else {
+            return out;
+        };
+        for (idx, entry) in v["entries"].as_array().into_iter().flatten().enumerate() {
+            let entry_id = entry["id"].as_u64().unwrap_or(idx as u64 + 1);
+            let kind = entry["kind"].as_str().unwrap_or_default();
+            if let Some(text) = entry["data"]["text"].as_str() {
+                let cleaned = clean(text);
+                if !cleaned.is_empty() {
+                    let author = entry["data"]["author"]["name"]
+                        .as_str()
+                        .or_else(|| entry["data"]["peer"]["title"].as_str())
+                        .unwrap_or("You")
+                        .to_owned();
+                    out.push((entry_id, author, cleaned));
+                    continue;
+                }
+            }
+            if matches!(kind, "chat.message" | "chat.mention") {
+                continue;
+            }
+            for m in entry["model"].as_array().into_iter().flatten() {
+                let role = m["role"].as_str().unwrap_or_default();
+                if role == "user" {
+                    let text = tool_result_text(m);
+                    if !text.is_empty() {
+                        out.push((entry_id, "You".to_owned(), text));
+                    }
+                } else if role == "assistant" {
+                    let text = tool_result_text(m);
+                    if !text.is_empty() {
+                        out.push((entry_id, "Pi".to_owned(), text));
+                    }
+                }
+            }
+        }
+        out.reverse();
+        out.truncate(50);
+        out
     }
 
     pub(super) fn ensure_hold(
@@ -723,7 +969,7 @@ impl View {
         };
         self.tree_error = None;
         if let (Some(hold), Some(method)) = (self.tree_state.hold, self.tree_state.tree_method) {
-            self.call_method(hold, method, json!({}), CallKind::TreeFetch)?;
+            self.call_method(hold, method, Value::Null, CallKind::TreeFetch)?;
         } else {
             self.tree_state.pending_fetch = true;
             if self.tree_state.hold.is_none() {
@@ -767,17 +1013,69 @@ impl View {
     }
 
     pub(super) fn submit(&mut self, text: &str) -> Result<()> {
-        if self.pending_send.is_some() || text.trim().is_empty() {
+        self.submit_with_reply(text, None)
+    }
+
+    pub(super) fn submit_with_reply(
+        &mut self,
+        text: &str,
+        explicit_reply_to: Option<u64>,
+    ) -> Result<()> {
+        if self.pending_send.is_some() {
+            return Ok(());
+        }
+        let identity = self.identity_key();
+        let has_attachments = identity
+            .as_deref()
+            .and_then(|k| self.attachments.get(k))
+            .is_some_and(|list| !list.is_empty());
+        if text.trim().is_empty() && !has_attachments {
             return Ok(());
         }
         let Some(method) = self.send_method else {
-            self.queued_submit = Some(text.to_owned());
+            self.queued_submit = Some(QueuedSubmit {
+                text: text.to_owned(),
+                explicit_reply_to,
+            });
             return Ok(());
         };
-        let request =
-            json!({"text":text,"requestId":uuid::Uuid::new_v4().to_string(),"whenBusy":"steer"});
-        let call = self.call_method(self.chat, method, request, CallKind::ChatSend)?;
-        self.pending_send = Some((call, text.to_owned()));
+        let staged = identity
+            .as_deref()
+            .and_then(|k| self.attachments.remove(k))
+            .unwrap_or_default();
+        let saved_reply = self.reply_to.take();
+        let reply_id = explicit_reply_to.or_else(|| saved_reply.as_ref().map(|(id, _)| *id));
+        let mut request = json!({
+            "text": text,
+            "requestId": uuid::Uuid::new_v4().to_string(),
+            "whenBusy": "steer",
+        });
+        if !staged.is_empty() {
+            let ids: Vec<&str> = staged.iter().map(|a| a.id.as_str()).collect();
+            request["attachments"] = json!(ids);
+        }
+        if let Some(reply_id) = reply_id {
+            request["replyTo"] = json!(reply_id);
+        }
+        let call = match self.call_method(self.chat, method, request, CallKind::ChatSend) {
+            Ok(call) => call,
+            Err(err) => {
+                if let Some(key) = identity
+                    && !staged.is_empty()
+                {
+                    self.attachments.insert(key, staged);
+                }
+                self.reply_to = saved_reply;
+                return Err(err);
+            }
+        };
+        self.pending_send = Some(PendingSend {
+            call,
+            text: text.to_owned(),
+            identity,
+            attachments: staged,
+            reply_to: saved_reply,
+        });
         Ok(())
     }
 
@@ -832,8 +1130,8 @@ impl View {
                             .iter()
                             .position(|n| n == "liveShell")
                             .map(|i| i as u64);
-                        if let Some(text) = self.queued_submit.take() {
-                            self.submit(&text)?;
+                        if let Some(queued) = self.queued_submit.take() {
+                            self.submit_with_reply(&queued.text, queued.explicit_reply_to)?;
                         }
                     } else if e.hold == 1 {
                         let names = wire_member_names(&self.sessions, &e.granted);
@@ -898,6 +1196,16 @@ impl View {
                             .position(|n| n == "setEnabledModels")
                             .map(|i| i as u64);
                         self.models_ready = true;
+                        if let Some(patterns) = self.models_state.pending_set_enabled.take()
+                            && let Some(method) = self.models_state.set_enabled_method
+                        {
+                            self.call_method(
+                                e.hold,
+                                method,
+                                json!({ "patterns": patterns }),
+                                CallKind::ModelsOp("setEnabledModels".into()),
+                            )?;
+                        }
                     } else if Some(e.hold) == self.status_state.hold {
                         let names = wire_member_names(&self.status_contract, &e.granted);
                         self.status_state.statuses_index = names
@@ -922,10 +1230,25 @@ impl View {
                             .iter()
                             .position(|n| n == "select")
                             .map(|i| i as u64);
+                        self.tree_state.rename_method = names
+                            .methods
+                            .iter()
+                            .position(|n| n == "rename")
+                            .map(|i| i as u64);
                         if std::mem::take(&mut self.tree_state.pending_fetch)
                             && let Some(method) = self.tree_state.tree_method
                         {
-                            self.call_method(e.hold, method, json!({}), CallKind::TreeFetch)?;
+                            self.call_method(e.hold, method, Value::Null, CallKind::TreeFetch)?;
+                        }
+                        if let Some((conversation, label)) = self.tree_state.pending_rename.take()
+                            && let Some(method) = self.tree_state.rename_method
+                        {
+                            self.call_method(
+                                e.hold,
+                                method,
+                                json!({ "conversation": conversation, "label": label }),
+                                CallKind::TreeOp("rename".into()),
+                            )?;
                         }
                     } else if Some(e.hold) == self.costs_state.hold {
                         let names = wire_member_names(&self.costs_contract, &e.granted);
@@ -997,9 +1320,10 @@ impl View {
                             if self
                                 .pending_send
                                 .as_ref()
-                                .is_some_and(|(id, _)| *id == call)
+                                .is_some_and(|pending| pending.call == call)
                             {
-                                self.accepted = self.pending_send.take().map(|(_, text)| text);
+                                self.accepted =
+                                    self.pending_send.take().map(|pending| pending.text);
                             }
                         }
                         CallKind::ChatStop => {
@@ -1035,11 +1359,19 @@ impl View {
                         CallKind::SessionOp(op) => {
                             self.flash_notice = Some(format!("Session {op} completed"));
                         }
-                        CallKind::TreeOp(_) => {
+                        CallKind::TreeOp(op) => {
+                            if op == "rename" {
+                                self.flash_notice = Some("Tree branch renamed".into());
+                            }
                             let _ = self.request_tree();
                         }
                         CallKind::ModelsOp(op) => {
-                            self.flash_notice = Some(format!("Models {op} updated"));
+                            let msg = if op == "setEnabledModels" {
+                                "Scoped models saved".to_owned()
+                            } else {
+                                format!("Models {op} updated")
+                            };
+                            self.flash_notice = Some(msg);
                         }
                         CallKind::TreeFetch => {
                             if let Some(tree) = parsed {
@@ -1096,10 +1428,23 @@ impl View {
                             if self
                                 .pending_send
                                 .as_ref()
-                                .is_some_and(|(id, _)| *id == call)
+                                .is_some_and(|pending| pending.call == call)
+                                && let Some(pending) = self.pending_send.take()
                             {
-                                self.pending_send = None;
+                                if let Some(key) = pending.identity
+                                    && !pending.attachments.is_empty()
+                                {
+                                    let existing =
+                                        self.attachments.remove(&key).unwrap_or_default();
+                                    let mut restored = pending.attachments;
+                                    restored.extend(existing);
+                                    self.attachments.insert(key, restored);
+                                }
+                                if self.reply_to.is_none() {
+                                    self.reply_to = pending.reply_to;
+                                }
                             }
+                            self.flash_notice = Some(format!("Send failed: {message}"));
                             self.text.push_str("\nSend failed");
                         }
                         CallKind::ChatStop | CallKind::SessionOp(_) | CallKind::ModelsOp(_) => {
@@ -1111,6 +1456,7 @@ impl View {
                             self.flash_notice = Some(message);
                         }
                         CallKind::TreeFetch | CallKind::TreeOp(_) => {
+                            self.flash_notice = Some(message.clone());
                             self.tree_error = Some(message);
                         }
                         CallKind::CostsFetch => {
@@ -1168,6 +1514,10 @@ impl View {
             {
                 self.tree_state.hold = None;
                 self.tree_state.tree_method = None;
+                self.tree_state.navigate_method = None;
+                self.tree_state.select_method = None;
+                self.tree_state.rename_method = None;
+                self.tree_state.pending_rename = None;
                 self.tree_error = Some("Tree service unavailable".into());
                 true
             }
@@ -1342,9 +1692,12 @@ impl View {
             self.tree_state.tree_method = None;
             self.tree_state.navigate_method = None;
             self.tree_state.select_method = None;
+            self.tree_state.rename_method = None;
             self.tree_state.pending_fetch = false;
+            self.tree_state.pending_rename = None;
             self.tree_data = None;
             self.tree_error = None;
+            self.reply_to = None;
             self.costs_state.costs_method = None;
             self.costs_state.pending_fetch = false;
             self.costs_data = None;

@@ -569,6 +569,28 @@ impl HarnessParts {
     }
 }
 
+/// How much work keeps the session where it is (the relocation fence and the main agent's
+/// deferred move): its tasks, and the submissions they will place. A queued input of a
+/// conversation with no task places nothing by itself: a Stop or a failed run kept it for that
+/// conversation's next input (another agent's message to a stopped or archived subagent), so it
+/// waits there and moves with the session.
+pub fn pending_work(inspection: &pi_rs_durable::HarnessInspection) -> usize {
+    let working: std::collections::HashSet<_> = inspection
+        .tasks
+        .iter()
+        .map(|task| task.record.conversation_id)
+        .collect();
+    let placing = inspection
+        .submissions
+        .iter()
+        .filter(|submission| {
+            submission.status != pi_rs_durable::SubmissionStatus::Queued
+                || working.contains(&submission.conversation_id)
+        })
+        .count();
+    inspection.tasks.len() + placing
+}
+
 pub(super) struct BoundaryBackend(pub std::sync::Weak<WorkerProcess>);
 
 impl WorkerBoundaryBackend for BoundaryBackend {
@@ -583,7 +605,7 @@ impl WorkerBoundaryBackend for BoundaryBackend {
                 .await
                 .map_err(durable_error)?;
             Ok(WorkerInspection {
-                tasks: (inspection.tasks.len() + inspection.submissions.len()) as u64,
+                tasks: pending_work(&inspection) as u64,
                 busy: inspection
                     .tasks
                     .into_iter()

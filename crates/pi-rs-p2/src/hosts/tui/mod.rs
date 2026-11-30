@@ -6,16 +6,19 @@ mod facets;
 mod grants;
 pub mod plugins;
 mod preferences;
+pub use preferences::{LauncherCapabilities, launcher_capabilities};
 #[cfg(test)]
 mod pty;
 mod radius;
 mod terminal_colors;
 mod view;
 mod when;
+pub mod wsl;
 
 use crate::runtime::local_owner::*;
 use facets::{
-    ActionQueue, PanelAction, PanelRenderCtx, make_diff_overlay, make_fork_overlay,
+    ActionQueue, LocationCompletionState, PanelAction, PanelRenderCtx, SharedCompletionState,
+    extract_login_prompt, make_diff_overlay, make_fork_overlay, make_login_prompt_overlay,
     make_tree_overlay, push_action,
 };
 use pi_rs_chord::node::http::connect_websocket;
@@ -332,12 +335,11 @@ pub async fn run() -> Result<(), Box<dyn Error>> {
                     opts.theme.clone(),
                     opts.no_themes,
                 );
-                let local_fallback = (local && !guest && radius_bridge.is_none()).then(|| {
-                    env::var_os("P2_DATA_DIR")
-                        .map(PathBuf::from)
-                        .unwrap_or_else(|| home.join(".pi/p2"))
-                        .join("plugins")
-                });
+                let data_dir = env::var_os("P2_DATA_DIR")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| home.join(".pi/p2"));
+                let local_fallback =
+                    (local && !guest && radius_bridge.is_none()).then(|| data_dir.join("plugins"));
                 let remote = plugins::RemoteSource {
                     client: client.clone(),
                     base_url: url.clone(),
@@ -347,11 +349,19 @@ pub async fn run() -> Result<(), Box<dyn Error>> {
                 };
                 let plugins =
                     plugins::Plugins::load_remote_or_local(remote, local_fallback).await?;
+                let http = LauncherHttp {
+                    client: client.clone(),
+                    base_url: url.clone(),
+                    origin: origin.clone(),
+                    cookie: cookie.clone(),
+                    local: local && radius_bridge.is_none(),
+                    data_dir: (local && radius_bridge.is_none()).then_some(data_dir),
+                };
                 mount(
                     view::View::connect(link, preferred.clone())?,
                     prefs,
                     plugins,
-                    origin.clone(),
+                    http,
                     if guest { "guest" } else { "owner" },
                 )
                 .await
@@ -487,9 +497,20 @@ impl Component for TranscriptPane {
     }
 }
 
+struct LauncherHttp {
+    client: Client,
+    base_url: Url,
+    origin: String,
+    cookie: String,
+    local: bool,
+    data_dir: Option<PathBuf>,
+}
+
 struct EditorDock {
     editor: Rc<RefCell<Editor>>,
     theme: ThemeRef,
+    reply_banner: Rc<RefCell<Option<String>>>,
+    attachment_chips: Rc<RefCell<String>>,
     footer_left: Rc<RefCell<String>>,
     footer_right: Rc<RefCell<String>>,
 }
@@ -499,8 +520,23 @@ impl Component for EditorDock {
         let width = width.max(1);
         let theme = self.theme.current();
         let mut lines = Vec::new();
+        if let Some(banner) = self.reply_banner.borrow().as_deref() {
+            lines.push(pi_rs_tui::truncate_to_width(
+                &theme.fg("accent", banner),
+                width,
+                true,
+            ));
+        }
         for line in self.editor.borrow().render(width) {
             lines.push(pi_rs_tui::truncate_to_width(&line, width, true));
+        }
+        let chips = self.attachment_chips.borrow();
+        if !chips.is_empty() {
+            lines.push(pi_rs_tui::truncate_to_width(
+                &theme.fg("accent", &chips),
+                width,
+                true,
+            ));
         }
         let left = theme.fg("dim", &self.footer_left.borrow());
         let right = theme.fg("dim", &self.footer_right.borrow());
@@ -644,20 +680,54 @@ enum LauncherKeyEvent {
     Interrupt,
 }
 
-fn build_slash_commands() -> Vec<SlashCommand> {
+type ArgCompleter = Box<dyn Fn(&str) -> Option<Vec<AutocompleteItem>> + Send + Sync>;
+
+fn build_slash_commands(completion_state: SharedCompletionState) -> Vec<SlashCommand> {
     builtin_panels::BuiltinPanels::all_slash_metadata()
         .into_iter()
-        .map(|(name, desc, hint)| SlashCommand {
-            name: name.to_string(),
-            description: Some(desc.to_string()),
-            argument_hint: hint.map(str::to_string),
-            get_argument_completions: None,
+        .map(|(name, desc, hint)| {
+            let get_argument_completions: Option<ArgCompleter> = match name {
+                "new" => {
+                    let state = completion_state.clone();
+                    Some(Box::new(move |prefix| {
+                        state
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .complete_location(prefix, false)
+                    }))
+                }
+                "cd" => {
+                    let state = completion_state.clone();
+                    Some(Box::new(move |prefix| {
+                        state
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .complete_location(prefix, true)
+                    }))
+                }
+                "move" => {
+                    let state = completion_state.clone();
+                    Some(Box::new(move |prefix| {
+                        state
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .complete_move(prefix)
+                    }))
+                }
+                _ => None,
+            };
+            SlashCommand {
+                name: name.to_string(),
+                description: Some(desc.to_string()),
+                argument_hint: hint.map(str::to_string),
+                get_argument_completions,
+            }
         })
         .collect()
 }
 
 fn build_command_palette_entries(user_keys: &pi_rs_p2_tui::KeybindingsConfig) -> Vec<CommandInfo> {
-    let definitions = pi_rs_p2_tui::builtin_keybindings(Default::default());
+    let definitions = pi_rs_p2_tui::builtin_keybindings(wsl::current_key_platform());
     let mut list: Vec<CommandInfo> = CORE_COMMANDS
         .iter()
         .map(|cmd| {
@@ -742,14 +812,46 @@ fn make_overlay_ctx(theme: &ThemeRef) -> Box<dyn RenderContext> {
     Box::new(PanelRenderCtx(theme.clone()))
 }
 
+fn sync_composer_chrome(
+    view: &view::View,
+    reply_banner: &Rc<RefCell<Option<String>>>,
+    attachment_chips: &Rc<RefCell<String>>,
+) {
+    *reply_banner.borrow_mut() = view.reply_to.as_ref().map(|(entry_id, name)| {
+        format!(
+            "↪ Replying to {} (#{entry_id}) · /reply cancels",
+            pi_rs_p2_tui::line_text(name)
+        )
+    });
+    let chips: Vec<String> = view
+        .current_attachments()
+        .iter()
+        .enumerate()
+        .map(|(idx, file)| {
+            format!(
+                "[#{} {} {}]",
+                idx + 1,
+                pi_rs_p2_tui::line_text(&file.name),
+                actions::format_attachment_size(file.size)
+            )
+        })
+        .collect();
+    *attachment_chips.borrow_mut() = chips.join("  ");
+}
+
 async fn mount(
     mut view_init: view::View,
     mut prefs: preferences::Preferences,
     mut plugins: Option<plugins::Plugins>,
-    origin: String,
+    http: LauncherHttp,
     role: &str,
 ) -> Result<(), Box<dyn Error>> {
+    let origin = http.origin.clone();
     view_init.configure_display(prefs.quiet_tools_enabled(), prefs.output_pad(), None);
+    if role == "owner" {
+        view_init.request_completion_sources();
+        let _ = view_init.request_models();
+    }
     let mode = prefs.theme.color_mode;
     let terminal = prefs.theme.terminal.clone();
     let theme = ThemeRef::new(prefs.theme.clone());
@@ -809,8 +911,14 @@ async fn mount(
     let submit: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
     let posted = submit.clone();
     let cwd_ref = Arc::new(std::sync::Mutex::new(view.borrow().active_cwd()));
+    let completion_state: SharedCompletionState =
+        Arc::new(std::sync::Mutex::new(LocationCompletionState::default()));
+    completion_state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .update_from_view(&view.borrow());
     let slash_provider = Arc::new(CombinedAutocompleteProvider::new(
-        build_slash_commands(),
+        build_slash_commands(completion_state.clone()),
         PathBuf::from("."),
         None,
     ));
@@ -838,11 +946,15 @@ async fn mount(
         *posted.borrow_mut() = Some(text.to_owned());
     })));
     let editor = Rc::new(RefCell::new(editor));
+    let reply_banner: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+    let attachment_chips: Rc<RefCell<String>> = Rc::new(RefCell::new(String::new()));
     let footer_left = Rc::new(RefCell::new(view.borrow().title().to_owned()));
     let footer_right = Rc::new(RefCell::new("p2 tui".to_owned()));
     let field = ComponentRef::new(EditorDock {
         editor: editor.clone(),
         theme: theme.clone(),
+        reply_banner: reply_banner.clone(),
+        attachment_chips: attachment_chips.clone(),
         footer_left: footer_left.clone(),
         footer_right: footer_right.clone(),
     });
@@ -866,7 +978,12 @@ async fn mount(
     let mut prefs_watcher = preferences::PrefsWatcher::from_prefs(&prefs);
     let done = Rc::new(Cell::new(false));
     let grants = Rc::new(RefCell::new(grants::CopyGrant::default()));
-    let mut copy_key = grants::CopyGrant::listener(grants.clone(), &prefs.keys, editor.clone());
+    let mut copy_key = grants::CopyGrant::listener(
+        grants.clone(),
+        &prefs.keys,
+        editor.clone(),
+        prefs.key_platform.clone(),
+    );
     let panel_actions: ActionQueue = Arc::new(std::sync::Mutex::new(VecDeque::new()));
     let mut builtin_panels = builtin_panels::BuiltinPanels::new(panel_actions.clone());
     builtin_panels.set_theme_info(
@@ -1039,6 +1156,7 @@ async fn mount(
     let mut last_ctrl_c: Option<Instant> = None;
     let mut last_escape: Option<Instant> = None;
     let mut last_theme_version = theme.version();
+    let mut last_login_prompt_id: Option<String> = None;
     let mut drafts: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     let mut destination: Option<(String, u64)> = None;
 
@@ -1051,6 +1169,65 @@ async fn mount(
         }
         if let Some(write) = grants.borrow_mut().take() {
             client.screen.base.terminal.write(&write);
+        }
+        let paste_image = grants.borrow_mut().take_image();
+        if let Some(paste_result) = paste_image {
+            match paste_result {
+                Ok(img) => {
+                    let sid = view.borrow().destination().map(|(id, _)| id.clone());
+                    if let Some(session_id) = sid {
+                        let name = format!(
+                            "clipboard-{}.{}",
+                            uuid::Uuid::new_v4().simple(),
+                            img.file_extension()
+                        );
+                        match actions::upload_attachment_http(
+                            &http.client,
+                            &http.base_url,
+                            &http.origin,
+                            &http.cookie,
+                            &session_id,
+                            &name,
+                            img.bytes,
+                        )
+                        .await
+                        {
+                            Ok(uploaded) => {
+                                let label = format!(
+                                    "Attached {} ({})",
+                                    pi_rs_p2_tui::line_text(&uploaded.name),
+                                    actions::format_attachment_size(uploaded.size)
+                                );
+                                let add_res = view.borrow_mut().add_attachment(uploaded);
+                                match add_res {
+                                    Ok(()) => {
+                                        sync_composer_chrome(
+                                            &view.borrow(),
+                                            &reply_banner,
+                                            &attachment_chips,
+                                        );
+                                        client.screen.flash(label, None);
+                                    }
+                                    Err(err) => {
+                                        client.screen.flash(pi_rs_p2_tui::line_text(&err), None);
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                client.screen.flash(pi_rs_p2_tui::line_text(&err), None);
+                            }
+                        }
+                    } else {
+                        client
+                            .screen
+                            .flash("Open a session to attach clipboard images".into(), None);
+                    }
+                }
+                Err(err) => {
+                    client.screen.flash(pi_rs_p2_tui::line_text(&err), None);
+                }
+            }
+            client.screen.base.request_render(false);
         }
         if prefs_watcher.poll_changed() {
             prefs = prefs.reload();
@@ -1467,12 +1644,15 @@ async fn mount(
                                 );
                             }
                             editor.borrow_mut().set_text("");
+                            sync_composer_chrome(&view.borrow(), &reply_banner, &attachment_chips);
                             client.screen.base.request_render(false);
                         } else {
                             let submitted = view.borrow_mut().submit(&raw_text);
+                            sync_composer_chrome(&view.borrow(), &reply_banner, &attachment_chips);
                             if let Err(error) = submitted {
                                 break Err(error.into());
                             }
+                            client.screen.base.request_render(false);
                         }
                     }
                 }
@@ -1480,11 +1660,12 @@ async fn mount(
         }
 
         // Drain interactive panel & overlay actions.
-        while let Some(action) = panel_actions
+        let pending_actions: Vec<PanelAction> = panel_actions
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .pop_front()
-        {
+            .drain(..)
+            .collect();
+        for action in pending_actions {
             match action {
                 PanelAction::CloseOverlay => {
                     close_overlay(&mut client, &mut active_overlay, &overlay_open, &field);
@@ -1502,7 +1683,41 @@ async fn mount(
                 PanelAction::ArchiveSession(id) => {
                     if let Err(e) = view
                         .borrow_mut()
-                        .call_session_op("archive", json!({ "session": id }))
+                        .call_session_op("archive", json!({ "id": id }))
+                    {
+                        client
+                            .screen
+                            .flash(pi_rs_p2_tui::line_text(&e.to_string()), None);
+                    }
+                }
+                PanelAction::RestoreSession(id) => {
+                    if let Err(e) = view
+                        .borrow_mut()
+                        .call_session_op("restore", json!({ "id": id }))
+                    {
+                        client
+                            .screen
+                            .flash(pi_rs_p2_tui::line_text(&e.to_string()), None);
+                    }
+                }
+                PanelAction::PinSession { id, pinned } => {
+                    if let Err(e) = view
+                        .borrow_mut()
+                        .call_session_op("pin", json!({ "id": id, "pinned": pinned }))
+                    {
+                        client
+                            .screen
+                            .flash(pi_rs_p2_tui::line_text(&e.to_string()), None);
+                    } else {
+                        client
+                            .screen
+                            .flash(if pinned { "Pinned" } else { "Unpinned" }.into(), None);
+                    }
+                }
+                PanelAction::RenameSession { id, title } => {
+                    if let Err(e) = view
+                        .borrow_mut()
+                        .call_session_op("rename", json!({ "id": id, "title": title }))
                     {
                         client
                             .screen
@@ -1510,9 +1725,11 @@ async fn mount(
                     }
                 }
                 PanelAction::RelocateSession { session, env, cwd } => {
-                    let mut payload = json!({ "session": session, "cwd": cwd });
+                    let mut payload = json!({ "id": session, "cwd": cwd });
                     if let Some(e) = env.filter(|s| s != "local") {
                         payload["env"] = json!(e);
+                    } else {
+                        payload["env"] = Value::Null;
                     }
                     let _ = view.borrow_mut().call_session_op("relocate", payload);
                 }
@@ -1526,8 +1743,165 @@ async fn mount(
                         "model": { "provider": provider, "modelId": model_id }
                     }));
                 }
+                PanelAction::SetEnabledModels(patterns) => {
+                    let count = patterns.len();
+                    if let Err(e) = view.borrow_mut().set_enabled_models(patterns) {
+                        client
+                            .screen
+                            .flash(pi_rs_p2_tui::line_text(&e.to_string()), None);
+                    } else {
+                        let msg = if count == 0 {
+                            "Model scope cleared".into()
+                        } else {
+                            format!("Scoped models: {count}")
+                        };
+                        client.screen.flash(msg, None);
+                    }
+                }
                 PanelAction::TreeNavigate(entry) => {
-                    let _ = view.borrow_mut().navigate_tree(entry);
+                    if let Err(e) = view.borrow_mut().navigate_tree(entry) {
+                        client
+                            .screen
+                            .flash(pi_rs_p2_tui::line_text(&e.to_string()), None);
+                    }
+                }
+                PanelAction::TreeRename {
+                    conversation,
+                    label,
+                } => {
+                    if let Err(e) = view.borrow_mut().rename_tree(conversation, Some(&label)) {
+                        client
+                            .screen
+                            .flash(pi_rs_p2_tui::line_text(&e.to_string()), None);
+                    }
+                }
+                PanelAction::AttachLocalFile(raw_path) => {
+                    let (sid, active_cwd) = {
+                        let v = view.borrow();
+                        (v.destination().map(|(s, _)| s.clone()), v.active_cwd())
+                    };
+                    let Some(session_id) = sid else {
+                        client
+                            .screen
+                            .flash("Open a session to attach files".into(), None);
+                        continue;
+                    };
+                    let base = (!active_cwd.is_empty()).then(|| PathBuf::from(&active_cwd));
+                    match actions::read_local_attachment(&raw_path, base.as_deref()) {
+                        Ok(local_file) => {
+                            match actions::upload_attachment_http(
+                                &http.client,
+                                &http.base_url,
+                                &http.origin,
+                                &http.cookie,
+                                &session_id,
+                                &local_file.name,
+                                local_file.bytes,
+                            )
+                            .await
+                            {
+                                Ok(uploaded) => {
+                                    let kind = if local_file.is_image { "image" } else { "file" };
+                                    let notice = format!(
+                                        "Attached {kind} {} ({})",
+                                        pi_rs_p2_tui::line_text(&uploaded.name),
+                                        actions::format_attachment_size(uploaded.size)
+                                    );
+                                    let add_res = view.borrow_mut().add_attachment(uploaded);
+                                    match add_res {
+                                        Ok(()) => {
+                                            sync_composer_chrome(
+                                                &view.borrow(),
+                                                &reply_banner,
+                                                &attachment_chips,
+                                            );
+                                            client.screen.flash(notice, None);
+                                        }
+                                        Err(err) => {
+                                            client
+                                                .screen
+                                                .flash(pi_rs_p2_tui::line_text(&err), None);
+                                        }
+                                    }
+                                }
+                                Err(err) => {
+                                    client.screen.flash(pi_rs_p2_tui::line_text(&err), None);
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            client.screen.flash(pi_rs_p2_tui::line_text(&err), None);
+                        }
+                    }
+                    client.screen.base.request_render(false);
+                }
+                PanelAction::SetReplyTo { entry_id, name } => {
+                    view.borrow_mut().reply_to = Some((entry_id, name.clone()));
+                    sync_composer_chrome(&view.borrow(), &reply_banner, &attachment_chips);
+                    client.screen.flash(
+                        pi_rs_p2_tui::line_text(&format!("Replying to {name} (#{entry_id})")),
+                        None,
+                    );
+                    client.screen.base.request_render(false);
+                }
+                PanelAction::OpenLoginPrompt => {
+                    let prompt_ov =
+                        make_login_prompt_overlay(&view.borrow(), &theme, &panel_actions);
+                    if let Some(ov) = prompt_ov {
+                        open_overlay(
+                            &mut client,
+                            &mut active_overlay,
+                            &overlay_open,
+                            ComponentRef::new(ov),
+                            80,
+                        );
+                    } else {
+                        client.screen.flash("No active login prompt".into(), None);
+                    }
+                }
+                PanelAction::SubmitLoginAnswer {
+                    attempt_id,
+                    prompt_id,
+                    value,
+                    secret,
+                } => {
+                    let res = view.borrow_mut().call_dynamic(
+                        "p2.provider-login",
+                        "answer",
+                        json!({
+                            "attemptId": attempt_id,
+                            "promptId": prompt_id,
+                            "value": value,
+                        }),
+                    );
+                    if let Err(err) = res {
+                        let mut msg = err.to_string();
+                        if secret && !value.is_empty() {
+                            msg = msg.replace(&value, "•••");
+                        }
+                        client.screen.flash(pi_rs_p2_tui::line_text(&msg), None);
+                    } else {
+                        client
+                            .screen
+                            .flash("Submitted login response…".into(), None);
+                    }
+                }
+                PanelAction::DevRestart => {
+                    match actions::request_dev_restart(
+                        http.local,
+                        http.data_dir.as_deref(),
+                        &http.client,
+                        &http.base_url,
+                        &http.origin,
+                        &http.cookie,
+                    )
+                    .await
+                    {
+                        Ok(msg) | Err(msg) => {
+                            client.screen.flash(pi_rs_p2_tui::line_text(&msg), None);
+                        }
+                    }
+                    client.screen.base.request_render(false);
                 }
                 PanelAction::SwitchTheme(name) => {
                     match prefs.switch_theme(&name, &theme, &mut client) {
@@ -1750,11 +2124,28 @@ async fn mount(
                     editor.borrow_mut().set_text(&restored);
                 }
                 *cwd_ref.lock().unwrap_or_else(|e| e.into_inner()) = v.active_cwd();
+                completion_state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .update_from_view(&v);
+                sync_composer_chrome(&v, &reply_banner, &attachment_chips);
                 if let Some(text) = v.accepted.take()
                     && editor.borrow().text() == text
                 {
                     editor.borrow_mut().set_text("");
                 }
+                let next_login_prompt = extract_login_prompt(&v).map(|spec| spec.prompt_id);
+                let should_open_login_prompt = match (&last_login_prompt_id, &next_login_prompt) {
+                    (prev, Some(next_id)) if prev.as_deref() != Some(next_id.as_str()) => {
+                        last_login_prompt_id = Some(next_id.clone());
+                        !overlay_open.get()
+                    }
+                    (_, None) => {
+                        last_login_prompt_id = None;
+                        false
+                    }
+                    _ => false,
+                };
                 if let Some(frame) = builtin_panels.refresh(&v, &theme) {
                     client.open_side_panel(frame);
                 }
@@ -1771,6 +2162,19 @@ async fn mount(
                         .or_else(|| v.default_model["modelId"].as_str()),
                 ) {
                     *footer_right.borrow_mut() = format!("({prov}) {mid}");
+                }
+                drop(v);
+                if should_open_login_prompt
+                    && let Some(ov) =
+                        make_login_prompt_overlay(&view.borrow(), &theme, &panel_actions)
+                {
+                    open_overlay(
+                        &mut client,
+                        &mut active_overlay,
+                        &overlay_open,
+                        ComponentRef::new(ov),
+                        80,
+                    );
                 }
                 client.screen.base.request_render(false);
             }

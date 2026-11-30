@@ -626,3 +626,147 @@ fn mouse_wheel_up_down_and_live_theme_switch_preserve_layout()
     assert!(client.screen.screen_lines().join("\n").contains("row-29"));
     Ok(())
 }
+
+#[test]
+fn secret_input_with_on_submit_submits_value_and_clears_buffer()
+-> Result<(), Box<dyn std::error::Error>> {
+    use pi_rs_tui::Component;
+    let submitted = Arc::new(Mutex::new(Vec::new()));
+    let log = submitted.clone();
+    let ctx = SelectorContext::new(
+        Box::new(Context(ThemeRef::new(Theme::default()))),
+        Box::new(Keys),
+    );
+    let mut input = SecretInput::new(ctx).with_on_submit(move |val| {
+        if let Ok(mut guard) = log.lock() {
+            guard.push(val);
+        }
+    });
+    input.handle_input("\x1b[200~sk-live-secret-123\x1b[201~");
+    let rendered = pi_rs_tui::strip_terminal_sequences(&input.render(40).join("\n"));
+    assert!(rendered.contains("••••"), "{rendered}");
+    assert!(!rendered.contains("sk-live-secret-123"), "{rendered}");
+    input.handle_input("\r");
+    assert_eq!(input.length(), 0);
+    assert_eq!(
+        *submitted.lock().map_err(|_| "poisoned")?,
+        vec!["sk-live-secret-123".to_string()]
+    );
+    Ok(())
+}
+
+#[test]
+fn scoped_models_selector_toggles_and_emits_patterns_on_save()
+-> Result<(), Box<dyn std::error::Error>> {
+    use pi_rs_p2_tui::components::{ScopedModelsSelectorComponent, SelectorModel};
+    use pi_rs_tui::{Component, keys::matches_key_data};
+
+    struct AppKeys;
+    impl SelectorKeys for AppKeys {
+        fn matches(&self, data: &str, id: &str) -> bool {
+            match id {
+                "app.models.save" => matches_key_data(data, "ctrl+s"),
+                _ => pi_rs_tui::get_keybindings().matches(data, id),
+            }
+        }
+    }
+
+    let saved = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+    let save_log = saved.clone();
+    let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cancel_flag = cancelled.clone();
+    let ctx = SelectorContext::new(
+        Box::new(Context(ThemeRef::new(Theme::default()))),
+        Box::new(AppKeys),
+    );
+    let models = vec![
+        SelectorModel {
+            provider: "anthropic".into(),
+            model_id: "claude-sonnet".into(),
+            name: "Claude Sonnet".into(),
+        },
+        SelectorModel {
+            provider: "openai".into(),
+            model_id: "gpt-4o".into(),
+            name: "GPT-4o".into(),
+        },
+    ];
+    let mut selector = ScopedModelsSelectorComponent::new(
+        ctx,
+        models,
+        vec![("anthropic".into(), "claude-sonnet".into())],
+    )
+    .with_on_save(move |patterns| {
+        if let Ok(mut guard) = save_log.lock() {
+            guard.push(patterns);
+        }
+    })
+    .with_on_cancel(move || {
+        cancel_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+    });
+
+    // Move to second model, toggle it on with space, then save with Ctrl+S.
+    selector.handle_input("\x1b[B");
+    selector.handle_input(" ");
+    selector.handle_input("\x13");
+    assert_eq!(
+        *saved.lock().map_err(|_| "poisoned")?,
+        vec![vec![
+            "anthropic/claude-sonnet".to_string(),
+            "openai/gpt-4o".to_string()
+        ]]
+    );
+    selector.handle_input("\x1b");
+    assert!(cancelled.load(std::sync::atomic::Ordering::SeqCst));
+    Ok(())
+}
+
+#[test]
+fn tree_selector_edit_label_invokes_rename_conversation_and_updates_display()
+-> Result<(), Box<dyn std::error::Error>> {
+    use pi_rs_p2_tui::components::{TreeRole, TreeSelectorComponent, TreeSelectorNode};
+    use pi_rs_tui::{Component, keys::matches_key_data};
+
+    struct TreeKeys;
+    impl SelectorKeys for TreeKeys {
+        fn matches(&self, data: &str, id: &str) -> bool {
+            match id {
+                "app.tree.editLabel" => matches_key_data(data, "shift+l"),
+                _ => pi_rs_tui::get_keybindings().matches(data, id),
+            }
+        }
+    }
+
+    let renamed = Arc::new(Mutex::new(Vec::<(u32, String)>::new()));
+    let rename_log = renamed.clone();
+    let ctx = SelectorContext::new(
+        Box::new(Context(ThemeRef::new(Theme::default()))),
+        Box::new(TreeKeys),
+    );
+    let nodes = vec![TreeSelectorNode {
+        entry: 10,
+        parent: None,
+        conversation: 7,
+        role: TreeRole::User,
+        text: "hello".into(),
+    }];
+    let mut tree = TreeSelectorComponent::new(ctx, nodes, |_| {}, |_| {}, || {}, Some(10))
+        .with_on_rename_conversation(move |conv, label| {
+            if let Ok(mut guard) = rename_log.lock() {
+                guard.push((conv, label));
+            }
+        });
+
+    tree.handle_input("L");
+    for ch in ["d", "e", "b", "u", "g"] {
+        tree.handle_input(ch);
+    }
+    tree.handle_input("\r");
+    assert_eq!(
+        *renamed.lock().map_err(|_| "poisoned")?,
+        vec![(7, "debug".to_string())]
+    );
+    let rendered = pi_rs_tui::strip_terminal_sequences(&tree.render(60).join("\n"));
+    assert!(rendered.contains("[debug]"), "{rendered}");
+    Ok(())
+}

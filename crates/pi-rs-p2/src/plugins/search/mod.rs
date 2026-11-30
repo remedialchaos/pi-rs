@@ -7,6 +7,7 @@ mod db;
 mod query;
 #[cfg(test)]
 mod tests;
+pub(crate) mod worker;
 
 use crate::{
     api::v1::{FacetKind, PluginRegistry, p2_contracts::lookup},
@@ -692,6 +693,7 @@ fn mirror(object: &mut ObjectSelf, index: Held, member: &'static str) -> Result<
 /// Registers the search plugin into `registry`.
 pub fn register(registry: &mut PluginRegistry) -> Result<()> {
     registry.register("search", FacetKind::Server, facet()?)?;
+    registry.register("search", FacetKind::Worker, worker::worker_facet()?)?;
     Ok(())
 }
 

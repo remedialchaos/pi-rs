@@ -62,6 +62,7 @@ pub fn worker_facet() -> Result<Facet> {
                         let worker = worker_close.clone();
                         Box::pin(async move {
                             state.0.abort();
+                            state.1.close();
                             worker.registries.model_source.withdraw();
                             Ok(())
                         })

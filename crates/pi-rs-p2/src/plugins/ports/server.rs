@@ -9,17 +9,22 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+use indexmap::IndexMap;
 use pi_rs_chord::{
     Error, Result,
     contracts::Contract,
     delta::Revision,
     host::{Ctx, Facet, Held, Members, ObjectSelf, ServeOptions, allow, define_facet, deny},
     json::JsonValue,
+    remote::RemotePeer,
     state::{NativeSource, Source},
 };
 use serde_json::{Value, json};
 
-use crate::api::v1::{FacetKind, PluginRegistry, Principal, p2_contracts::lookup};
+use crate::api::v1::{
+    FacetKind, PluginRegistry, Principal, p2_contracts::lookup, server::service_of,
+    worker::worker_of,
+};
 
 use super::{protocol, store::Forwards};
 
@@ -72,9 +77,108 @@ fn report(error: String) {
     eprintln!("p2 ports: the forwards state failed: {error}");
 }
 
-/// Registers the `ports` plugin's server facet.
+/// Registers the `ports` plugin's server and worker facets.
 pub fn register(registry: &mut PluginRegistry) -> Result<()> {
-    registry.register("ports", FacetKind::Server, server_facet()?)
+    registry.register("ports", FacetKind::Server, server_facet()?)?;
+    registry.register("ports", FacetKind::Worker, worker_facet()?)?;
+    Ok(())
+}
+
+/// The `ports` plugin's worker facet (`p2.port-tools`): installs the `ports` tool extension on
+/// session workers and uninstalls it cleanly when the facet object closes.
+pub fn worker_facet() -> Result<Facet> {
+    let tools_contract = Arc::new(Contract::local(
+        "p2.port-tools",
+        1,
+        Vec::new(),
+        IndexMap::new(),
+    )?);
+    let ports_contract = Arc::new(lookup("p2.ports")?);
+    Ok(define_facet(move |host| {
+        let ports_contract = ports_contract.clone();
+        host.serve(
+            tools_contract.clone(),
+            move |_, _, object| {
+                let host_handle = object.host();
+                if let Ok(worker) = worker_of(&host_handle) {
+                    let call_host = host_handle.clone();
+                    let call_worker = Arc::downgrade(&worker);
+                    let call_contract = ports_contract.clone();
+                    let query_server: super::tool::PortsQueryFn =
+                        Arc::new(move |query, context| {
+                            let call_host = call_host.clone();
+                            let call_worker = call_worker.clone();
+                            let call_contract = call_contract.clone();
+                            Box::pin(async move {
+                                let worker = call_worker.upgrade().ok_or(Error::Closed)?;
+                                worker
+                                    .call(async move {
+                                        let call_args = params_of(json!({
+                                            "conversation": 1,
+                                            "query": query,
+                                        }));
+                                        let raw = if let Ok(peer) =
+                                            service_of::<RemotePeer>(&call_host, "p2.server-peer")
+                                        {
+                                            let held =
+                                                peer.hold(call_contract, params(), &context)?;
+                                            let res = match held.wait(&context).await {
+                                                Ok(()) => {
+                                                    held.call("query", call_args, &context).await
+                                                }
+                                                Err(err) => Err(err),
+                                            };
+                                            held.release();
+                                            res?
+                                        } else {
+                                            let held = call_host
+                                                .get(call_contract, params(), &context)
+                                                .await?;
+                                            let res = held.call("query", call_args, &context).await;
+                                            held.release();
+                                            res?
+                                        };
+                                        raw.to_serde()
+                                    })
+                                    .await
+                            })
+                        });
+
+                    let session_worker = Arc::downgrade(&worker);
+                    let own_session: Arc<dyn Fn() -> String + Send + Sync> = Arc::new(move || {
+                        session_worker
+                            .upgrade()
+                            .and_then(|w| w.init.session().ok().map(|s| s.id))
+                            .unwrap_or_default()
+                    });
+
+                    let (extension, access) = super::tool::create_ports_extension(
+                        query_server,
+                        own_session,
+                        Arc::downgrade(&worker),
+                    );
+                    let ext_name = extension.name.clone();
+                    let registries = worker.registries.clone();
+                    registries
+                        .extensions
+                        .install_with_access(extension, &access)?;
+                    let _cleanup = object.open(
+                        |_| Box::pin(async { Ok(()) }),
+                        move |_, _| {
+                            let registries = registries.clone();
+                            let ext_name = ext_name.clone();
+                            Box::pin(async move {
+                                let _ = registries.extensions.uninstall(&ext_name);
+                                Ok(())
+                            })
+                        },
+                    );
+                }
+                Ok(Members::new())
+            },
+            ServeOptions::default(),
+        )
+    }))
 }
 
 /// One revision the store bumps after every change; the facet's state derives follow it.

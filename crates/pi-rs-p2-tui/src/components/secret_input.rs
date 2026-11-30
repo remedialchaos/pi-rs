@@ -24,6 +24,15 @@ impl SecretInput {
         }
     }
 
+    pub fn with_on_submit(mut self, on_submit: impl Fn(String) + Send + Sync + 'static) -> Self {
+        self.on_submit = Box::new(on_submit);
+        self
+    }
+
+    pub fn set_on_submit(&mut self, on_submit: impl Fn(String) + Send + Sync + 'static) {
+        self.on_submit = Box::new(on_submit);
+    }
+
     pub fn length(&self) -> usize {
         self.value.len()
     }

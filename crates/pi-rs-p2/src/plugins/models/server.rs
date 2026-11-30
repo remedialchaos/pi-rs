@@ -131,12 +131,13 @@ pub fn server_facet() -> Result<Facet> {
                             let login_res = Arc::new(crate::plugins::shard_a::LoginResources {
                                 directory: res.directory.clone(),
                                 models: res.models.clone(),
-                                model_store: Arc::new(
-                                    pi_rs_ai::models_store::InMemoryModelsStore::default(),
-                                ),
+                                model_store: res.model_store.clone(),
                                 publish: Arc::new(move || {
                                     let res_pub = res_pub.clone();
-                                    Box::pin(async move { res_pub.reload().await })
+                                    Box::pin(async move {
+                                        res_pub.persist_model_store().await?;
+                                        res_pub.reload().await
+                                    })
                                 }),
                             });
                             install_service(
@@ -185,12 +186,13 @@ pub fn server_facet() -> Result<Facet> {
                                     }
                                 }
                             });
-                            Ok((task.abort_handle(), login_res, saver_slot))
+                            Ok((task.abort_handle(), login_res, saver_slot, res))
                         })
                     },
                     |state, _| {
                         Box::pin(async move {
                             state.0.abort();
+                            state.3.close();
                             Ok(())
                         })
                     },

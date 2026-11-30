@@ -125,6 +125,7 @@ pub(super) fn adapt(
                     Ok(ToolResult {
                         output: Some(result.output),
                         is_error: Some(result.is_error),
+                        diagnostics: (!result.diagnostics.is_empty()).then_some(result.diagnostics),
                         details: Some(serde_json::to_value(result.details)?),
                         ..Default::default()
                     }

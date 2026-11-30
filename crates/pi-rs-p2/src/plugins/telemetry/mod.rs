@@ -642,6 +642,7 @@ pub fn create_telemetry_extension(
 
 pub fn register(registry: &mut PluginRegistry) -> Result<()> {
     let traces_contract = Arc::new(lookup("p2.traces")?);
+    let worker_traces_contract = traces_contract.clone();
     let shares_contract = Arc::new(lookup("p2.shares")?);
     let locks_contract = Arc::new(lookup("p2.session-locks")?);
 
@@ -804,17 +805,25 @@ pub fn register(registry: &mut PluginRegistry) -> Result<()> {
         "telemetry",
         FacetKind::Worker,
         define_facet(move |host| {
+            let traces_contract = worker_traces_contract.clone();
             host.serve(
                 tools_contract.clone(),
                 move |_, _, object| {
                     let host_handle = object.host();
-                    if let Ok(worker) = worker_of(&host_handle)
-                        && let Ok(backend) = service_of::<Arc<dyn TelemetryBackend>>(
-                            &host_handle,
-                            TELEMETRY_STORE_SERVICE,
-                        )
-                    {
-                        let (extension, access) = create_telemetry_extension((*backend).clone());
+                    if let Ok(worker) = worker_of(&host_handle) {
+                        let backend: Arc<dyn TelemetryBackend> =
+                            match service_of::<Arc<dyn TelemetryBackend>>(
+                                &host_handle,
+                                TELEMETRY_STORE_SERVICE,
+                            ) {
+                                Ok(local) => (*local).clone(),
+                                Err(_) => Arc::new(RemoteTelemetryBackend {
+                                    host: host_handle.clone(),
+                                    worker: Arc::downgrade(&worker),
+                                    traces: traces_contract.clone(),
+                                }),
+                            };
+                        let (extension, access) = create_telemetry_extension(backend);
                         let ext_name = extension.name.clone();
                         let registries = worker.registries.clone();
                         registries
@@ -838,4 +847,100 @@ pub fn register(registry: &mut PluginRegistry) -> Result<()> {
             )
         }),
     )
+}
+
+/// Chord-backed `TelemetryBackend` calling the server's remote `p2.traces` contract from a worker
+/// host (e.g. a `--worker` child process where `TELEMETRY_STORE_SERVICE` is absent).
+struct RemoteTelemetryBackend {
+    host: pi_rs_chord::host::Host,
+    worker: std::sync::Weak<crate::api::v1::worker::WorkerProcess>,
+    traces: Arc<Contract>,
+}
+
+impl RemoteTelemetryBackend {
+    fn call_traces(&self, method: &'static str, args: Value) -> SyncFuture<Value> {
+        let host = self.host.clone();
+        let worker = self.worker.clone();
+        let traces = self.traces.clone();
+        Box::pin(async move {
+            let Some(worker) = worker.upgrade() else {
+                return Err(Error::Closed);
+            };
+            let ctx = Context::background();
+            worker
+                .call(async move {
+                    let params = JsonValue::from_serde(json!({}));
+                    let call_args = JsonValue::from_serde(args);
+                    let raw = if let Ok(peer) =
+                        service_of::<pi_rs_chord::remote::RemotePeer>(&host, "p2.server-peer")
+                    {
+                        let held = peer.hold(traces, params, &ctx)?;
+                        let res = match held.wait(&ctx).await {
+                            Ok(()) => held.call(method, call_args, &ctx).await,
+                            Err(err) => Err(err),
+                        };
+                        held.release();
+                        res?
+                    } else {
+                        let held = host.get(traces, params, &ctx).await?;
+                        let res = held.call(method, call_args, &ctx).await;
+                        held.release();
+                        res?
+                    };
+                    raw.to_serde()
+                })
+                .await
+        })
+    }
+}
+
+impl TelemetryBackend for RemoteTelemetryBackend {
+    fn find_traces(&self, query: TraceQuery) -> SyncFuture<Value> {
+        let mut args = Map::new();
+        if let Some(name) = query.name {
+            args.insert("name".into(), Value::String(name));
+        }
+        if !query.attributes.is_empty()
+            && let Ok(attrs) = serde_json::to_value(&query.attributes)
+        {
+            args.insert("attributes".into(), attrs);
+        }
+        if query.errors {
+            args.insert("errors".into(), Value::Bool(true));
+        }
+        if let Some(start_min) = query.start_min {
+            args.insert("startMin".into(), json!(start_min));
+        }
+        if let Some(start_max) = query.start_max {
+            args.insert("startMax".into(), json!(start_max));
+        }
+        if let Some(limit) = query.limit {
+            args.insert("limit".into(), json!(limit));
+        }
+        if let Some(cursor) = query.cursor {
+            args.insert("cursor".into(), Value::String(cursor));
+        }
+        self.call_traces("findTraces", Value::Object(args))
+    }
+
+    fn get_trace(&self, trace_id: String) -> SyncFuture<Value> {
+        self.call_traces("getTrace", json!({ "traceId": trace_id }))
+    }
+
+    fn find_metrics(&self, query: MetricQuery) -> SyncFuture<Value> {
+        let mut args = Map::new();
+        args.insert("name".into(), Value::String(query.name));
+        if let Some(start_min) = query.start_min {
+            args.insert("startMin".into(), json!(start_min));
+        }
+        if let Some(start_max) = query.start_max {
+            args.insert("startMax".into(), json!(start_max));
+        }
+        if !query.attributes.is_empty()
+            && let Ok(attrs) = serde_json::to_value(&query.attributes)
+        {
+            args.insert("attributes".into(), attrs);
+        }
+        self.call_traces("findMetrics", Value::Object(args))
+    }
 }

@@ -127,7 +127,7 @@ fn all_41_browser_contract_specs_match_p2_web_bit_for_bit() -> Result<(), Box<dy
             cursor = &block_start[end + 2..];
         }
     }
-    assert_eq!(specs.len(), 41, "expected 41 ALL_CONTRACTS specs in p2-web");
+    assert_eq!(specs.len(), 43, "expected 43 ALL_CONTRACTS specs in p2-web");
     for (name, version, fp_u64, grantable, flags) in specs {
         let contract = lookup(&name)?;
         assert_eq!(contract.version(), version, "{name} version mismatch");
