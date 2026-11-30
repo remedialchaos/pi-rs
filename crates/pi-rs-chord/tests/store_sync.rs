@@ -285,7 +285,8 @@ async fn filesystem_remote_serializes_concurrent_slot_creations() -> Result<()> 
     use pi_rs_chord::sync::{AsyncRemote, BatchInfo, Body};
 
     struct GatedReader {
-        started: Option<tokio::sync::oneshot::Sender<()>>,
+        started: Option<std::sync::mpsc::Sender<()>>,
+        release: Option<std::sync::mpsc::Receiver<()>>,
         bytes: Vec<u8>,
         done: bool,
     }
@@ -293,7 +294,9 @@ async fn filesystem_remote_serializes_concurrent_slot_creations() -> Result<()> 
         fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
             if let Some(tx) = self.started.take() {
                 let _ = tx.send(());
-                std::thread::sleep(std::time::Duration::from_millis(40));
+            }
+            if let Some(rx) = self.release.take() {
+                let _ = rx.recv();
             }
             if self.done {
                 return Ok(0);
@@ -305,41 +308,54 @@ async fn filesystem_remote_serializes_concurrent_slot_creations() -> Result<()> 
         }
     }
 
+    // 1. Deterministic serialization proof: `GatedReader::read` only runs after `put_batch`
+    //    acquires the per-session lock, so the second writer must block until the first commits.
     let dir = tempfile::tempdir()?;
     let remote = FileSystemSyncRemote::new(dir.path());
-    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
-    let first_fut = AsyncRemote::put_batch(
-        &remote,
-        "session".into(),
-        BatchInfo {
-            after: 0,
-            to: 5,
-            device: "laptop".into(),
-            archive: None,
-            folded: None,
-        },
-        Body::from_reader(GatedReader {
-            started: Some(started_tx),
-            bytes: vec![1, 2, 3],
-            done: false,
-        }),
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let first_remote = remote.clone();
+    let first_handle = std::thread::spawn(move || {
+        first_remote.put_batch(
+            "session",
+            0,
+            5,
+            "laptop",
+            GatedReader {
+                started: Some(started_tx),
+                release: Some(release_rx),
+                bytes: vec![1, 2, 3],
+                done: false,
+            },
+            false,
+        )
+    });
+    started_rx.recv().map_err(|_| pi_rs_chord::Error::Closed)?;
+
+    let (second_done_tx, second_done_rx) = std::sync::mpsc::channel();
+    let second_remote = remote.clone();
+    let second_handle = std::thread::spawn(move || {
+        let res = second_remote.put_batch("session", 0, 7, "desktop", &[4_u8, 5, 6][..], false);
+        let _ = second_done_tx.send(());
+        res
+    });
+    // The second writer must not overtake while the first still holds the per-session lock.
+    assert!(
+        second_done_rx
+            .recv_timeout(std::time::Duration::from_millis(40))
+            .is_err(),
+        "second slot creation completed while first still held the session lock"
     );
-    let first_task = tokio::spawn(first_fut);
-    started_rx.await.map_err(|_| pi_rs_chord::Error::Closed)?;
-    let second = AsyncRemote::put_batch(
-        &remote,
-        "session".into(),
-        BatchInfo {
-            after: 0,
-            to: 7,
-            device: "desktop".into(),
-            archive: None,
-            folded: None,
-        },
-        Body::from_bytes(vec![4, 5, 6]),
-    )
-    .await?;
-    let first = first_task.await.map_err(|_| pi_rs_chord::Error::Closed)??;
+    release_tx
+        .send(())
+        .map_err(|_| pi_rs_chord::Error::Closed)?;
+
+    let first = first_handle
+        .join()
+        .map_err(|_| pi_rs_chord::Error::Closed)??;
+    let second = second_handle
+        .join()
+        .map_err(|_| pi_rs_chord::Error::Closed)??;
     assert_eq!(first, PutBatchResult::Created);
     assert_eq!(
         second,
@@ -354,6 +370,56 @@ async fn filesystem_remote_serializes_concurrent_slot_creations() -> Result<()> 
     assert_eq!(listing.batches[0].after, 0);
     assert_eq!(listing.batches[0].to, 5);
     assert_eq!(listing.batches[0].device, "laptop");
+
+    // 2. Concurrent `AsyncRemote::put_batch` race: regardless of scheduling order, exactly one
+    //    wins with `Created` and the other observes `Exists` referencing the winner.
+    let (a, b) = tokio::join!(
+        AsyncRemote::put_batch(
+            &remote,
+            "async-session".into(),
+            BatchInfo {
+                after: 0,
+                to: 5,
+                device: "laptop".into(),
+                archive: None,
+                folded: None,
+            },
+            Body::from_bytes(vec![1, 2, 3]),
+        ),
+        AsyncRemote::put_batch(
+            &remote,
+            "async-session".into(),
+            BatchInfo {
+                after: 0,
+                to: 7,
+                device: "desktop".into(),
+                archive: None,
+                folded: None,
+            },
+            Body::from_bytes(vec![4, 5, 6]),
+        ),
+    );
+    let (a, b) = (a?, b?);
+    let async_listing = remote.list("async-session")?;
+    assert_eq!(async_listing.batches.len(), 1);
+    let winner = &async_listing.batches[0];
+    assert!(
+        (a == PutBatchResult::Created
+            && b == PutBatchResult::Exists {
+                to: 5,
+                device: "laptop".into(),
+            }
+            && winner.to == 5
+            && winner.device == "laptop")
+            || (b == PutBatchResult::Created
+                && a == PutBatchResult::Exists {
+                    to: 7,
+                    device: "desktop".into(),
+                }
+                && winner.to == 7
+                && winner.device == "desktop"),
+        "unexpected concurrent AsyncRemote::put_batch results: a={a:?}, b={b:?}, winner={winner:?}"
+    );
     Ok(())
 }
 
