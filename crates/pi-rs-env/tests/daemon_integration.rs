@@ -46,7 +46,7 @@ fn hello_reports_the_remote_machine_and_platform_mapping() {
     let connection = connection();
     let info = connection.info().unwrap();
     assert_eq!(info.protocol, 1);
-    assert_eq!(info.version, "1.6.1");
+    assert_eq!(info.version, "1.7.0");
     assert!(!info.os.is_empty() && !info.arch.is_empty() && !info.cwd.is_empty());
     assert!(info.has_feature("listFiles") && info.has_feature("process"));
     assert_eq!(
@@ -318,6 +318,122 @@ fn remote_terminal_reads_writes_resizes_and_exits() {
     )
     .unwrap();
     assert_eq!(terminal.wait().unwrap(), 7);
+}
+
+#[cfg(unix)]
+#[test]
+fn remote_terminal_kills_background_session_jobs_on_close_and_natural_exit()
+-> Result<(), Box<dyn std::error::Error>> {
+    fn wait_for_job_and_pgid(
+        output: &Arc<Mutex<Vec<u8>>>,
+    ) -> Result<(u32, u32), Box<dyn std::error::Error>> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
+            let text = String::from_utf8_lossy(&output.lock().unwrap_or_else(|e| e.into_inner()))
+                .into_owned();
+            if let Some(rest) = text.split("JOB=").nth(1)
+                && let Some(line) = rest.lines().next()
+                && let Some((job_str, pgid_str)) = line.trim().split_once(" PGID=")
+                && let (Ok(job), Ok(pgid)) = (
+                    job_str.trim().parse::<u32>(),
+                    pgid_str.trim().parse::<u32>(),
+                )
+            {
+                return Ok((job, pgid));
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Err("timed out waiting for background job pid".into())
+    }
+
+    fn process_alive(pid: u32) -> bool {
+        std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    }
+
+    fn wait_until_gone(pid: u32) -> bool {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while process_alive(pid) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        !process_alive(pid)
+    }
+
+    let connection = connection();
+    let directory = TempDir::new()?;
+    let cwd = directory.path().to_string_lossy().into_owned();
+
+    // 1. Explicit close kills a background job in its own process group.
+    let output: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+    let writer = Arc::clone(&output);
+    let terminal = open_terminal(
+        Arc::clone(&connection),
+        TerminalOptions {
+            cwd: cwd.clone(),
+            argv: Some(vec![
+                "bash".to_string(),
+                "-c".to_string(),
+                "set -m; sleep 60 </dev/null >/dev/null 2>&1 & job=$!; pgid=$(ps -o pgid= -p $job | tr -d ' '); printf 'JOB=%s PGID=%s\\n' \"$job\" \"$pgid\"; sleep 60"
+                    .to_string(),
+            ]),
+            env: None,
+            inherit_env: Some(true),
+            cols: 80,
+            rows: 24,
+            on_data: Arc::new(move |bytes| {
+                writer
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .extend_from_slice(bytes);
+            }),
+        },
+    )?;
+    let (job, pgid) = wait_for_job_and_pgid(&output)?;
+    assert_ne!(pgid, terminal.pid, "the job has a group of its own");
+    assert!(process_alive(job), "the background job is running");
+    terminal.close();
+    assert_eq!(terminal.wait().unwrap_err().code, "aborted");
+    assert!(
+        wait_until_gone(job),
+        "closing the terminal must kill background jobs in its session"
+    );
+
+    // 2. Natural shell exit kills a background job in its own process group before reap.
+    let output: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+    let writer = Arc::clone(&output);
+    let terminal = open_terminal(
+        Arc::clone(&connection),
+        TerminalOptions {
+            cwd,
+            argv: Some(vec![
+                "bash".to_string(),
+                "-c".to_string(),
+                "set -m; sleep 60 </dev/null >/dev/null 2>&1 & job=$!; pgid=$(ps -o pgid= -p $job | tr -d ' '); printf 'JOB=%s PGID=%s\\n' \"$job\" \"$pgid\""
+                    .to_string(),
+            ]),
+            env: None,
+            inherit_env: Some(true),
+            cols: 80,
+            rows: 24,
+            on_data: Arc::new(move |bytes| {
+                writer
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .extend_from_slice(bytes);
+            }),
+        },
+    )?;
+    let (job, pgid) = wait_for_job_and_pgid(&output)?;
+    assert_ne!(pgid, terminal.pid, "the job has a group of its own");
+    assert_eq!(terminal.wait()?, 0);
+    assert!(
+        wait_until_gone(job),
+        "natural shell exit must kill background jobs in its session"
+    );
+    Ok(())
 }
 
 #[cfg(unix)]

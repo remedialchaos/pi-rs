@@ -9,12 +9,12 @@ use crate::daemon::sys;
 use crate::daemon::util::lock;
 use crate::daemon::window::{Pending, Window};
 use serde_json::{Map, Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -24,8 +24,53 @@ const EXIT_STDIO_GRACE: Duration = Duration::from_millis(100);
 /// How often a delivery waiting for the link to drain looks again.
 const UNSENT_POLL: Duration = Duration::from_millis(20);
 
-/// Commands this daemon started and has not reaped; killed when the connection ends.
-pub type Groups = Arc<Mutex<HashSet<u32>>>;
+/// Commands this daemon started and has not reaped, by pid, each with the token of its registration (a pid names
+/// another process once reaped, which another command may register): killed when the connection ends.
+pub type Groups = Arc<Mutex<HashMap<u32, u64>>>;
+
+/// The next registration's token.
+static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
+
+/// One command's registration in `Groups`: only it removes or signals that entry, never a later command's with the
+/// same pid.
+#[derive(Clone, Copy)]
+pub struct Registered {
+    pub pid: u32,
+    token: u64,
+}
+
+/// Registers the command `pid` just started in `groups`.
+pub fn register(groups: &Groups, pid: u32) -> Registered {
+    let token = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
+    lock(groups).insert(pid, token);
+    Registered { pid, token }
+}
+
+impl Registered {
+    /// Removes this registration, if it still stands (a later command with the same pid keeps its own).
+    pub fn forget(&self, groups: &Groups) {
+        let mut groups = lock(groups);
+        if groups.get(&self.pid) == Some(&self.token) {
+            groups.remove(&self.pid);
+        }
+    }
+
+    /// Kills the command's group while this registration stands: the waiter forgets it under the same lock before it
+    /// reaps the command, so the pid names no other process here.
+    pub fn kill(&self, groups: &Groups) {
+        self.kill_with(groups, kill_group);
+    }
+
+    /// `kill` with the signal `signal` sends to the pid: whether this registration stood (and `signal` was called).
+    fn kill_with(&self, groups: &Groups, signal: impl FnOnce(u32)) -> bool {
+        let groups = lock(groups);
+        let stands = groups.get(&self.pid) == Some(&self.token);
+        if stands {
+            signal(self.pid);
+        }
+        stands
+    }
+}
 
 pub enum Message {
     Data(usize, Vec<u8>),
@@ -216,11 +261,12 @@ pub fn spawn(
     Ok(child)
 }
 
-/// A `process` program's group, killed once the program exits, and the daemon's groups, which forget the program
-/// before it is reaped.
+/// A `process` or `pty` program's group, killed once the program exits, and its registration in the daemon's groups,
+/// forgotten before it is reaped.
 pub struct Ending {
     pub group: sys::Group,
     pub groups: Groups,
+    pub registered: Registered,
 }
 
 /// Reap `child` on a thread of its own, which sends its exit to `sender`. With `ending`, what the child started in its
@@ -244,7 +290,7 @@ pub fn start_waiter(
                 let exited = ending.group.wait_for_exit(&mut child);
                 ending.group.end();
                 // Forgotten before it is reaped: a kill that checks `groups` under its lock never reaches a reused pid.
-                lock(&ending.groups).remove(&child.id());
+                ending.registered.forget(&ending.groups);
                 exited.and(child.wait())
             }
         };
@@ -386,7 +432,7 @@ pub fn run(
         let _ = stdin.write_all(command.as_bytes());
     }
     let pid = child.id();
-    lock(groups).insert(pid);
+    let registered = register(groups, pid);
     let deadline = request.timeout.map(|timeout| Instant::now() + timeout);
     let stop = Arc::new(AtomicBool::new(false));
     // Without a window, output is not coalesced; reading then waits for the link.
@@ -402,8 +448,9 @@ pub fn run(
         kill_group(pid);
         // On Windows the group kill spawns taskkill, which can fail under the same limit; kill the child directly.
         let _ = child.kill();
+        // Forgotten before it is reaped: then its pid may name another program, which a shutdown must not reach.
+        registered.forget(groups);
         let _ = child.wait();
-        lock(groups).remove(&pid);
         Failure::new("spawn_error", error.to_string())
     };
     // INFALLIBLE: `spawn` configures both stdout and stderr as pipes, so both are always present.
@@ -540,7 +587,7 @@ pub fn run(
     // Like Node destroying its streams: readers stop within 100 ms, so the pipes close even if a descendant still holds
     // them.
     stop.store(true, Ordering::SeqCst);
-    lock(groups).remove(&pid);
+    registered.forget(groups);
     emit(&mut pending, 0, decoders[0].decode(&[], true));
     emit(&mut pending, 1, decoders[1].decode(&[], true));
     if let Some(pending) = &mut pending
@@ -580,4 +627,89 @@ pub fn run(
         result["spillPath"] = json!(path);
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_registration_never_touches_a_later_one_with_the_same_pid() {
+        // A pid no process has (above Linux's largest), so a wrong kill signals nothing.
+        let pid = 99_999_999;
+        let groups: Groups = Arc::new(Mutex::new(HashMap::new()));
+        let first = register(&groups, pid);
+        // The first command was reaped and its pid reused: a later command registers it.
+        let second = register(&groups, pid);
+        first.forget(&groups);
+        let mut signalled = Vec::new();
+        assert!(!first.kill_with(&groups, |pid| signalled.push(pid)));
+        assert!(signalled.is_empty(), "the first command signals nothing");
+        assert_eq!(lock(&groups).get(&pid), Some(&second.token));
+        assert!(second.kill_with(&groups, |pid| signalled.push(pid)));
+        assert_eq!(signalled, [pid], "the later command signals its own");
+        second.forget(&groups);
+        assert!(lock(&groups).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn start_waiter_forgets_registration_and_kills_session_before_reap()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::io::Read;
+
+        let groups: Groups = Arc::new(Mutex::new(HashMap::new()));
+        let mut command = Command::new("bash");
+        command.stdout(Stdio::piped());
+        let script = "set -m; sleep 60 </dev/null >/dev/null 2>&1 & echo $!";
+        sys::configure(
+            &mut command,
+            &["-c".to_string(), script.to_string()],
+            &Map::new(),
+            true,
+        );
+        let mut child = command.spawn()?;
+        let pid = child.id();
+        let registered = register(&groups, pid);
+        let group = sys::group(&child)?;
+        let mut stdout = child.stdout.take().ok_or("missing piped stdout")?;
+        let (sender, receiver) = mpsc::channel();
+        start_waiter(
+            child,
+            Some(Ending {
+                group,
+                groups: groups.clone(),
+                registered,
+            }),
+            sender,
+        )
+        .map_err(|(_, error)| error)?;
+
+        let mut output = String::new();
+        stdout.read_to_string(&mut output)?;
+        let job: i32 = output.trim().parse()?;
+        assert_ne!(job, pid as i32);
+
+        let message = receiver.recv_timeout(Duration::from_secs(5))?;
+        let Message::Exit(status) = message else {
+            return Err("waiter did not report exit".into());
+        };
+        assert!(status.success());
+
+        // Registration was forgotten before the waiter reaped the child.
+        let mut signalled = Vec::new();
+        assert!(!registered.kill_with(&groups, |id| signalled.push(id)));
+        assert!(signalled.is_empty());
+        assert!(lock(&groups).is_empty());
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while sys::process_alive(job) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            !sys::process_alive(job),
+            "background session job was not killed when shell exited"
+        );
+        Ok(())
+    }
 }

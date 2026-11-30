@@ -5,7 +5,7 @@
 use crate::daemon::errors::Failure;
 use crate::daemon::exec::{Control, Groups, running};
 #[cfg(unix)]
-use crate::daemon::exec::{Message, kill_group, start_waiter};
+use crate::daemon::exec::{Ending, Message, kill_group, register, start_waiter};
 #[cfg(unix)]
 use crate::daemon::frame::{EVENT, Frame};
 #[cfg(unix)]
@@ -47,6 +47,14 @@ impl LocalTerminal {
         .map_err(|error| std::io::Error::other(error.to_json().to_string()))?;
         let (master, mut child) = unix::spawn(&request)?;
         let pid = child.id();
+        let group = match crate::daemon::sys::group(&child) {
+            Ok(group) => group,
+            Err(error) => {
+                kill_group(pid);
+                let _ = child.wait();
+                return Err(error);
+            }
+        };
         let master = Arc::new(master);
         let stopped = Arc::new(AtomicBool::new(false));
         let reader_master = master.clone();
@@ -71,26 +79,32 @@ impl LocalTerminal {
         let running = Arc::new(Mutex::new(true));
         let wait_running = running.clone();
         let wait_stopped = stopped.clone();
-        thread::spawn(move || {
-            let status = loop {
-                let mut running = lock(&wait_running);
-                match child.try_wait() {
-                    Ok(None) => {}
-                    result => {
-                        *running = false;
-                        break result.map(|status| {
-                            status.map_or(1, |status| crate::daemon::sys::exit_code(status) as i32)
-                        });
-                    }
-                }
-                drop(running);
-                thread::sleep(std::time::Duration::from_millis(25));
+        let (give, take) = mpsc::channel::<(std::process::Child, thread::JoinHandle<()>)>();
+        let waiter = thread::Builder::new().spawn(move || {
+            let Ok((mut child, reader)) = take.recv() else {
+                return;
             };
+            // Wait for exit without reaping so `group.end()` and any concurrent `close()` only signal
+            // while `pid` still names this session; clear `running` under its lock before reaping.
+            let exited = group.wait_for_exit(&mut child);
+            group.end();
+            *lock(&wait_running) = false;
+            let status = exited
+                .and(child.wait())
+                .map(|status| crate::daemon::sys::exit_code(status) as i32);
             let _ = read_finished.recv_timeout(EXIT_GRACE);
             wait_stopped.store(true, std::sync::atomic::Ordering::SeqCst);
             let _ = reader.join();
             let _ = send.send(status);
         });
+        if let Err(error) = waiter {
+            stopped.store(true, std::sync::atomic::Ordering::SeqCst);
+            kill_group(pid);
+            let _ = child.wait();
+            let _ = reader.join();
+            return Err(error);
+        }
+        let _ = give.send((child, reader));
         Ok(Self {
             master,
             pid,
@@ -122,7 +136,8 @@ impl LocalTerminal {
 
     pub fn close(&self) {
         use std::sync::atomic::Ordering;
-        if *lock(&self.running) && !self.stopped.swap(true, Ordering::SeqCst) {
+        let running = lock(&self.running);
+        if *running && !self.stopped.swap(true, Ordering::SeqCst) {
             kill_group(self.pid);
         }
     }
@@ -286,7 +301,7 @@ pub fn run(
         unix::spawn(&request).map_err(|error| Failure::new("spawn_error", error.to_string()))?;
     let master = Arc::new(master);
     let pid = child.id();
-    lock(groups).insert(pid);
+    let registered = register(groups, pid);
     let (input, inputs) = mpsc::channel::<Vec<u8>>();
     lock(terminals).insert(
         id,
@@ -307,9 +322,10 @@ pub fn run(
     let abandon = |mut child: std::process::Child, error: std::io::Error| {
         stop.store(true, Ordering::SeqCst);
         kill_group(pid);
+        // Forgotten before it is reaped: then its pid may name another program, which a shutdown must not reach.
+        registered.forget(groups);
         let _ = child.wait();
         lock(terminals).remove(&id);
-        lock(groups).remove(&pid);
         Failure::new("spawn_error", error.to_string())
     };
     // Like a full pipe: a program that writes faster than the link waits.
@@ -346,7 +362,18 @@ pub fn run(
     if let Err(error) = started {
         return Err(abandon(child, error));
     }
-    if let Err((child, error)) = start_waiter(child, None, sender.clone()) {
+    // When the shell exits, its session's jobs are killed before it is reaped (its pid, the session's id, names no
+    // other process until then), as the jobs of a terminal that closes are: a background job does not outlive it.
+    let group = match crate::daemon::sys::group(&child) {
+        Ok(group) => group,
+        Err(error) => return Err(abandon(child, error)),
+    };
+    let ending = Ending {
+        group,
+        groups: groups.clone(),
+        registered,
+    };
+    if let Err((child, error)) = start_waiter(child, Some(ending), sender.clone()) {
         return Err(abandon(child, error));
     }
     drop(sender);
@@ -359,7 +386,8 @@ pub fn run(
     let kill = |killed: &mut bool| {
         if !*killed {
             *killed = true;
-            kill_group(pid);
+            // Only while its registration stands: the waiter forgets it under the lock before reaping it.
+            registered.kill(groups);
         }
     };
     if control.killed.load(Ordering::SeqCst) {
@@ -416,7 +444,7 @@ pub fn run(
     stop.store(true, Ordering::SeqCst);
     // Ending the input channel ends the writer thread.
     lock(terminals).remove(&id);
-    lock(groups).remove(&pid);
+    registered.forget(groups);
     let _ = reader.join();
     if aborted {
         return Err(Failure::new("aborted", "aborted"));
@@ -562,5 +590,93 @@ mod unix {
             }
         }
         true
+    }
+}
+
+#[cfg(all(test, unix, feature = "client"))]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    fn wait_for_job_pid(output: &Arc<Mutex<Vec<u8>>>) -> Result<i32, Box<dyn std::error::Error>> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            let text = String::from_utf8_lossy(&lock(output)).into_owned();
+            if let Some(rest) = text.split("JOB=").nth(1)
+                && let Some(line) = rest.lines().next()
+                && let Ok(pid) = line.trim().parse::<i32>()
+            {
+                return Ok(pid);
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Err("timed out waiting for background job pid".into())
+    }
+
+    fn wait_until_gone(pid: i32) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while crate::daemon::sys::process_alive(pid) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        !crate::daemon::sys::process_alive(pid)
+    }
+
+    #[test]
+    fn local_terminal_kills_background_session_jobs_on_close_and_natural_exit()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // 1. Explicit close kills background jobs placed in their own process group.
+        let output = Arc::new(Mutex::new(Vec::new()));
+        let writer = Arc::clone(&output);
+        let terminal = LocalTerminal::open(crate::TerminalOptions {
+            cwd: "/tmp".to_string(),
+            argv: Some(vec![
+                "bash".to_string(),
+                "-c".to_string(),
+                "set -m; sleep 60 </dev/null >/dev/null 2>&1 & printf 'JOB=%s\\n' \"$!\"; sleep 60"
+                    .to_string(),
+            ]),
+            env: None,
+            inherit_env: Some(true),
+            cols: 80,
+            rows: 24,
+            on_data: Arc::new(move |bytes| lock(&writer).extend_from_slice(bytes)),
+        })?;
+        let job = wait_for_job_pid(&output)?;
+        assert_ne!(
+            crate::daemon::sys::process_group(job),
+            terminal.pid as i32,
+            "the job has a group of its own"
+        );
+        terminal.close();
+        let _ = terminal.wait()?;
+        assert!(
+            wait_until_gone(job),
+            "closing LocalTerminal must kill background session jobs"
+        );
+
+        // 2. Natural shell exit kills background jobs before the shell is reaped.
+        let output = Arc::new(Mutex::new(Vec::new()));
+        let writer = Arc::clone(&output);
+        let terminal = LocalTerminal::open(crate::TerminalOptions {
+            cwd: "/tmp".to_string(),
+            argv: Some(vec![
+                "bash".to_string(),
+                "-c".to_string(),
+                "set -m; sleep 60 </dev/null >/dev/null 2>&1 & printf 'JOB=%s\\n' \"$!\""
+                    .to_string(),
+            ]),
+            env: None,
+            inherit_env: Some(true),
+            cols: 80,
+            rows: 24,
+            on_data: Arc::new(move |bytes| lock(&writer).extend_from_slice(bytes)),
+        })?;
+        let job = wait_for_job_pid(&output)?;
+        assert_eq!(terminal.wait()?, 0);
+        assert!(
+            wait_until_gone(job),
+            "natural shell exit in LocalTerminal must kill background session jobs"
+        );
+        Ok(())
     }
 }
