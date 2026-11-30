@@ -408,7 +408,7 @@ pub fn projected_from_cached(cached: &[CachedMessage]) -> Vec<ProjectedMessage> 
     cached
         .iter()
         .map(|msg| {
-            let activities = msg
+            let activities: Vec<ChatActivity> = msg
                 .activities
                 .iter()
                 .map(|act| {
@@ -428,12 +428,19 @@ pub fn projected_from_cached(cached: &[CachedMessage]) -> Vec<ProjectedMessage> 
                     ChatActivity { step, described }
                 })
                 .collect();
+            let tool_pairs: Vec<(&str, &str)> = activities
+                .iter()
+                .map(|a| (a.step.name.as_str(), a.step.output.as_str()))
+                .collect();
+            let inline_artifacts =
+                crate::state::artifact_kinds::extract_inline_artifacts(&msg.text, &tool_pairs);
             ProjectedMessage {
                 id: msg.id.clone(),
                 role: msg.role.into(),
                 text: msg.text.clone(),
                 streaming: false,
                 activities,
+                inline_artifacts,
             }
         })
         .collect()
@@ -548,6 +555,7 @@ mod tests {
             text: text.to_owned(),
             streaming,
             activities: Vec::new(),
+            inline_artifacts: Vec::new(),
         }
     }
 

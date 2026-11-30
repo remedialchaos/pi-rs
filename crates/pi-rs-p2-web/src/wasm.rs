@@ -10,31 +10,34 @@ use crate::activity::model::default_tool_activities;
 use crate::browser_plugins::extra_indexes;
 use crate::browser_plugins::{
     ArtifactsView, CHAT_PARTICIPANT, ChatModeView, ComposerAttachments, ContractSpec,
-    DRAFT_STORAGE_KEY, DevicesView, DiscordView, EnvsView, FamiliarView, HoldTracker,
-    LogNoticeView, LoginView, LogsView, MCP_OWNER, McpServersView, ModelsView, P2_ACCESS,
-    P2_ARTIFACTS, P2_CHAT, P2_CHAT_COSTS, P2_CHAT_MODE, P2_DEVICES, P2_DISCORD, P2_ENVS,
-    P2_FAMILIAR, P2_FILE_INDEX, P2_LOG_NOTICES, P2_LOGS, P2_MCP, P2_MODELS, P2_PORTS,
-    P2_PROJECT_COORDINATORS, P2_PROJECTS, P2_PROMPT_RESOURCES, P2_PROVIDER_LOGIN, P2_SCOPE_STAGE,
-    P2_SEARCH, P2_SENT_FILES, P2_SESSION_FILES, P2_SESSION_METRICS, P2_SESSION_STATUS, P2_SESSIONS,
-    P2_SETTINGS, P2_SHARE_INVITE, P2_SHARING, P2_SIDEBAR_ROLLUPS, P2_SUBAGENT_CONTROL,
-    P2_SUBAGENTS, P2_TERMINALS, P2_TRACES, P2_TREE, P2_VIEWS, P2_VOICE_MODE, P2_VOICE_SERVICE,
-    P2_WORKSPACE, PLUGIN_RELOAD_EVENT, PluginRegistryState, PortsView, ProjectedMessage,
-    ProjectedRole, ProjectsView, PromptResourcesView, RELOAD_STATE_STORAGE_KEY, ReloadSnapshot,
-    ReloadTrigger, RollupView, SESSIONS_OWNER, SearchHitView, SessionMetricsView,
-    SessionStatusView, SettingsView, SharingView, SidePanel, SubagentsView, TerminalsView,
-    TracesView, TreeView, VIEWS_EDITING, ViewsLayoutView, VoiceView, WorkspaceView,
-    clear_invite_expiry, contract_spec, decode_artifact_content, decode_artifacts_view,
-    decode_chat_mode_view, decode_costs_view, decode_devices_view, decode_discord_view,
+    DRAFT_STORAGE_KEY, DevicesView, DiscordLinkPolicy, DiscordView, EnvSaveConfig, EnvsView,
+    FamiliarView, HoldTracker, LogNoticeView, LoginView, LogsView, MCP_OWNER, McpServersView,
+    ModelsView, P2_ACCESS, P2_ARTIFACTS, P2_CHAT, P2_CHAT_COSTS, P2_CHAT_MODE, P2_DEVICES,
+    P2_DISCORD, P2_ENVS, P2_FAMILIAR, P2_FILE_INDEX, P2_LOG_NOTICES, P2_LOGS, P2_MCP, P2_MODELS,
+    P2_PORTS, P2_PROJECT_COORDINATORS, P2_PROJECTS, P2_PROMPT_RESOURCES, P2_PROVIDER_LOGIN,
+    P2_SANDBOX_SECRETS, P2_SCOPE_STAGE, P2_SEARCH, P2_SENT_FILES, P2_SESSION_FILES,
+    P2_SESSION_METRICS, P2_SESSION_STATUS, P2_SESSIONS, P2_SETTINGS, P2_SHARE_INVITE, P2_SHARING,
+    P2_SIDEBAR_ROLLUPS, P2_SUBAGENT_CONTROL, P2_SUBAGENTS, P2_TERMINALS, P2_TRACES, P2_TREE,
+    P2_VIEWS, P2_VOICE_MODE, P2_VOICE_SERVICE, P2_WORKSPACE, PLUGIN_RELOAD_EVENT,
+    PluginRegistryState, PortsView, ProjectedMessage, ProjectedRole, ProjectsView,
+    PromptResourcesView, RELOAD_STATE_STORAGE_KEY, ReloadSnapshot, ReloadTrigger, RollupView,
+    SESSIONS_OWNER, SearchHitView, SessionMetricsView, SessionStatusView, SettingsView,
+    SharingView, SidePanel, SubagentsView, TerminalsView, TracesView, TreeView, VIEWS_EDITING,
+    ViewsLayoutView, VoiceView, WorkspaceView, clear_invite_expiry, contract_spec,
+    decode_artifact_read_version, decode_artifacts_view, decode_chat_mode_view, decode_costs_view,
+    decode_devices_view, decode_discord_server_channels, decode_discord_view, decode_env_directory,
     decode_envs_view, decode_familiar_view, decode_log_notices_view, decode_login_view,
-    decode_logs_view, decode_mcp_view, decode_models_view, decode_plugin_manifest,
-    decode_ports_view, decode_project_coordinators_view, decode_projects_view,
-    decode_prompt_resources_view, decode_reload_snapshot, decode_rollups_view,
-    decode_search_results, decode_session_metrics_view, decode_session_status_view,
-    decode_settings_view, decode_share_invite_result, decode_sharing_view, decode_subagents_view,
-    decode_terminals_list, decode_traces_result, decode_tree_view, decode_views_state,
-    decode_voice_view, decode_workspace_changes, detect_asset_revision_change, detect_close_reload,
-    draft_key_for, encode_release_frame, encode_reload_snapshot, format_draft_storage,
-    hold_for_contract, indexes, project_chat_transcript, restore_draft_for_conversation,
+    decode_logs_view, decode_mcp_view, decode_metrics_result, decode_models_view,
+    decode_plugin_manifest, decode_ports_view, decode_project_coordinators_view,
+    decode_projects_view, decode_prompt_resources_view, decode_reload_snapshot,
+    decode_rollups_view, decode_sandbox_secrets, decode_search_results,
+    decode_session_metrics_view, decode_session_status_view, decode_settings_view,
+    decode_share_invite_result, decode_sharing_view, decode_subagents_view, decode_terminals_list,
+    decode_trace_detail, decode_traces_result, decode_tree_view, decode_views_state,
+    decode_voice_view, decode_workspace_changes, decode_workspace_search_results,
+    detect_asset_revision_change, detect_close_reload, draft_key_for, encode_release_frame,
+    encode_reload_snapshot, format_draft_storage, hold_for_contract, indexes,
+    parse_trace_attribute_filters, project_chat_transcript, restore_draft_for_conversation,
 };
 use crate::chord_bridge::{
     GrantedBinding, HOST_MENU_EVENT, HOST_THEME_EVENT, HostAnswer, HostMenuEvent,
@@ -45,6 +48,7 @@ use crate::command_menu::keys::{ModifierTapTracker, Modifiers, ShortcutAction, r
 use crate::command_menu::recents::{KEY as RECENTS_STORAGE_KEY, Recents};
 use crate::cost::AssistantCost;
 use crate::gestures::drag_size::read_size;
+use crate::state::artifact_kinds::{ArtifactBridgeMessage, is_within_state_limit};
 use crate::state::attachments::{
     MAX_ATTACHMENTS_PER_MESSAGE, UPLOAD_CHUNK_BYTES, UploadChunk, decode_begin_upload_result,
     decode_finish_upload_result, encode_append_upload_call, encode_begin_upload_call,
@@ -158,6 +162,8 @@ enum Command {
     TreeBranch(u64),
     TreeRename(u64, String),
     ReadArtifact(String),
+    ReadArtifactPrev(String, u64),
+    ArtifactBridge(String, ArtifactBridgeMessage),
     RemoveArtifact(String),
     RefreshCosts,
     // Terminal & Voice
@@ -179,28 +185,38 @@ enum Command {
     MintDeviceToken,
     DiscordAddBot(String),
     DiscordRemoveBot(String),
-    DiscordLink(String, String, String, String),
+    DiscordLoadServer(String, String),
+    DiscordLink(String, String, String, String, DiscordLinkPolicy),
+    DiscordUpdateLink(String, DiscordLinkPolicy),
     DiscordUnlink(String),
-    EnvSave(String, String),
+    EnvSave(EnvSaveConfig),
     EnvTest(String),
     EnvDelete(String),
     EnvGenerateKey(String),
     EnvSandboxStart(String),
     EnvSandboxStop(String),
+    EnvSandboxResetDisk(String),
+    EnvListDirectory(String, String),
+    SandboxSecretsList(String),
+    SandboxSecretsSet(String, String, String, Vec<String>),
+    SandboxSecretsDelete(String, String),
     PortAdd(u16, String, bool),
     PortSetPublic(String, bool),
     PortRemove(String),
     SelectLogSource(String),
     DismissNotice(String),
-    FindTraces(String),
+    FindTraces(String, String, bool),
+    FindMetrics(String),
     GetTrace(String),
     QueryWorkspace,
+    SearchWorkspace(String),
     CompleteFiles(String),
     ListWorkspaceDir(String),
     ReadWorkspaceFile(String),
     ViewsOpen,
     ViewsSelect(String, Option<String>),
     ViewsClose(String),
+    ViewsAnnotate(String, String, f64, f64),
     ViewsUnannotate(Vec<String>),
     StageScopePrompt(String, String),
     ChatModeSet(bool),
@@ -354,6 +370,7 @@ fn chat_messages_from_projected(rows: Vec<ProjectedMessage>) -> Vec<ChatMessage>
             text: row.text,
             streaming: row.streaming,
             activities: row.activities,
+            inline_artifacts: row.inline_artifacts,
         })
         .collect()
 }
@@ -760,6 +777,7 @@ impl Link {
             }
             SidePanel::Envs => {
                 self.hold_contract(&P2_ENVS, false, None, None, out);
+                self.hold_contract(&P2_SANDBOX_SECRETS, false, None, None, out);
             }
             SidePanel::Ports => {
                 self.hold_contract(&P2_PORTS, false, None, None, out);
@@ -773,7 +791,7 @@ impl Link {
                     h,
                     extra_indexes::traces::METHOD_FIND_TRACES,
                     json!({ "limit": 25 }),
-                    Command::FindTraces(String::new()),
+                    Command::FindTraces(String::new(), String::new(), false),
                     out,
                 );
             }
@@ -1625,10 +1643,36 @@ impl Link {
                 self.ui.costs.set(decode_costs_view(value));
             }
             Command::ReadArtifact(_) => {
-                if let Some((aid, content)) = decode_artifact_content(value) {
+                if let Some((aid, version, content)) = decode_artifact_read_version(value) {
                     self.ui.artifacts.update(|a| {
-                        a.selected_id = Some(aid);
+                        a.selected_id = Some(aid.clone());
+                        a.selected_version = version;
                         a.selected_content = Some(content);
+                        if version <= 1 {
+                            a.selected_previous_content = None;
+                        }
+                    });
+                    if version > 1
+                        && let Some(&h) = self.contract_holds.get(P2_ARTIFACTS.name)
+                    {
+                        self.send_named_plugin_call(
+                            h,
+                            "read",
+                            json!({ "id": aid, "version": version - 1 }),
+                            Command::ReadArtifactPrev(aid, version - 1),
+                            out,
+                        );
+                    }
+                }
+            }
+            Command::ReadArtifactPrev(aid, _) => {
+                if let Some((read_id, _, prev_content)) = decode_artifact_read_version(value)
+                    && read_id == aid
+                {
+                    self.ui.artifacts.update(|a| {
+                        if a.selected_id.as_deref() == Some(aid.as_str()) {
+                            a.selected_previous_content = Some(prev_content);
+                        }
                     });
                 }
             }
@@ -1676,15 +1720,59 @@ impl Link {
                     d.minted_url = value["url"].as_str().map(str::to_owned);
                 });
             }
-            Command::FindTraces(_) => {
+            Command::FindTraces(_, _, _) => {
                 let list = decode_traces_result(value);
                 self.ui.traces.update(|t| t.traces = list);
             }
-            Command::GetTrace(_) => {
+            Command::FindMetrics(_) => {
+                let list = decode_metrics_result(value);
+                self.ui.traces.update(|t| t.metrics = list);
+            }
+            Command::GetTrace(trace_id) => {
+                let detail = decode_trace_detail(&trace_id, value);
                 let formatted = serde_json::to_string_pretty(value).unwrap_or_default();
-                self.ui
-                    .traces
-                    .update(|t| t.selected_trace = Some(formatted));
+                self.ui.traces.update(|t| {
+                    t.selected_detail = detail;
+                    t.selected_trace = Some(formatted);
+                });
+            }
+            Command::SearchWorkspace(q) => {
+                let (matches, truncated) = decode_workspace_search_results(value);
+                self.ui.workspace.update(|ws| {
+                    ws.search_query = q;
+                    ws.search_matches = matches;
+                    ws.search_truncated = truncated;
+                });
+            }
+            Command::DiscordLoadServer(_, _) => {
+                let channels = decode_discord_server_channels(value);
+                self.ui.discord.update(|d| d.server_channels = channels);
+            }
+            Command::EnvListDirectory(env, _) => {
+                let (path, entries) = decode_env_directory(value);
+                self.ui.envs.update(|e| {
+                    e.dir_env = Some(env);
+                    e.dir_path = path;
+                    e.dir_entries = entries;
+                });
+            }
+            Command::SandboxSecretsList(sb) => {
+                let secrets = decode_sandbox_secrets(value);
+                self.ui.envs.update(|e| {
+                    e.secrets_sandbox = Some(sb);
+                    e.secrets = secrets;
+                });
+            }
+            Command::SandboxSecretsSet(sb, _, _, _) | Command::SandboxSecretsDelete(sb, _) => {
+                if let Some(&h) = self.contract_holds.get(P2_SANDBOX_SECRETS.name) {
+                    self.send_plugin_call(
+                        h,
+                        extra_indexes::sandbox_secrets::METHOD_LIST,
+                        json!({ "name": sb }),
+                        Command::SandboxSecretsList(sb),
+                        out,
+                    );
+                }
             }
             Command::ListWorkspaceDir(_) => {
                 let entries: Vec<(String, bool)> = value["entries"]
@@ -2120,9 +2208,9 @@ impl Link {
             }
             Command::ReadArtifact(aid) => {
                 if let Some(&h) = self.contract_holds.get(P2_ARTIFACTS.name) {
-                    self.send_plugin_call(
+                    self.send_named_plugin_call(
                         h,
-                        indexes::artifacts::METHOD_READ,
+                        "read",
                         json!({ "id": aid }),
                         Command::ReadArtifact(aid),
                         &mut out,
@@ -2130,11 +2218,110 @@ impl Link {
                 }
                 return Ok(out);
             }
+            Command::ReadArtifactPrev(aid, version) => {
+                if let Some(&h) = self.contract_holds.get(P2_ARTIFACTS.name) {
+                    self.send_named_plugin_call(
+                        h,
+                        "read",
+                        json!({ "id": aid, "version": version }),
+                        Command::ReadArtifactPrev(aid, version),
+                        &mut out,
+                    );
+                }
+                return Ok(out);
+            }
+            Command::ArtifactBridge(aid, msg) => {
+                match msg {
+                    ArtifactBridgeMessage::SetState { state } => {
+                        if is_within_state_limit(&state)
+                            && let Some(&h) = self.contract_holds.get(P2_ARTIFACTS.name)
+                        {
+                            self.send_named_plugin_call(
+                                h,
+                                "setState",
+                                json!({ "id": aid, "state": state }),
+                                Command::ArtifactBridge(aid, ArtifactBridgeMessage::Hello),
+                                &mut out,
+                            );
+                        }
+                    }
+                    ArtifactBridgeMessage::Error { level, message } => {
+                        self.ui.artifacts.update(|a| {
+                            a.bridge_errors.push(format!("[{level}] {message}"));
+                            if a.bridge_errors.len() > 100 {
+                                let drop_n = a.bridge_errors.len() - 100;
+                                a.bridge_errors.drain(..drop_n);
+                            }
+                        });
+                    }
+                    ArtifactBridgeMessage::Log { level, text } => {
+                        self.ui.artifacts.update(|a| {
+                            a.bridge_logs.push((level, text));
+                            if a.bridge_logs.len() > 200 {
+                                let drop_n = a.bridge_logs.len() - 200;
+                                a.bridge_logs.drain(..drop_n);
+                            }
+                        });
+                    }
+                    ArtifactBridgeMessage::Resize { height } => {
+                        self.ui.artifacts.update(|a| a.frame_height = Some(height));
+                    }
+                    ArtifactBridgeMessage::Open { id, .. } => {
+                        if let Some(&h) = self.contract_holds.get(P2_ARTIFACTS.name) {
+                            self.send_named_plugin_call(
+                                h,
+                                "read",
+                                json!({ "id": id }),
+                                Command::ReadArtifact(id),
+                                &mut out,
+                            );
+                        }
+                    }
+                    ArtifactBridgeMessage::EvalResult {
+                        id,
+                        ok,
+                        value,
+                        error,
+                    } => {
+                        let summary = if ok {
+                            format!(
+                                "eval({id}) ok: {}",
+                                value.map(|v| v.to_string()).unwrap_or_default()
+                            )
+                        } else {
+                            format!(
+                                "eval({id}) error: {}",
+                                error.unwrap_or_else(|| "failed".into())
+                            )
+                        };
+                        self.ui.artifacts.update(|a| {
+                            a.bridge_logs.push(("eval".to_owned(), summary));
+                        });
+                    }
+                    ArtifactBridgeMessage::Select { summary, .. } => {
+                        if !summary.is_empty()
+                            && let Some(&h) = self.contract_holds.get(P2_VIEWS.name)
+                        {
+                            self.send_plugin_call(
+                                h,
+                                extra_indexes::views::METHOD_SELECT,
+                                json!({ "id": aid, "selection": summary }),
+                                Command::ViewsSelect(aid, Some(summary)),
+                                &mut out,
+                            );
+                        }
+                    }
+                    ArtifactBridgeMessage::Hello
+                    | ArtifactBridgeMessage::TextSelection { .. }
+                    | ArtifactBridgeMessage::Region { .. } => {}
+                }
+                return Ok(out);
+            }
             Command::RemoveArtifact(aid) => {
                 if let Some(&h) = self.contract_holds.get(P2_ARTIFACTS.name) {
-                    self.send_plugin_call(
+                    self.send_named_plugin_call(
                         h,
-                        indexes::artifacts::METHOD_REMOVE,
+                        "remove",
                         json!({ "id": aid }),
                         Command::RemoveArtifact(aid),
                         &mut out,
@@ -2444,7 +2631,19 @@ impl Link {
                 }
                 return Ok(out);
             }
-            Command::DiscordLink(session, bot, guild, channel) => {
+            Command::DiscordLoadServer(bot, guild) => {
+                if let Some(&h) = self.contract_holds.get(P2_DISCORD.name) {
+                    self.send_plugin_call(
+                        h,
+                        extra_indexes::discord::METHOD_SERVER,
+                        json!({ "bot": bot, "guild": guild }),
+                        Command::DiscordLoadServer(bot, guild),
+                        &mut out,
+                    );
+                }
+                return Ok(out);
+            }
+            Command::DiscordLink(session, bot, guild, channel, policy) => {
                 if let Some(&h) = self.contract_holds.get(P2_DISCORD.name) {
                     self.send_plugin_call(
                         h,
@@ -2454,11 +2653,28 @@ impl Link {
                             "bot": bot,
                             "guild": guild,
                             "channel": channel,
-                            "lock": false,
-                            "sandbox": false,
-                            "wake": "mentions"
+                            "lock": policy.lock,
+                            "sandbox": policy.sandbox,
+                            "wake": policy.wake
                         }),
-                        Command::DiscordLink(session, bot, guild, channel),
+                        Command::DiscordLink(session, bot, guild, channel, policy),
+                        &mut out,
+                    );
+                }
+                return Ok(out);
+            }
+            Command::DiscordUpdateLink(session, policy) => {
+                if let Some(&h) = self.contract_holds.get(P2_DISCORD.name) {
+                    self.send_plugin_call(
+                        h,
+                        extra_indexes::discord::METHOD_UPDATE_LINK,
+                        json!({
+                            "session": session,
+                            "lock": policy.lock,
+                            "sandbox": policy.sandbox,
+                            "wake": policy.wake
+                        }),
+                        Command::DiscordUpdateLink(session, policy),
                         &mut out,
                     );
                 }
@@ -2476,13 +2692,14 @@ impl Link {
                 }
                 return Ok(out);
             }
-            Command::EnvSave(name, host) => {
+            Command::EnvSave(cfg) => {
                 if let Some(&h) = self.contract_holds.get(P2_ENVS.name) {
+                    let args = cfg.to_save_args();
                     self.send_plugin_call(
                         h,
                         extra_indexes::envs::METHOD_SAVE,
-                        json!({ "name": name, "config": { "host": host } }),
-                        Command::EnvSave(name, host),
+                        args,
+                        Command::EnvSave(cfg),
                         &mut out,
                     );
                 }
@@ -2548,6 +2765,72 @@ impl Link {
                 }
                 return Ok(out);
             }
+            Command::EnvSandboxResetDisk(name) => {
+                if let Some(&h) = self.contract_holds.get(P2_ENVS.name) {
+                    self.send_plugin_call(
+                        h,
+                        extra_indexes::envs::METHOD_SANDBOX_RESET_DISK,
+                        json!({ "name": name }),
+                        Command::EnvSandboxResetDisk(name),
+                        &mut out,
+                    );
+                }
+                return Ok(out);
+            }
+            Command::EnvListDirectory(env, path) => {
+                if let Some(&h) = self.contract_holds.get(P2_ENVS.name) {
+                    self.send_plugin_call(
+                        h,
+                        extra_indexes::envs::METHOD_LIST_DIRECTORY,
+                        json!({ "name": env, "path": path }),
+                        Command::EnvListDirectory(env, path),
+                        &mut out,
+                    );
+                }
+                return Ok(out);
+            }
+            Command::SandboxSecretsList(sb) => {
+                let h = self.hold_contract(&P2_SANDBOX_SECRETS, false, None, None, &mut out);
+                self.send_plugin_call(
+                    h,
+                    extra_indexes::sandbox_secrets::METHOD_LIST,
+                    json!({ "name": sb }),
+                    Command::SandboxSecretsList(sb),
+                    &mut out,
+                );
+                return Ok(out);
+            }
+            Command::SandboxSecretsSet(sb, name, val, hosts) => {
+                let h = self.hold_contract(&P2_SANDBOX_SECRETS, false, None, None, &mut out);
+                let mut args = json!({
+                    "sandbox": sb,
+                    "name": name,
+                    "hosts": hosts,
+                    "addHosts": true
+                });
+                if !val.is_empty() {
+                    args["value"] = json!(val);
+                }
+                self.send_plugin_call(
+                    h,
+                    extra_indexes::sandbox_secrets::METHOD_SET,
+                    args,
+                    Command::SandboxSecretsSet(sb, name, String::new(), hosts),
+                    &mut out,
+                );
+                return Ok(out);
+            }
+            Command::SandboxSecretsDelete(sb, name) => {
+                let h = self.hold_contract(&P2_SANDBOX_SECRETS, false, None, None, &mut out);
+                self.send_plugin_call(
+                    h,
+                    extra_indexes::sandbox_secrets::METHOD_DELETE,
+                    json!({ "sandbox": sb, "name": name }),
+                    Command::SandboxSecretsDelete(sb, name),
+                    &mut out,
+                );
+                return Ok(out);
+            }
             Command::PortAdd(port, name, public) => {
                 if let Some(&h) = self.contract_holds.get(P2_PORTS.name) {
                     self.send_plugin_call(
@@ -2611,18 +2894,47 @@ impl Link {
                 }
                 return Ok(out);
             }
-            Command::FindTraces(name) => {
+            Command::FindTraces(name, attrs_raw, errors_only) => {
                 if let Some(&h) = self.contract_holds.get(P2_TRACES.name) {
-                    let args = if name.trim().is_empty() {
-                        json!({ "limit": 25 })
-                    } else {
-                        json!({ "name": name, "limit": 25 })
-                    };
+                    let mut args = serde_json::Map::new();
+                    args.insert("limit".into(), json!(30));
+                    if !name.trim().is_empty() {
+                        args.insert("name".into(), json!(name.trim()));
+                    }
+                    if errors_only {
+                        args.insert("errors".into(), json!(true));
+                    }
+                    if let Ok(parsed) = parse_trace_attribute_filters(&attrs_raw)
+                        && !parsed.is_empty()
+                    {
+                        let map: serde_json::Map<String, Value> = parsed
+                            .into_iter()
+                            .map(|(k, v)| (k, Value::String(v)))
+                            .collect();
+                        args.insert("attributes".into(), Value::Object(map));
+                    }
                     self.send_plugin_call(
                         h,
                         extra_indexes::traces::METHOD_FIND_TRACES,
+                        Value::Object(args),
+                        Command::FindTraces(name, attrs_raw, errors_only),
+                        &mut out,
+                    );
+                }
+                return Ok(out);
+            }
+            Command::FindMetrics(name) => {
+                if let Some(&h) = self.contract_holds.get(P2_TRACES.name) {
+                    let args = if name.trim().is_empty() {
+                        json!({ "limit": 50 })
+                    } else {
+                        json!({ "name": name.trim(), "limit": 50 })
+                    };
+                    self.send_plugin_call(
+                        h,
+                        extra_indexes::traces::METHOD_FIND_METRICS,
                         args,
-                        Command::FindTraces(name),
+                        Command::FindMetrics(name),
                         &mut out,
                     );
                 }
@@ -2645,8 +2957,20 @@ impl Link {
                     self.send_plugin_call(
                         h,
                         extra_indexes::workspace::METHOD_QUERY,
-                        json!({}),
+                        json!({ "kind": "status" }),
                         Command::QueryWorkspace,
+                        &mut out,
+                    );
+                }
+                return Ok(out);
+            }
+            Command::SearchWorkspace(text) => {
+                if let Some(&h) = self.contract_holds.get(P2_WORKSPACE.name) {
+                    self.send_plugin_call(
+                        h,
+                        extra_indexes::workspace::METHOD_QUERY,
+                        json!({ "kind": "search", "text": text, "path": "" }),
+                        Command::SearchWorkspace(text),
                         &mut out,
                     );
                 }
@@ -2724,6 +3048,24 @@ impl Link {
                         extra_indexes::views::METHOD_CLOSE,
                         json!({ "id": id }),
                         Command::ViewsClose(id),
+                        &mut out,
+                    );
+                }
+                return Ok(out);
+            }
+            Command::ViewsAnnotate(view_id, note, x_pct, y_pct) => {
+                if let Some(&h) = self.contract_holds.get(P2_VIEWS.name) {
+                    self.send_plugin_call(
+                        h,
+                        extra_indexes::views::METHOD_ANNOTATE,
+                        json!({
+                            "kind": "comment",
+                            "view": view_id,
+                            "note": note,
+                            "x": x_pct,
+                            "y": y_pct
+                        }),
+                        Command::ViewsAnnotate(view_id, note, x_pct, y_pct),
                         &mut out,
                     );
                 }
@@ -3230,6 +3572,7 @@ fn render_side_panel(ui: Ui) -> AnyView {
                             on_close=close
                             on_read=Callback::new(move |id| ui.command(Command::ReadArtifact(id)))
                             on_remove=Callback::new(move |id| ui.command(Command::RemoveArtifact(id)))
+                            on_bridge_message=Callback::new(move |(id, msg)| ui.command(Command::ArtifactBridge(id, msg)))
                         />
                     }.into_any(),
                     SidePanel::Models => view! {
@@ -3252,6 +3595,17 @@ fn render_side_panel(ui: Ui) -> AnyView {
                                 on_close=close
                                 on_update=Callback::new(move |(k, v)| ui.command(Command::UpdateSetting(k, v)))
                                 on_unset=Callback::new(move |k| ui.command(Command::UnsetSetting(k)))
+                                theme_label=Signal::derive(move || ui.theme_label.get())
+                                on_cycle_theme=Callback::new(move |_| cycle_theme(ui))
+                                on_open_section_panel=Callback::new(move |sec| {
+                                    let target = match sec {
+                                        "models" => SidePanel::Models,
+                                        "voice" => SidePanel::Voice,
+                                        "devices" => SidePanel::Devices,
+                                        _ => SidePanel::Settings,
+                                    };
+                                    ui.command(Command::OpenPanel(target));
+                                })
                             />
                         }.into_any()
                     }
@@ -3346,8 +3700,10 @@ fn render_side_panel(ui: Ui) -> AnyView {
                             on_close=close
                             on_add_bot=Callback::new(move |t| ui.command(Command::DiscordAddBot(t)))
                             on_remove_bot=Callback::new(move |b| ui.command(Command::DiscordRemoveBot(b)))
-                            on_link=Callback::new(move |(s, b, g, c)| ui.command(Command::DiscordLink(s, b, g, c)))
+                            on_link=Callback::new(move |(s, b, g, c, p)| ui.command(Command::DiscordLink(s, b, g, c, p)))
                             on_unlink=Callback::new(move |s| ui.command(Command::DiscordUnlink(s)))
+                            on_load_server=Callback::new(move |(b, g)| ui.command(Command::DiscordLoadServer(b, g)))
+                            on_update_link=Callback::new(move |(s, p)| ui.command(Command::DiscordUpdateLink(s, p)))
                         />
                     }.into_any(),
                     SidePanel::Envs => view! {
@@ -3355,12 +3711,17 @@ fn render_side_panel(ui: Ui) -> AnyView {
                             view_state=ui.envs.get()
                             err=errs.get(P2_ENVS.name).cloned()
                             on_close=close
-                            on_save=Callback::new(move |(n, h)| ui.command(Command::EnvSave(n, h)))
+                            on_save=Callback::new(move |cfg| ui.command(Command::EnvSave(cfg)))
                             on_test=Callback::new(move |n| ui.command(Command::EnvTest(n)))
                             on_delete=Callback::new(move |n| ui.command(Command::EnvDelete(n)))
                             on_generate_key=Callback::new(move |n| ui.command(Command::EnvGenerateKey(n)))
                             on_sandbox_start=Callback::new(move |n| ui.command(Command::EnvSandboxStart(n)))
                             on_sandbox_stop=Callback::new(move |n| ui.command(Command::EnvSandboxStop(n)))
+                            on_sandbox_reset_disk=Callback::new(move |n| ui.command(Command::EnvSandboxResetDisk(n)))
+                            on_list_directory=Callback::new(move |(e, p)| ui.command(Command::EnvListDirectory(e, p)))
+                            on_list_secrets=Callback::new(move |sb| ui.command(Command::SandboxSecretsList(sb)))
+                            on_set_secret=Callback::new(move |(sb, n, v, h)| ui.command(Command::SandboxSecretsSet(sb, n, v, h)))
+                            on_delete_secret=Callback::new(move |(sb, n)| ui.command(Command::SandboxSecretsDelete(sb, n)))
                         />
                     }.into_any(),
                     SidePanel::Ports => view! {
@@ -3386,8 +3747,9 @@ fn render_side_panel(ui: Ui) -> AnyView {
                             view_state=ui.traces.get()
                             err=errs.get(P2_TRACES.name).cloned()
                             on_close=close
-                            on_find_traces=Callback::new(move |q| ui.command(Command::FindTraces(q)))
+                            on_find_traces=Callback::new(move |(n, a, e)| ui.command(Command::FindTraces(n, a, e)))
                             on_get_trace=Callback::new(move |id| ui.command(Command::GetTrace(id)))
+                            on_find_metrics=Callback::new(move |n| ui.command(Command::FindMetrics(n)))
                         />
                     }.into_any(),
                     SidePanel::Subagents => view! {
@@ -3455,6 +3817,7 @@ fn render_side_panel(ui: Ui) -> AnyView {
                             on_select_view=Callback::new(move |(id, sel)| ui.command(Command::ViewsSelect(id, sel)))
                             on_close_view=Callback::new(move |id| ui.command(Command::ViewsClose(id)))
                             on_unannotate=Callback::new(move |ids| ui.command(Command::ViewsUnannotate(ids)))
+                            on_annotate=Callback::new(move |(v, n, x, y)| ui.command(Command::ViewsAnnotate(v, n, x, y)))
                         />
                     }.into_any(),
                 }
@@ -4253,6 +4616,24 @@ pub fn mount_app() -> std::result::Result<(), JsValue> {
                                     let _ = local_set(WORKSPACE_WRAP_KEY, if w { "1" } else { "0" });
                                 })
                                 on_refresh_changes=Callback::new(move |_| ui.command(Command::QueryWorkspace))
+                                session_id=Signal::derive(move || ui.selected.get().map(|(s, _)| s))
+                                conversation_id=Signal::derive(move || ui.selected.get().map_or(1, |(_, c)| c))
+                                on_search=Callback::new(move |q| ui.command(Command::SearchWorkspace(q)))
+                                on_list_dir=Callback::new(move |path| ui.command(Command::ListWorkspaceDir(path)))
+                                on_add_comment=Callback::new(move |comment| {
+                                    ui.workspace.update(|ws| ws.comments.push(comment));
+                                })
+                                on_remove_comment=Callback::new(move |id| {
+                                    ui.workspace.update(|ws| ws.comments.retain(|c| c.id != id));
+                                })
+                                on_send_comments=Callback::new(move |msg| {
+                                    ui.command(Command::Send(msg));
+                                    ui.command(Command::OpenPane(MainPane::Chat));
+                                })
+                                on_upload_file=Callback::new(move |(name, bytes): (String, Vec<u8>)| {
+                                    let key = uuid().unwrap_or_else(|_| name.clone());
+                                    ui.command(Command::UploadFile { key, name, bytes });
+                                })
                             />
                         }.into_any(),
                         MainPane::Chat => {
@@ -4299,7 +4680,10 @@ pub fn mount_app() -> std::result::Result<(), JsValue> {
                                         }
                                     })
                                 }}
-                                <Chat messages=ui.messages />
+                                <Chat
+                                    messages=ui.messages
+                                    session_id=Signal::derive(move || ui.selected.get().map(|(s, _)| s))
+                                />
                                 <SessionStats
                                     metrics=Signal::derive(move || ui.session_metrics.get())
                                     on_cost=Callback::new(move |_| ui.command(Command::OpenPanel(SidePanel::Cost)))

@@ -522,6 +522,50 @@ fn cell_css(style: &VtStyle, is_cursor: bool) -> String {
     parts.join(";")
 }
 
+/// Computes fitted terminal `(cols, rows)` from container CSS pixel dimensions and character cell size.
+///
+/// Falls back to `(80, 24)` for non-finite or non-positive inputs and clamps to `[20..=240]` x `[6..=120]`.
+pub fn fit_terminal_dimensions(
+    width_px: f64,
+    height_px: f64,
+    cell_w_px: f64,
+    cell_h_px: f64,
+) -> (u16, u16) {
+    if !width_px.is_finite()
+        || !height_px.is_finite()
+        || !cell_w_px.is_finite()
+        || !cell_h_px.is_finite()
+        || width_px <= 0.0
+        || height_px <= 0.0
+        || cell_w_px <= 0.0
+        || cell_h_px <= 0.0
+    {
+        return (80, 24);
+    }
+    let cols = ((width_px / cell_w_px).floor() as i64).clamp(20, 240) as u16;
+    let rows = ((height_px / cell_h_px).floor() as i64).clamp(6, 120) as u16;
+    (cols, rows)
+}
+
+/// Encodes an SGR-1006 mouse press/release event (`\x1b[<{button};{col};{row}M` or `m`).
+/// `col` and `row` are 1-based terminal cell coordinates.
+pub fn encode_mouse_sgr(button: u8, col: u16, row: u16, pressed: bool) -> Vec<u8> {
+    let col = col.max(1);
+    let row = row.max(1);
+    let suffix = if pressed { 'M' } else { 'm' };
+    format!("\x1b[<{button};{col};{row}{suffix}").into_bytes()
+}
+
+/// Encodes a mouse wheel delta (`delta_y < 0` = scroll up button 64, `delta_y > 0` = scroll down button 65)
+/// as an SGR-1006 mouse sequence.
+pub fn encode_wheel_sgr(delta_y: f64, col: u16, row: u16) -> Option<Vec<u8>> {
+    if !delta_y.is_finite() || delta_y == 0.0 {
+        return None;
+    }
+    let button = if delta_y < 0.0 { 64 } else { 65 };
+    Some(encode_mouse_sgr(button, col, row, true))
+}
+
 /// Encodes a DOM keyboard event into raw PTY input bytes.
 pub fn encode_terminal_key(key: &str, ctrl: bool, alt: bool, _shift: bool) -> Option<Vec<u8>> {
     if ctrl {
@@ -599,5 +643,28 @@ mod tests {
             Some(b"\r".to_vec())
         );
         assert_eq!(encode_terminal_key("Shift", false, false, true), None);
+    }
+
+    #[test]
+    fn terminal_resize_fitting_and_sgr_mouse_wheel_encoding() {
+        assert_eq!(fit_terminal_dimensions(840.0, 432.0, 8.4, 18.0), (100, 24));
+        assert_eq!(fit_terminal_dimensions(50.0, 30.0, 8.4, 18.0), (20, 6));
+        assert_eq!(
+            fit_terminal_dimensions(5000.0, 5000.0, 8.4, 18.0),
+            (240, 120)
+        );
+        assert_eq!(fit_terminal_dimensions(0.0, f64::NAN, 8.4, 18.0), (80, 24));
+
+        assert_eq!(encode_mouse_sgr(0, 12, 5, true), b"\x1b[<0;12;5M".to_vec());
+        assert_eq!(encode_mouse_sgr(0, 12, 5, false), b"\x1b[<0;12;5m".to_vec());
+        assert_eq!(
+            encode_wheel_sgr(-10.0, 3, 4),
+            Some(b"\x1b[<64;3;4M".to_vec())
+        );
+        assert_eq!(
+            encode_wheel_sgr(10.0, 3, 4),
+            Some(b"\x1b[<65;3;4M".to_vec())
+        );
+        assert_eq!(encode_wheel_sgr(0.0, 3, 4), None);
     }
 }

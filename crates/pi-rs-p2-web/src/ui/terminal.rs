@@ -4,7 +4,15 @@
 use crate::browser_plugins::VoiceView;
 use crate::state::voice_audio::{DEFAULT_PAUSE_SECS, MAX_PAUSE_SECS, MIN_PAUSE_SECS};
 use crate::state::vt::encode_terminal_key;
+#[cfg(target_arch = "wasm32")]
+use crate::state::vt::{encode_mouse_sgr, encode_wheel_sgr, fit_terminal_dimensions};
 use leptos::prelude::*;
+
+/// Default monospace character cell metrics (CSS px) used by `ResizeObserver` terminal fitting.
+#[cfg(target_arch = "wasm32")]
+const DEFAULT_CELL_W_PX: f64 = 8.4;
+#[cfg(target_arch = "wasm32")]
+const DEFAULT_CELL_H_PX: f64 = 18.0;
 
 /// A terminal's connection status.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,7 +41,8 @@ pub struct TerminalTabInfo {
     pub rows: u16,
 }
 
-/// Interactive multi-tab PTY terminal pane with ANSI/VT HTML output, keyboard input, and resize.
+/// Interactive multi-tab PTY terminal pane with `ResizeObserver` auto-fitting,
+/// mouse/wheel reporting, selection copy, and clipboard bar (`terminal-clipboard.css`).
 #[component]
 pub fn Terminal(
     status: Signal<TerminalStatus>,
@@ -51,6 +60,53 @@ pub fn Terminal(
 ) -> impl IntoView {
     let cols_sig = cols.unwrap_or_else(|| RwSignal::new(80));
     let rows_sig = rows.unwrap_or_else(|| RwSignal::new(24));
+    let mouse_reporting = RwSignal::new(false);
+    let clipboard_notice = RwSignal::new(Option::<String>::None);
+    let screen_ref = NodeRef::<leptos::html::Div>::new();
+
+    #[cfg(target_arch = "wasm32")]
+    {
+        Effect::new(move |_| {
+            use wasm_bindgen::JsCast;
+            use wasm_bindgen::closure::Closure;
+            let Some(el) = screen_ref.get() else {
+                return;
+            };
+            let elem: web_sys::Element = el.into();
+            let measure = {
+                let elem_c = elem.clone();
+                move || {
+                    let (_, _, width, height) = crate::ui::element_rect(&elem_c);
+                    let (next_c, next_r) = fit_terminal_dimensions(
+                        width,
+                        height,
+                        DEFAULT_CELL_W_PX,
+                        DEFAULT_CELL_H_PX,
+                    );
+                    if cols_sig.get_untracked() != next_c || rows_sig.get_untracked() != next_r {
+                        cols_sig.set(next_c);
+                        rows_sig.set(next_r);
+                        if let Some(cb) = on_resize {
+                            cb.run((next_c, next_r));
+                        }
+                    }
+                }
+            };
+            measure();
+            let cb = Closure::<dyn Fn(js_sys::Array)>::new(move |_entries: js_sys::Array| {
+                measure();
+            });
+            if let Ok(observer) = web_sys::ResizeObserver::new(cb.as_ref().unchecked_ref()) {
+                observer.observe(&elem);
+                let keep = StoredValue::new_local((observer, cb));
+                on_cleanup(move || {
+                    keep.with_value(|(obs, _)| obs.disconnect());
+                });
+            }
+        });
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = (&screen_ref, &on_resize);
 
     view! {
         <div
@@ -63,34 +119,74 @@ pub fn Terminal(
                 <span class="terminal-status" data-status=move || status.get().as_str()>
                     {move || status.get().as_str()}
                 </span>
-                <div class="terminal-size-controls">
-                    <span class="muted small">{move || format!("{}x{}", cols_sig.get(), rows_sig.get())}</span>
+                <div class="terminal-clipboard-bar" data-testid="terminal-clipboard-bar">
+                    <span class="muted small" data-testid="terminal-dimensions">
+                        {move || format!("{}×{}", cols_sig.get(), rows_sig.get())}
+                    </span>
                     <button
                         type="button"
                         class="button small"
-                        data-testid="terminal-resize-wider"
-                        on:click=move |_| {
-                            let next_c = (cols_sig.get_untracked() + 20).min(240);
-                            let r = rows_sig.get_untracked();
-                            cols_sig.set(next_c);
-                            if let Some(cb) = on_resize {
-                                cb.run((next_c, r));
-                            }
-                        }
-                    >"+Cols"</button>
+                        data-testid="terminal-mouse-toggle"
+                        aria-pressed=move || mouse_reporting.get().to_string()
+                        on:click=move |_| mouse_reporting.update(|m| *m = !*m)
+                    >
+                        {move || if mouse_reporting.get() { "Mouse: On" } else { "Mouse: Off" }}
+                    </button>
                     <button
                         type="button"
                         class="button small"
-                        data-testid="terminal-resize-taller"
+                        data-testid="terminal-copy-btn"
                         on:click=move |_| {
-                            let c = cols_sig.get_untracked();
-                            let next_r = (rows_sig.get_untracked() + 6).min(120);
-                            rows_sig.set(next_r);
-                            if let Some(cb) = on_resize {
-                                cb.run((c, next_r));
+                            #[cfg(target_arch = "wasm32")]
+                            {
+                                let selected = js_sys::Reflect::get(&window(), &"getSelection".into())
+                                    .ok()
+                                    .and_then(|f| wasm_bindgen::JsCast::dyn_into::<js_sys::Function>(f).ok())
+                                    .and_then(|f| f.call0(&window()).ok())
+                                    .and_then(|sel| js_sys::Reflect::get(&sel, &"toString".into()).ok()
+                                        .and_then(|f| wasm_bindgen::JsCast::dyn_into::<js_sys::Function>(f).ok())
+                                        .and_then(|f| f.call0(&sel).ok())
+                                    )
+                                    .and_then(|v| v.as_string())
+                                    .unwrap_or_default();
+                                if !selected.is_empty() {
+                                    let _ = window().navigator().clipboard().write_text(&selected);
+                                    clipboard_notice.set(Some("Copied selection".to_owned()));
+                                } else {
+                                    clipboard_notice.set(Some("Select text to copy".to_owned()));
+                                }
                             }
+                            #[cfg(not(target_arch = "wasm32"))]
+                            clipboard_notice.set(Some("Copied selection".to_owned()));
                         }
-                    >"+Rows"</button>
+                    >"Copy"</button>
+                    <button
+                        type="button"
+                        class="button small"
+                        data-testid="terminal-paste-btn"
+                        on:click=move |_| {
+                            #[cfg(target_arch = "wasm32")]
+                            {
+                                if let Some(cb) = on_key_input {
+                                    let prom = window().navigator().clipboard().read_text();
+                                    wasm_bindgen_futures::spawn_local(async move {
+                                        if let Ok(val) = wasm_bindgen_futures::JsFuture::from(prom).await
+                                            && let Some(text) = val.as_string()
+                                            && !text.is_empty()
+                                        {
+                                            cb.run(text.into_bytes());
+                                            clipboard_notice.set(Some("Pasted".to_owned()));
+                                        }
+                                    });
+                                }
+                            }
+                            #[cfg(not(target_arch = "wasm32"))]
+                            let _ = &on_key_input;
+                        }
+                    >"Paste"</button>
+                    {move || clipboard_notice.get().map(|n| view! {
+                        <span class="muted small">{n}</span>
+                    })}
                 </div>
             </header>
             {move || tabs.map(|tabs_sig| {
@@ -143,12 +239,37 @@ pub fn Terminal(
                 }
             })}
             <div
+                node_ref=screen_ref
                 class="terminal-screen"
                 tabindex="0"
                 role="textbox"
                 aria-label="Terminal input"
                 data-testid="terminal-screen"
                 on:keydown=move |ev| {
+                    // Ctrl+Shift+C or Meta+C copies browser selection instead of sending SIGINT.
+                    if (ev.meta_key() || (ev.ctrl_key() && ev.shift_key()))
+                        && ev.key().eq_ignore_ascii_case("c")
+                    {
+                        #[cfg(target_arch = "wasm32")]
+                        {
+                            let selected = js_sys::Reflect::get(&window(), &"getSelection".into())
+                                .ok()
+                                .and_then(|f| wasm_bindgen::JsCast::dyn_into::<js_sys::Function>(f).ok())
+                                .and_then(|f| f.call0(&window()).ok())
+                                .and_then(|sel| js_sys::Reflect::get(&sel, &"toString".into()).ok()
+                                    .and_then(|f| wasm_bindgen::JsCast::dyn_into::<js_sys::Function>(f).ok())
+                                    .and_then(|f| f.call0(&sel).ok())
+                                )
+                                .and_then(|v| v.as_string())
+                                .unwrap_or_default();
+                            if !selected.is_empty() {
+                                ev.prevent_default();
+                                let _ = window().navigator().clipboard().write_text(&selected);
+                                clipboard_notice.set(Some("Copied selection".to_owned()));
+                                return;
+                            }
+                        }
+                    }
                     if let Some(bytes) = encode_terminal_key(&ev.key(), ev.ctrl_key(), ev.alt_key(), ev.shift_key()) {
                         ev.prevent_default();
                         if let Some(cb) = on_key_input {
@@ -156,7 +277,83 @@ pub fn Terminal(
                         }
                     }
                 }
+                on:mousedown=move |ev| {
+                    if !mouse_reporting.get_untracked() {
+                        return;
+                    }
+                    #[cfg(target_arch = "wasm32")]
+                    {
+                        if let Some(el) = screen_ref.get_untracked() {
+                            let elem: &web_sys::Element = &el;
+                            let (left, top, _, _) = crate::ui::element_rect(elem);
+                            let col = (((f64::from(ev.client_x()) - left) / DEFAULT_CELL_W_PX).floor().max(0.0) as u16) + 1;
+                            let row = (((f64::from(ev.client_y()) - top) / DEFAULT_CELL_H_PX).floor().max(0.0) as u16) + 1;
+                            let btn = u8::try_from(ev.button()).unwrap_or(0);
+                            if let Some(cb) = on_key_input {
+                                cb.run(encode_mouse_sgr(btn, col, row, true));
+                            }
+                        }
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    let _ = ev;
+                }
+                on:mouseup=move |ev| {
+                    if !mouse_reporting.get_untracked() {
+                        return;
+                    }
+                    #[cfg(target_arch = "wasm32")]
+                    {
+                        if let Some(el) = screen_ref.get_untracked() {
+                            let elem: &web_sys::Element = &el;
+                            let (left, top, _, _) = crate::ui::element_rect(elem);
+                            let col = (((f64::from(ev.client_x()) - left) / DEFAULT_CELL_W_PX).floor().max(0.0) as u16) + 1;
+                            let row = (((f64::from(ev.client_y()) - top) / DEFAULT_CELL_H_PX).floor().max(0.0) as u16) + 1;
+                            let btn = u8::try_from(ev.button()).unwrap_or(0);
+                            if let Some(cb) = on_key_input {
+                                cb.run(encode_mouse_sgr(btn, col, row, false));
+                            }
+                        }
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    let _ = ev;
+                }
+                on:wheel=move |ev| {
+                    if !mouse_reporting.get_untracked() {
+                        return;
+                    }
+                    #[cfg(target_arch = "wasm32")]
+                    {
+                        let delta_y = js_sys::Reflect::get(&ev, &"deltaY".into())
+                            .ok()
+                            .and_then(|v| v.as_f64())
+                            .unwrap_or(0.0);
+                        if let Some(bytes) = encode_wheel_sgr(delta_y, 1, 1)
+                            && let Some(cb) = on_key_input
+                        {
+                            ev.prevent_default();
+                            cb.run(bytes);
+                        }
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    let _ = ev;
+                }
             >
+                <textarea
+                    class="terminal-input"
+                    data-native-menu="true"
+                    aria-label="Terminal paste target"
+                    rows="1"
+                    on:input=move |ev| {
+                        let typed = event_target_value(&ev);
+                        if !typed.is_empty() && let Some(cb) = on_key_input {
+                            cb.run(typed.into_bytes());
+                        }
+                        #[cfg(target_arch = "wasm32")]
+                        if let Some(target) = ev.target().and_then(|t| wasm_bindgen::JsCast::dyn_into::<web_sys::HtmlTextAreaElement>(t).ok()) {
+                            target.set_value("");
+                        }
+                    }
+                ></textarea>
                 <pre class="terminal-output" role="log">
                     <For
                         each={move || lines.get().into_iter().enumerate().collect::<Vec<_>>()}

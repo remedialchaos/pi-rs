@@ -417,6 +417,30 @@ mod tests {
         assert!(layer_pos < markdown_pos);
         assert!(markdown_pos < style_pos);
 
+        for (plugin, selector) in [
+            ("artifacts", ".artifact-item"),
+            ("chat-mode", ".chat-mode-name"),
+            ("discord", ".discord-sheet"),
+            ("envs", ".env-sandbox"),
+            ("familiar", ".nav-marker > .nav-icon > .pi-logo"),
+            ("history", ".history-entries"),
+            ("logs", ".logs-sheet"),
+            ("ports", ".result-links"),
+            ("scope-prompt", ".scope-outline"),
+            ("sessions/sidebar", ".sidebar-root"),
+            ("settings", ".sheet.settings-window"),
+            ("telemetry", ".traces-shell"),
+            ("terminals", ".terminal-input[data-native-menu]"),
+            ("tree", ".tree-toc"),
+            ("views", ".views-workbench"),
+            ("voice", ".voice-chip"),
+        ] {
+            assert!(
+                p2_css.contains(selector),
+                "bundled p2.css missing plugin {plugin} rule {selector}"
+            );
+        }
+
         for font in REQUIRED_FONTS {
             assert!(
                 p2_css.contains(&format!("url(\"./{font}\")")),

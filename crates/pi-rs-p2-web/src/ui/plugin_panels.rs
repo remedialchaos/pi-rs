@@ -3,10 +3,71 @@
 //! `subagents`, `chat-mode`, `familiar`, `prompt`, `history`, `scope-prompt`.
 
 use crate::browser_plugins::{
-    ChatModeView, DevicesView, DiscordView, EnvsView, FamiliarView, LoginView, LogsView, PortsView,
-    PromptResourcesView, SubagentsView, TracesView,
+    ChatModeView, DevicesView, DiscordLinkPolicy, DiscordView, EnvSaveConfig, EnvsView,
+    FamiliarView, LoginView, LogsView, PortsView, PromptResourcesView, SandboxMountView,
+    SubagentsView, TracesView, compute_waterfall_bars, parse_trace_attribute_filters,
 };
 use leptos::prelude::*;
+
+/// Formats a picked DOM element descriptor chain into an upstream `<scope>` block.
+pub fn format_scope_block(
+    tag: &str,
+    id: Option<&str>,
+    role: Option<&str>,
+    testid: Option<&str>,
+    excerpt: &str,
+) -> String {
+    let mut attrs = Vec::new();
+    attrs.push(format!("tag=\"{}\"", tag.to_ascii_lowercase()));
+    if let Some(id) = id.filter(|s| !s.trim().is_empty()) {
+        attrs.push(format!("id=\"{}\"", id.trim()));
+    }
+    if let Some(role) = role.filter(|s| !s.trim().is_empty()) {
+        attrs.push(format!("role=\"{}\"", role.trim()));
+    }
+    if let Some(tid) = testid.filter(|s| !s.trim().is_empty()) {
+        attrs.push(format!("testid=\"{}\"", tid.trim()));
+    }
+    let clean_excerpt: String = excerpt
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(200)
+        .collect();
+    if clean_excerpt.is_empty() {
+        format!("<scope {} />", attrs.join(" "))
+    } else {
+        format!("<scope {}>\n{}\n</scope>", attrs.join(" "), clean_excerpt)
+    }
+}
+
+/// Parses multiline `host:guest[:ro]` mount lines for Gondolin sandbox configuration.
+pub fn parse_sandbox_mounts(input: &str) -> Vec<SandboxMountView> {
+    input
+        .lines()
+        .filter_map(|line| {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            let mut parts = trimmed.split(':');
+            let host = parts.next()?.trim();
+            let guest = parts.next()?.trim();
+            let readonly = parts
+                .next()
+                .is_some_and(|mode| mode.trim().eq_ignore_ascii_case("ro"));
+            if host.is_empty() || guest.is_empty() {
+                return None;
+            }
+            Some(SandboxMountView {
+                host: host.to_owned(),
+                guest: guest.to_owned(),
+                readonly,
+            })
+        })
+        .collect()
+}
 
 #[component]
 pub fn LoginPanel(
@@ -134,16 +195,29 @@ pub fn DiscordPanel(
     on_close: Callback<()>,
     on_add_bot: Callback<String>,
     on_remove_bot: Callback<String>,
-    on_link: Callback<(String, String, String, String)>,
+    on_link: Callback<(String, String, String, String, DiscordLinkPolicy)>,
     on_unlink: Callback<String>,
+    #[prop(optional)] on_load_server: Option<Callback<(String, String)>>,
+    #[prop(optional)] on_update_link: Option<Callback<(String, DiscordLinkPolicy)>>,
 ) -> impl IntoView {
     let token = RwSignal::new(String::new());
-    let bot_id = RwSignal::new(String::new());
+    let default_bot = view_state
+        .bots
+        .first()
+        .map(|b| b.id.clone())
+        .unwrap_or_default();
+    let bot_id = RwSignal::new(default_bot);
     let guild_id = RwSignal::new(String::new());
     let channel_id = RwSignal::new(String::new());
+    let lock_policy = RwSignal::new(false);
+    let sandbox_policy = RwSignal::new(false);
+    let wake_mode = RwSignal::new("mentions".to_owned());
+
+    let bots_for_picker = view_state.bots.clone();
+    let server_channels = view_state.server_channels.clone();
 
     view! {
-        <div class="sheet" role="dialog" aria-label="Discord" data-testid="panel-discord">
+        <div class="sheet discord-sheet" role="dialog" aria-label="Discord" data-testid="panel-discord">
             <button type="button" class="sheet-head" data-testid="side-panel-close" on:click=move |_| on_close.run(())>"Discord ×"</button>
             {err.map(|e| view! { <p class="muted small">{format!("Unavailable: {e}")}</p> })}
             <form
@@ -165,43 +239,220 @@ pub fn DiscordPanel(
                 />
                 <button type="submit" class="button small">"Add Bot"</button>
             </form>
-            <ul class="plugin-list">
+            <ul class="plugin-list" data-testid="discord-bots">
                 {view_state.bots.into_iter().map(|b| {
                     let bid = b.id.clone();
+                    let guild_count = b.guilds.len();
+                    let avatar_src = b.avatar_url.as_ref().map(|url| {
+                        format!("/discord/avatar?bot={}&v={}", b.id, url)
+                    });
                     view! {
-                        <li class="row-actions">
-                            <span>{format!("{} [{}]", b.label, b.status)}</span>
-                            <button type="button" class="button small" on:click=move |_| on_remove_bot.run(bid.clone())>"Remove"</button>
+                        <li class="discord-bot-card">
+                            <div class="discord-identity row-actions">
+                                {avatar_src.map(|src| view! {
+                                    <img class="discord-avatar" src=src alt=b.label.clone() />
+                                })}
+                                <span>
+                                    <strong>{b.label}</strong>
+                                    <small class="muted">{format!(" [{} · {} server{}]", b.status, guild_count, if guild_count == 1 { "" } else { "s" })}</small>
+                                </span>
+                                <button type="button" class="button small" on:click=move |_| on_remove_bot.run(bid.clone())>"Remove"</button>
+                            </div>
+                            {b.permissions.map(|perms| view! {
+                                <p class="small muted">{format!("Permissions: {perms}")}</p>
+                            })}
+                            {b.invite_url.map(|inv| view! {
+                                <div class="discord-invite row-actions">
+                                    <input class="input mono small" readonly=true value=inv.clone() aria-label="Bot invite link" />
+                                    <a class="button small" href=inv target="_blank" rel="noreferrer">"Invite"</a>
+                                </div>
+                            })}
                         </li>
                     }
                 }).collect_view()}
             </ul>
-            {active_session.map(|sid| view! {
-                <form
-                    class="panel-form"
-                    on:submit=move |ev| {
-                        ev.prevent_default();
-                        on_link.run((
-                            sid.clone(),
-                            bot_id.get_untracked(),
-                            guild_id.get_untracked(),
-                            channel_id.get_untracked(),
-                        ));
-                    }
-                >
-                    <input type="text" placeholder="Bot ID" prop:value=move || bot_id.get() on:input=move |ev| bot_id.set(event_target_value(&ev)) />
-                    <input type="text" placeholder="Guild ID" prop:value=move || guild_id.get() on:input=move |ev| guild_id.set(event_target_value(&ev)) />
-                    <input type="text" placeholder="Channel ID" prop:value=move || channel_id.get() on:input=move |ev| channel_id.set(event_target_value(&ev)) />
-                    <button type="submit" class="button small">"Link Session"</button>
-                </form>
+            {active_session.map(|sid| {
+                let bots_p = bots_for_picker.clone();
+                let bots_g = bots_for_picker.clone();
+                let bots_c = bots_for_picker.clone();
+                let srv_chans = server_channels.clone();
+                view! {
+                    <form
+                        class="panel-form discord-link-form"
+                        data-testid="discord-link-form"
+                        on:submit=move |ev| {
+                            ev.prevent_default();
+                            let policy = DiscordLinkPolicy {
+                                lock: lock_policy.get_untracked(),
+                                sandbox: sandbox_policy.get_untracked(),
+                                wake: wake_mode.get_untracked(),
+                            };
+                            on_link.run((
+                                sid.clone(),
+                                bot_id.get_untracked(),
+                                guild_id.get_untracked(),
+                                channel_id.get_untracked(),
+                                policy,
+                            ));
+                        }
+                    >
+                        {if !bots_p.is_empty() {
+                            view! {
+                                <select
+                                    data-testid="discord-bot-select"
+                                    prop:value=move || bot_id.get()
+                                    on:change=move |ev| {
+                                        bot_id.set(event_target_value(&ev));
+                                        guild_id.set(String::new());
+                                        channel_id.set(String::new());
+                                    }
+                                >
+                                    <option value="">"-- select bot --"</option>
+                                    {bots_p.into_iter().map(|b| {
+                                        let id = b.id.clone();
+                                        view! { <option value=id>{b.label}</option> }
+                                    }).collect_view()}
+                                </select>
+                            }.into_any()
+                        } else {
+                            view! {
+                                <input type="text" placeholder="Bot ID" prop:value=move || bot_id.get() on:input=move |ev| bot_id.set(event_target_value(&ev)) />
+                            }.into_any()
+                        }}
+                        {move || {
+                            let selected_bot = bot_id.get();
+                            let guilds: Vec<_> = bots_g
+                                .iter()
+                                .find(|b| b.id == selected_bot)
+                                .map(|b| b.guilds.clone())
+                                .unwrap_or_default();
+                            if !guilds.is_empty() {
+                                view! {
+                                    <select
+                                        data-testid="discord-guild-select"
+                                        prop:value=move || guild_id.get()
+                                        on:change=move |ev| {
+                                            let g = event_target_value(&ev);
+                                            guild_id.set(g.clone());
+                                            channel_id.set(String::new());
+                                            if !g.is_empty() && let Some(cb) = on_load_server {
+                                                cb.run((bot_id.get_untracked(), g));
+                                            }
+                                        }
+                                    >
+                                        <option value="">"-- select guild --"</option>
+                                        {guilds.into_iter().map(|g| {
+                                            let gid = g.id.clone();
+                                            view! { <option value=gid>{g.name}</option> }
+                                        }).collect_view()}
+                                    </select>
+                                }.into_any()
+                            } else {
+                                view! {
+                                    <input type="text" placeholder="Guild ID" prop:value=move || guild_id.get() on:input=move |ev| guild_id.set(event_target_value(&ev)) />
+                                }.into_any()
+                            }
+                        }}
+                        {move || {
+                            let selected_bot = bot_id.get();
+                            let selected_guild = guild_id.get();
+                            let mut chans: Vec<_> = bots_c
+                                .iter()
+                                .find(|b| b.id == selected_bot)
+                                .and_then(|b| b.guilds.iter().find(|g| g.id == selected_guild))
+                                .map(|g| g.channels.clone())
+                                .unwrap_or_default();
+                            if chans.is_empty() {
+                                chans = srv_chans.clone();
+                            }
+                            if !chans.is_empty() {
+                                view! {
+                                    <select
+                                        data-testid="discord-channel-select"
+                                        prop:value=move || channel_id.get()
+                                        on:change=move |ev| channel_id.set(event_target_value(&ev))
+                                    >
+                                        <option value="">"-- select channel --"</option>
+                                        {chans.into_iter().map(|c| {
+                                            let cid = c.id.clone();
+                                            view! { <option value=cid>{format!("#{}", c.name)}</option> }
+                                        }).collect_view()}
+                                    </select>
+                                }.into_any()
+                            } else {
+                                view! {
+                                    <input type="text" placeholder="Channel ID" prop:value=move || channel_id.get() on:input=move |ev| channel_id.set(event_target_value(&ev)) />
+                                }.into_any()
+                            }
+                        }}
+                        <div class="discord-policy-controls" data-testid="discord-policy-controls">
+                            <label class="check small">
+                                <input
+                                    type="checkbox"
+                                    data-testid="discord-lock-toggle"
+                                    prop:checked=move || lock_policy.get()
+                                    on:change=move |ev| lock_policy.set(event_target_checked(&ev))
+                                />
+                                "Lock session"
+                            </label>
+                            <label class="check small">
+                                <input
+                                    type="checkbox"
+                                    data-testid="discord-sandbox-toggle"
+                                    prop:checked=move || sandbox_policy.get()
+                                    on:change=move |ev| sandbox_policy.set(event_target_checked(&ev))
+                                />
+                                "Require sandbox"
+                            </label>
+                            <label class="field small">
+                                <span>"Wake mode"</span>
+                                <select
+                                    data-testid="discord-wake-select"
+                                    prop:value=move || wake_mode.get()
+                                    on:change=move |ev| wake_mode.set(event_target_value(&ev))
+                                >
+                                    <option value="mentions">"Mentions"</option>
+                                    <option value="anyone">"Anyone in channel"</option>
+                                    <option value="roles">"Allowed roles / users"</option>
+                                </select>
+                            </label>
+                        </div>
+                        <button type="submit" class="button small primary">"Link Session"</button>
+                    </form>
+                }
             })}
             <ul class="plugin-list">
                 {view_state.bindings.into_iter().map(|b| {
-                    let sid = b.session.clone();
+                    let sid_unlink = b.session.clone();
+                    let sid_upd = b.session.clone();
+                    let g_disp = b.guild_name.unwrap_or(b.guild);
+                    let c_disp = b.channel_name.unwrap_or(b.channel);
+                    let cur_lock = b.lock;
+                    let cur_sandbox = b.sandbox;
+                    let cur_wake = b.wake.clone();
                     view! {
                         <li class="row-actions">
-                            <span>{format!("{} -> {}:{}", b.session, b.guild, b.channel)}</span>
-                            <button type="button" class="button small" on:click=move |_| on_unlink.run(sid.clone())>"Unlink"</button>
+                            <span class="small">
+                                {format!("{} -> {}:#{} [wake={}, lock={}, sandbox={}]", b.session, g_disp, c_disp, b.wake, cur_lock, cur_sandbox)}
+                            </span>
+                            {on_update_link.map(|cb| {
+                                let next_wake = if cur_wake == "anyone" { "mentions" } else { "anyone" }.to_owned();
+                                view! {
+                                    <button
+                                        type="button"
+                                        class="button small"
+                                        on:click=move |_| cb.run((
+                                            sid_upd.clone(),
+                                            DiscordLinkPolicy {
+                                                lock: !cur_lock,
+                                                sandbox: cur_sandbox,
+                                                wake: next_wake.clone(),
+                                            },
+                                        ))
+                                    >"Toggle Lock"</button>
+                                }
+                            })}
+                            <button type="button" class="button small" on:click=move |_| on_unlink.run(sid_unlink.clone())>"Unlink"</button>
                         </li>
                     }
                 }).collect_view()}
@@ -210,64 +461,281 @@ pub fn DiscordPanel(
     }
 }
 
+/// Input tuple for saving a sandbox secret: `(sandbox, name, value, hosts)`.
+pub type SandboxSecretInput = (String, String, String, Vec<String>);
+
 #[component]
 pub fn EnvsPanel(
     view_state: EnvsView,
     err: Option<String>,
     on_close: Callback<()>,
-    on_save: Callback<(String, String)>,
+    on_save: Callback<EnvSaveConfig>,
     on_test: Callback<String>,
     on_delete: Callback<String>,
     on_generate_key: Callback<String>,
     on_sandbox_start: Callback<String>,
     on_sandbox_stop: Callback<String>,
+    #[prop(optional)] on_sandbox_reset_disk: Option<Callback<String>>,
+    #[prop(optional)] on_list_directory: Option<Callback<(String, String)>>,
+    #[prop(optional)] on_list_secrets: Option<Callback<String>>,
+    #[prop(optional)] on_set_secret: Option<Callback<SandboxSecretInput>>,
+    #[prop(optional)] on_delete_secret: Option<Callback<(String, String)>>,
 ) -> impl IntoView {
+    let env_kind = RwSignal::new("ssh".to_owned());
     let env_name = RwSignal::new(String::new());
     let env_host = RwSignal::new(String::new());
+    let env_port = RwSignal::new("22".to_owned());
+    let env_user = RwSignal::new(String::new());
+    let env_key = RwSignal::new(String::new());
+    let env_proxy = RwSignal::new(String::new());
+    let sb_image = RwSignal::new(String::new());
+    let sb_mounts = RwSignal::new(String::new());
+    let sb_allow_hosts = RwSignal::new(String::new());
+    let sb_cpus = RwSignal::new("2".to_owned());
+    let sb_memory_mb = RwSignal::new("2048".to_owned());
+    let sb_disk_gb = RwSignal::new("32".to_owned());
+
+    let sec_name = RwSignal::new(String::new());
+    let sec_val = RwSignal::new(String::new());
+    let sec_hosts = RwSignal::new(String::new());
+
+    let dir_env = view_state.dir_env.clone();
+    let dir_path = view_state.dir_path.clone();
+    let dir_entries = view_state.dir_entries.clone();
+    let secrets_sandbox = view_state.secrets_sandbox.clone();
+    let secrets = view_state.secrets.clone();
 
     view! {
-        <div class="sheet" role="dialog" aria-label="Environments" data-testid="panel-envs">
+        <div class="sheet env-sheet" role="dialog" aria-label="Environments" data-testid="panel-envs">
             <button type="button" class="sheet-head" data-testid="side-panel-close" on:click=move |_| on_close.run(())>"Environments ×"</button>
             {err.or(view_state.failure).map(|e| view! { <p class="muted small">{format!("Status: {e}")}</p> })}
             {view_state.last_result.map(|res| view! { <p class="small">{res}</p> })}
             <form
-                class="panel-form"
+                class="panel-form env-form"
+                data-testid="envs-form"
                 on:submit=move |ev| {
                     ev.prevent_default();
                     let name = env_name.get_untracked().trim().to_owned();
                     let host = env_host.get_untracked().trim().to_owned();
-                    if !name.is_empty() && !host.is_empty() {
-                        on_save.run((name, host));
-                        env_name.set(String::new());
-                        env_host.set(String::new());
+                    if name.is_empty() || host.is_empty() {
+                        return;
                     }
+                    let kind = env_kind.get_untracked();
+                    let cfg = EnvSaveConfig {
+                        name,
+                        kind: kind.clone(),
+                        host,
+                        port: env_port.get_untracked().trim().parse::<u16>().ok(),
+                        user: Some(env_user.get_untracked()).filter(|s| !s.trim().is_empty()),
+                        identity_file: Some(env_key.get_untracked()).filter(|s| !s.trim().is_empty()),
+                        proxy: Some(env_proxy.get_untracked()).filter(|s| !s.trim().is_empty()),
+                        image: Some(sb_image.get_untracked()).filter(|s| !s.trim().is_empty()),
+                        mounts: parse_sandbox_mounts(&sb_mounts.get_untracked()),
+                        allow_hosts: sb_allow_hosts
+                            .get_untracked()
+                            .split(|c: char| c.is_whitespace() || c == ',')
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                            .collect(),
+                        cpus: sb_cpus.get_untracked().trim().parse::<u32>().ok(),
+                        memory_mb: sb_memory_mb.get_untracked().trim().parse::<u32>().ok(),
+                        disk_gb: sb_disk_gb.get_untracked().trim().parse::<u32>().ok(),
+                    };
+                    on_save.run(cfg);
+                    env_name.set(String::new());
+                    env_host.set(String::new());
                 }
             >
-                <input type="text" placeholder="Env name" prop:value=move || env_name.get() on:input=move |ev| env_name.set(event_target_value(&ev)) />
-                <input type="text" placeholder="SSH host / sandbox" prop:value=move || env_host.get() on:input=move |ev| env_host.set(event_target_value(&ev)) />
-                <button type="submit" class="button small">"Save Env"</button>
+                <select
+                    data-testid="env-kind-select"
+                    prop:value=move || env_kind.get()
+                    on:change=move |ev| env_kind.set(event_target_value(&ev))
+                >
+                    <option value="ssh">"SSH Host"</option>
+                    <option value="gondolin">"Gondolin Sandbox"</option>
+                </select>
+                <input type="text" placeholder="Env name" data-testid="env-name-input" prop:value=move || env_name.get() on:input=move |ev| env_name.set(event_target_value(&ev)) />
+                <input
+                    type="text"
+                    placeholder=move || if env_kind.get() == "gondolin" { "Host SSH env name" } else { "SSH hostname" }
+                    data-testid="env-host-input"
+                    prop:value=move || env_host.get()
+                    on:input=move |ev| env_host.set(event_target_value(&ev))
+                />
+                {move || {
+                    if env_kind.get() == "gondolin" {
+                        view! {
+                            <div class="env-sandbox-fields" data-testid="env-gondolin-fields">
+                                <input type="text" placeholder="Sandbox image (optional)" prop:value=move || sb_image.get() on:input=move |ev| sb_image.set(event_target_value(&ev)) />
+                                <textarea rows="2" placeholder="Mounts (host:guest[:ro] per line)" prop:value=move || sb_mounts.get() on:input=move |ev| sb_mounts.set(event_target_value(&ev))></textarea>
+                                <textarea rows="2" placeholder="Allowed hosts (one per line)" prop:value=move || sb_allow_hosts.get() on:input=move |ev| sb_allow_hosts.set(event_target_value(&ev))></textarea>
+                                <div class="row-actions">
+                                    <input type="number" min="1" max="64" placeholder="CPUs" prop:value=move || sb_cpus.get() on:input=move |ev| sb_cpus.set(event_target_value(&ev)) />
+                                    <input type="number" min="256" placeholder="Memory MB" prop:value=move || sb_memory_mb.get() on:input=move |ev| sb_memory_mb.set(event_target_value(&ev)) />
+                                    <input type="number" min="1" placeholder="Disk GB" prop:value=move || sb_disk_gb.get() on:input=move |ev| sb_disk_gb.set(event_target_value(&ev)) />
+                                </div>
+                            </div>
+                        }.into_any()
+                    } else {
+                        view! {
+                            <div class="env-ssh-fields" data-testid="env-ssh-fields">
+                                <input type="number" min="1" max="65535" placeholder="Port (22)" prop:value=move || env_port.get() on:input=move |ev| env_port.set(event_target_value(&ev)) />
+                                <input type="text" placeholder="SSH user" prop:value=move || env_user.get() on:input=move |ev| env_user.set(event_target_value(&ev)) />
+                                <input type="text" placeholder="Identity key path" prop:value=move || env_key.get() on:input=move |ev| env_key.set(event_target_value(&ev)) />
+                                <input type="text" placeholder="Proxy / Jump host (optional)" prop:value=move || env_proxy.get() on:input=move |ev| env_proxy.set(event_target_value(&ev)) />
+                            </div>
+                        }.into_any()
+                    }
+                }}
+                <button type="submit" class="button small primary">"Save Env"</button>
             </form>
             <ul class="plugin-list">
                 {view_state.envs.into_iter().map(|e| {
+                    let is_sb = e.kind == "gondolin";
                     let n_test = e.name.clone();
                     let n_key = e.name.clone();
                     let n_del = e.name.clone();
                     let n_start = e.name.clone();
                     let n_stop = e.name.clone();
+                    let n_reset = e.name.clone();
+                    let n_dir = e.name.clone();
+                    let n_sec = e.name.clone();
+                    let detail = if is_sb {
+                        format!(
+                            "{} (gondolin on {} · {}cpu/{}MB/{}GB) {}",
+                            e.name,
+                            e.host.as_deref().unwrap_or(""),
+                            e.cpus.unwrap_or(2),
+                            e.memory_mb.unwrap_or(2048),
+                            e.disk_gb.unwrap_or(32),
+                            e.status.as_deref().unwrap_or("")
+                        )
+                    } else {
+                        format!(
+                            "{} (ssh {}@{}:{}) {}",
+                            e.name,
+                            e.user.as_deref().unwrap_or("user"),
+                            e.host.as_deref().unwrap_or(""),
+                            e.port.unwrap_or(22),
+                            e.status.as_deref().unwrap_or("")
+                        )
+                    };
                     view! {
                         <li class="env-row">
-                            <span>{format!("{} ({}) {}", e.name, e.kind, e.status.as_deref().unwrap_or(""))}</span>
+                            <span class="small">{detail}</span>
                             <div class="row-actions">
                                 <button type="button" class="button small" on:click=move |_| on_test.run(n_test.clone())>"Test"</button>
                                 <button type="button" class="button small" on:click=move |_| on_generate_key.run(n_key.clone())>"Key"</button>
-                                <button type="button" class="button small" on:click=move |_| on_sandbox_start.run(n_start.clone())>"Start"</button>
-                                <button type="button" class="button small" on:click=move |_| on_sandbox_stop.run(n_stop.clone())>"Stop"</button>
+                                {on_list_directory.map(|cb| view! {
+                                    <button type="button" class="button small" on:click=move |_| cb.run((n_dir.clone(), "~".to_owned()))>"Browse Dir"</button>
+                                })}
+                                {is_sb.then(|| view! {
+                                    <>
+                                        <button type="button" class="button small" on:click=move |_| on_sandbox_start.run(n_start.clone())>"Start"</button>
+                                        <button type="button" class="button small" on:click=move |_| on_sandbox_stop.run(n_stop.clone())>"Stop"</button>
+                                        {on_sandbox_reset_disk.map(|cb| view! {
+                                            <button type="button" class="button small" on:click=move |_| cb.run(n_reset.clone())>"Reset Disk"</button>
+                                        })}
+                                        {on_list_secrets.map(|cb| view! {
+                                            <button type="button" class="button small" on:click=move |_| cb.run(n_sec.clone())>"Secrets"</button>
+                                        })}
+                                    </>
+                                })}
                                 <button type="button" class="button small" on:click=move |_| on_delete.run(n_del.clone())>"Delete"</button>
                             </div>
                         </li>
                     }
                 }).collect_view()}
             </ul>
+            {dir_env.map(|env| {
+                let env_up = env.clone();
+                let parent_path = dir_path
+                    .rsplit_once('/')
+                    .map(|(p, _)| if p.is_empty() { "/".to_owned() } else { p.to_owned() })
+                    .unwrap_or_else(|| "~".to_owned());
+                view! {
+                    <div class="env-dir-picker" data-testid="env-dir-picker">
+                        <p class="small muted">{format!("Remote directory ({env}): {dir_path}")}</p>
+                        {on_list_directory.map(|cb| view! {
+                            <button type="button" class="button small" on:click=move |_| cb.run((env_up.clone(), parent_path.clone()))>".. Up"</button>
+                        })}
+                        <ul class="plugin-list">
+                            {dir_entries.into_iter().map(|(entry, is_dir)| {
+                                let env_c = env.clone();
+                                let next_path = if dir_path.is_empty() || dir_path == "~" {
+                                    entry.clone()
+                                } else {
+                                    format!("{}/{}", dir_path.trim_end_matches('/'), entry)
+                                };
+                                view! {
+                                    <li>
+                                        <button
+                                            type="button"
+                                            disabled=!is_dir
+                                            on:click=move |_| {
+                                                if let Some(cb) = on_list_directory {
+                                                    cb.run((env_c.clone(), next_path.clone()));
+                                                }
+                                            }
+                                        >{if is_dir { format!("{entry}/") } else { entry }}</button>
+                                    </li>
+                                }
+                            }).collect_view()}
+                        </ul>
+                    </div>
+                }
+            })}
+            {secrets_sandbox.map(|sb| {
+                let sb_save = sb.clone();
+                view! {
+                    <div class="sandbox-secrets" data-testid="env-sandbox-secrets">
+                        <p class="small muted">{format!("Sandbox secrets for {sb} (p2.sandbox-secrets)")}</p>
+                        <ul class="plugin-list">
+                            {secrets.into_iter().map(|s| {
+                                let sb_del = sb.clone();
+                                let sname = s.name.clone();
+                                view! {
+                                    <li class="row-actions">
+                                        <span class="mono small">{format!("{} → {}", s.name, s.hosts.join(", "))}</span>
+                                        {on_delete_secret.map(|cb| view! {
+                                            <button type="button" class="button small" on:click=move |_| cb.run((sb_del.clone(), sname.clone()))>"Delete"</button>
+                                        })}
+                                    </li>
+                                }
+                            }).collect_view()}
+                        </ul>
+                        {on_set_secret.map(|cb| view! {
+                            <form
+                                class="panel-form"
+                                on:submit=move |ev| {
+                                    ev.prevent_default();
+                                    let name = sec_name.get_untracked().trim().to_ascii_uppercase();
+                                    let val = sec_val.get_untracked();
+                                    let hosts: Vec<String> = sec_hosts
+                                        .get_untracked()
+                                        .split(|c: char| c.is_whitespace() || c == ',')
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .map(str::to_owned)
+                                        .collect();
+                                    if !name.is_empty() && !hosts.is_empty() {
+                                        cb.run((sb_save.clone(), name, val, hosts));
+                                        sec_name.set(String::new());
+                                        sec_val.set(String::new());
+                                        sec_hosts.set(String::new());
+                                    }
+                                }
+                            >
+                                <input type="text" placeholder="SECRET_NAME" prop:value=move || sec_name.get() on:input=move |ev| sec_name.set(event_target_value(&ev)) />
+                                <input type="password" placeholder="Secret value" prop:value=move || sec_val.get() on:input=move |ev| sec_val.set(event_target_value(&ev)) />
+                                <input type="text" placeholder="Allowed hosts (comma-separated)" prop:value=move || sec_hosts.get() on:input=move |ev| sec_hosts.set(event_target_value(&ev)) />
+                                <button type="submit" class="button small">"Save Secret"</button>
+                            </form>
+                        })}
+                    </div>
+                }
+            })}
         </div>
     }
 }
@@ -377,39 +845,239 @@ pub fn TelemetryPanel(
     view_state: TracesView,
     err: Option<String>,
     on_close: Callback<()>,
-    on_find_traces: Callback<String>,
+    on_find_traces: Callback<(String, String, bool)>,
     on_get_trace: Callback<String>,
+    #[prop(optional)] on_find_metrics: Option<Callback<String>>,
 ) -> impl IntoView {
+    let tab = RwSignal::new("traces");
     let query = RwSignal::new(String::new());
+    let attr_filter = RwSignal::new(String::new());
+    let errors_only = RwSignal::new(false);
+    let filter_err = RwSignal::new(Option::<String>::None);
+    let expanded_span = RwSignal::new(Option::<String>::None);
+    let metric_query = RwSignal::new(String::new());
+
+    let detail = view_state.selected_detail.clone();
+    let fallback_raw = view_state.selected_trace.clone();
+    let metrics = view_state.metrics.clone();
+
     view! {
-        <div class="sheet" role="dialog" aria-label="Telemetry" data-testid="panel-telemetry">
+        <div class="sheet traces-shell" role="dialog" aria-label="Telemetry" data-testid="panel-telemetry">
             <button type="button" class="sheet-head" data-testid="side-panel-close" on:click=move |_| on_close.run(())>"Telemetry ×"</button>
             {err.map(|e| view! { <p class="muted small">{format!("Unavailable: {e}")}</p> })}
-            <form
-                class="panel-form"
-                on:submit=move |ev| {
-                    ev.prevent_default();
-                    on_find_traces.run(query.get_untracked());
-                }
-            >
-                <input type="search" placeholder="Trace name filter" prop:value=move || query.get() on:input=move |ev| query.set(event_target_value(&ev)) />
-                <button type="submit" class="button small">"Find Traces"</button>
-            </form>
-            <ul class="plugin-list">
-                {view_state.traces.into_iter().map(|t| {
-                    let tid = t.trace_id.clone();
-                    view! {
-                        <li>
-                            <button type="button" on:click=move |_| on_get_trace.run(tid.clone())>
-                                {format!("{} ({}ms · {})", t.name, t.duration_ms, t.status)}
-                            </button>
-                        </li>
+            <div class="row-actions" role="tablist">
+                <button
+                    type="button"
+                    role="tab"
+                    class="button small"
+                    aria-selected=move || (tab.get() == "traces").to_string()
+                    on:click=move |_| tab.set("traces")
+                >"Traces"</button>
+                <button
+                    type="button"
+                    role="tab"
+                    class="button small"
+                    data-testid="telemetry-metrics-tab"
+                    aria-selected=move || (tab.get() == "metrics").to_string()
+                    on:click=move |_| {
+                        tab.set("metrics");
+                        if let Some(cb) = on_find_metrics {
+                            cb.run(metric_query.get_untracked());
+                        }
                     }
-                }).collect_view()}
-            </ul>
-            {view_state.selected_trace.map(|detail| view! {
-                <pre class="trace-detail">{detail}</pre>
-            })}
+                >"Metrics"</button>
+            </div>
+            {move || {
+                if tab.get() == "metrics" {
+                    let metrics_list = metrics.clone();
+                    view! {
+                        <div class="telemetry-metrics" data-testid="telemetry-metrics">
+                            <form
+                                class="panel-form"
+                                on:submit=move |ev| {
+                                    ev.prevent_default();
+                                    if let Some(cb) = on_find_metrics {
+                                        cb.run(metric_query.get_untracked());
+                                    }
+                                }
+                            >
+                                <input
+                                    type="search"
+                                    placeholder="Metric name filter"
+                                    prop:value=move || metric_query.get()
+                                    on:input=move |ev| metric_query.set(event_target_value(&ev))
+                                />
+                                <button type="submit" class="button small">"Load Metrics"</button>
+                            </form>
+                            {if metrics_list.is_empty() {
+                                view! { <p class="small muted">"No metrics recorded."</p> }.into_any()
+                            } else {
+                                view! {
+                                    <ul class="plugin-list">
+                                        {metrics_list.into_iter().map(|m| {
+                                            let labels = m
+                                                .labels
+                                                .into_iter()
+                                                .map(|(k, v)| format!("{k}={v}"))
+                                                .collect::<Vec<_>>()
+                                                .join(", ");
+                                            view! {
+                                                <li class="metric-row">
+                                                    <strong>{m.name}</strong>
+                                                    <span class="mono small">{format!(" {:.2}{}", m.value, m.unit)}</span>
+                                                    {(!labels.is_empty()).then(|| view! {
+                                                        <span class="muted small">{format!(" ({labels})")}</span>
+                                                    })}
+                                                </li>
+                                            }
+                                        }).collect_view()}
+                                    </ul>
+                                }.into_any()
+                            }}
+                        </div>
+                    }.into_any()
+                } else {
+                    let traces_list = view_state.traces.clone();
+                    let detail_c = detail.clone();
+                    let raw_c = fallback_raw.clone();
+                    view! {
+                        <div class="traces">
+                            <form
+                                class="panel-form traces-form"
+                                on:submit=move |ev| {
+                                    ev.prevent_default();
+                                    let attrs = attr_filter.get_untracked();
+                                    if let Err(msg) = parse_trace_attribute_filters(&attrs) {
+                                        filter_err.set(Some(msg));
+                                        return;
+                                    }
+                                    filter_err.set(None);
+                                    on_find_traces.run((
+                                        query.get_untracked(),
+                                        attrs,
+                                        errors_only.get_untracked(),
+                                    ));
+                                }
+                            >
+                                <input
+                                    type="search"
+                                    placeholder="Span name filter (chord.hold, pi.durable…)"
+                                    data-testid="telemetry-name-input"
+                                    prop:value=move || query.get()
+                                    on:input=move |ev| query.set(event_target_value(&ev))
+                                />
+                                <input
+                                    type="text"
+                                    placeholder="Attributes: key=value, …"
+                                    data-testid="telemetry-attr-input"
+                                    prop:value=move || attr_filter.get()
+                                    on:input=move |ev| attr_filter.set(event_target_value(&ev))
+                                />
+                                <div class="traces-form-row">
+                                    <label class="traces-errors small">
+                                        <input
+                                            type="checkbox"
+                                            prop:checked=move || errors_only.get()
+                                            on:change=move |ev| errors_only.set(event_target_checked(&ev))
+                                        />
+                                        "Errors only"
+                                    </label>
+                                    <button type="submit" class="button small">"Find Traces"</button>
+                                </div>
+                            </form>
+                            {move || filter_err.get().map(|m| view! { <p class="notice error small">{m}</p> })}
+                            <ul class="plugin-list traces-list">
+                                {traces_list.into_iter().map(|t| {
+                                    let tid = t.trace_id.clone();
+                                    let failed = t.errors > 0 || t.status == "error";
+                                    view! {
+                                        <li>
+                                            <button type="button" class="traces-row" on:click=move |_| on_get_trace.run(tid.clone())>
+                                                <span class="traces-row-name">
+                                                    {failed.then(|| view! { <span class="traces-failed">"Failed "</span> })}
+                                                    {t.name}
+                                                </span>
+                                                <span class="traces-row-meta small muted">
+                                                    {format!("{}ms · {} spans · {}", t.duration_ms, t.spans, t.status)}
+                                                </span>
+                                            </button>
+                                        </li>
+                                    }
+                                }).collect_view()}
+                            </ul>
+                            {if let Some(trace) = detail_c {
+                                let bars = compute_waterfall_bars(&trace);
+                                view! {
+                                    <div class="traces-detail" data-testid="telemetry-waterfall">
+                                        <p class="traces-summary small muted">
+                                            {format!("Trace {} · {} spans{}", trace.trace_id, trace.spans.len(), if trace.truncated { " (truncated)" } else { "" })}
+                                        </p>
+                                        <ul class="traces-tree">
+                                            {bars.into_iter().map(|bar| {
+                                                let sid = bar.span.id.clone();
+                                                let sid_toggle = sid.clone();
+                                                let sid_open = sid.clone();
+                                                let failed = bar.span.status == "error";
+                                                let indent_style = format!("padding-left: {}px", bar.span.depth.min(8) * 12);
+                                                let bar_style = format!(
+                                                    "margin-left: {:.2}%; width: {:.2}%",
+                                                    bar.offset_pct, bar.width_pct
+                                                );
+                                                let attrs = bar.span.attributes.clone();
+                                                view! {
+                                                    <li class="traces-span-row" data-span-id=sid>
+                                                        <button
+                                                            type="button"
+                                                            class="traces-span-head"
+                                                            style=indent_style
+                                                            on:click=move |_| {
+                                                                expanded_span.update(|cur| {
+                                                                    if cur.as_deref() == Some(sid_toggle.as_str()) {
+                                                                        *cur = None;
+                                                                    } else {
+                                                                        *cur = Some(sid_toggle.clone());
+                                                                    }
+                                                                });
+                                                            }
+                                                        >
+                                                            <span class="small">{bar.span.name}</span>
+                                                            <span class="muted small">{format!(" ({}ms)", bar.duration_ms)}</span>
+                                                        </button>
+                                                        <div class="traces-bar-track">
+                                                            <div
+                                                                class=if failed { "traces-bar error" } else { "traces-bar" }
+                                                                style=bar_style
+                                                            ></div>
+                                                        </div>
+                                                        {move || {
+                                                            let is_open = expanded_span.get().as_deref() == Some(sid_open.as_str());
+                                                            let attrs_list = attrs.clone();
+                                                            (is_open && !attrs_list.is_empty()).then(|| view! {
+                                                                <dl class="traces-attrs small">
+                                                                    {attrs_list.into_iter().map(|(k, v)| view! {
+                                                                        <div class="traces-attr-row">
+                                                                            <dt class="mono">{k}</dt>
+                                                                            <dd class="mono muted">{v}</dd>
+                                                                        </div>
+                                                                    }).collect_view()}
+                                                                </dl>
+                                                            })
+                                                        }}
+                                                    </li>
+                                                }
+                                            }).collect_view()}
+                                        </ul>
+                                    </div>
+                                }.into_any()
+                            } else if let Some(detail_str) = raw_c {
+                                view! { <pre class="trace-detail">{detail_str}</pre> }.into_any()
+                            } else {
+                                ().into_any()
+                            }}
+                        </div>
+                    }.into_any()
+                }
+            }}
         </div>
     }
 }
@@ -587,10 +1255,177 @@ pub fn ScopePromptPanel(
 ) -> impl IntoView {
     let block = RwSignal::new(String::new());
     let note = RwSignal::new(String::new());
+    let picking = RwSignal::new(false);
+    let hover_rect = RwSignal::new(Option::<(f64, f64, f64, f64, String)>::None);
+
+    #[cfg(target_arch = "wasm32")]
+    {
+        Effect::new(move |_| {
+            use wasm_bindgen::JsCast;
+            use wasm_bindgen::closure::Closure;
+            if !picking.get() {
+                hover_rect.set(None);
+                if let Some(root) = document().document_element() {
+                    let _ = root.class_list().remove_1("scope-pointing");
+                }
+                return;
+            }
+            if let Some(root) = document().document_element() {
+                let _ = root.class_list().add_1("scope-pointing");
+            }
+            let on_move =
+                Closure::<dyn Fn(web_sys::PointerEvent)>::new(move |ev: web_sys::PointerEvent| {
+                    let doc = document();
+                    let Ok(efp_val) = js_sys::Reflect::get(&doc, &"elementFromPoint".into()) else {
+                        return;
+                    };
+                    let Ok(efp) = efp_val.dyn_into::<js_sys::Function>() else {
+                        return;
+                    };
+                    let Ok(el_val) = efp.call2(
+                        &doc,
+                        &wasm_bindgen::JsValue::from_f64(f64::from(ev.client_x())),
+                        &wasm_bindgen::JsValue::from_f64(f64::from(ev.client_y())),
+                    ) else {
+                        return;
+                    };
+                    let Ok(el) = el_val.dyn_into::<web_sys::Element>() else {
+                        hover_rect.set(None);
+                        return;
+                    };
+                    if el.closest(".scope-ui").ok().flatten().is_some() {
+                        hover_rect.set(None);
+                        return;
+                    }
+                    let (left, top, width, height) = crate::ui::element_rect(&el);
+                    let label = el
+                        .get_attribute("data-testid")
+                        .or_else(|| el.get_attribute("aria-label"))
+                        .unwrap_or_else(|| el.tag_name().to_ascii_lowercase());
+                    hover_rect.set(Some((left, top, width, height, label)));
+                });
+            let on_down =
+                Closure::<dyn Fn(web_sys::PointerEvent)>::new(move |ev: web_sys::PointerEvent| {
+                    let doc = document();
+                    let Ok(efp_val) = js_sys::Reflect::get(&doc, &"elementFromPoint".into()) else {
+                        return;
+                    };
+                    let Ok(efp) = efp_val.dyn_into::<js_sys::Function>() else {
+                        return;
+                    };
+                    let Ok(el_val) = efp.call2(
+                        &doc,
+                        &wasm_bindgen::JsValue::from_f64(f64::from(ev.client_x())),
+                        &wasm_bindgen::JsValue::from_f64(f64::from(ev.client_y())),
+                    ) else {
+                        return;
+                    };
+                    let Ok(el) = el_val.dyn_into::<web_sys::Element>() else {
+                        return;
+                    };
+                    if el.closest(".scope-ui").ok().flatten().is_some() {
+                        return;
+                    }
+                    ev.prevent_default();
+                    ev.stop_propagation();
+                    let id_attr = el.id();
+                    let role_attr = el.get_attribute("role");
+                    let tid_attr = el.get_attribute("data-testid");
+                    let text = el.text_content().unwrap_or_default();
+                    let formatted = format_scope_block(
+                        &el.tag_name(),
+                        (!id_attr.is_empty()).then_some(id_attr.as_str()),
+                        role_attr.as_deref(),
+                        tid_attr.as_deref(),
+                        &text,
+                    );
+                    block.set(formatted);
+                    picking.set(false);
+                });
+            let on_key = Closure::<dyn Fn(web_sys::KeyboardEvent)>::new(
+                move |ev: web_sys::KeyboardEvent| {
+                    if ev.key() == "Escape" {
+                        ev.prevent_default();
+                        picking.set(false);
+                    }
+                },
+            );
+            let win = window();
+            let _ = win.add_event_listener_with_callback_and_bool(
+                "pointermove",
+                on_move.as_ref().unchecked_ref(),
+                true,
+            );
+            let _ = win.add_event_listener_with_callback_and_bool(
+                "pointerdown",
+                on_down.as_ref().unchecked_ref(),
+                true,
+            );
+            let _ = win.add_event_listener_with_callback_and_bool(
+                "keydown",
+                on_key.as_ref().unchecked_ref(),
+                true,
+            );
+            let keep = StoredValue::new_local((on_move, on_down, on_key));
+            on_cleanup(move || {
+                keep.with_value(|(m, d, k)| {
+                    let win = window();
+                    let _ = win.remove_event_listener_with_callback_and_bool(
+                        "pointermove",
+                        m.as_ref().unchecked_ref(),
+                        true,
+                    );
+                    let _ = win.remove_event_listener_with_callback_and_bool(
+                        "pointerdown",
+                        d.as_ref().unchecked_ref(),
+                        true,
+                    );
+                    let _ = win.remove_event_listener_with_callback_and_bool(
+                        "keydown",
+                        k.as_ref().unchecked_ref(),
+                        true,
+                    );
+                });
+                if let Some(root) = document().document_element() {
+                    let _ = root.class_list().remove_1("scope-pointing");
+                }
+            });
+        });
+    }
+
     view! {
-        <div class="sheet" role="dialog" aria-label="Stage Scope Prompt" data-testid="panel-scope-prompt">
-            <button type="button" class="sheet-head" data-testid="side-panel-close" on:click=move |_| on_close.run(())>"Scope Prompt ×"</button>
+        <div class="sheet scope-ui" role="dialog" aria-label="Stage Scope Prompt" data-testid="panel-scope-prompt">
+            <button type="button" class="sheet-head" data-testid="side-panel-close" on:click=move |_| {
+                picking.set(false);
+                on_close.run(());
+            }>"Scope Prompt ×"</button>
             {err.map(|e| view! { <p class="muted small">{format!("Unavailable: {e}")}</p> })}
+            <div class="row-actions">
+                <button
+                    type="button"
+                    class="button small"
+                    data-testid="scope-picker-toggle"
+                    aria-pressed=move || picking.get().to_string()
+                    on:click=move |_| picking.update(|p| *p = !*p)
+                >
+                    {move || if picking.get() { "Stop Picking (Esc)" } else { "Pick Element on Page" }}
+                </button>
+            </div>
+            {move || picking.get().then(|| view! {
+                <output class="scope-mode scope-ui" data-testid="scope-picker-banner">
+                    <span>"Hover and click any element to generate a <scope> block"</span>
+                </output>
+            })}
+            {move || hover_rect.get().map(|(left, top, width, height, label)| view! {
+                <div
+                    class="scope-outline"
+                    data-testid="scope-outline"
+                    aria-hidden="true"
+                    style=format!("left: {left}px; top: {top}px; width: {width}px; height: {height}px")
+                >
+                    <span class="scope-outline-label">{label}</span>
+                </div>
+            })}
             <form
                 class="panel-form"
                 on:submit=move |ev| {
@@ -604,8 +1439,8 @@ pub fn ScopePromptPanel(
                     }
                 }
             >
-                <textarea rows="4" placeholder="Scope block..." prop:value=move || block.get() on:input=move |ev| block.set(event_target_value(&ev))></textarea>
-                <input type="text" placeholder="Note" prop:value=move || note.get() on:input=move |ev| note.set(event_target_value(&ev)) />
+                <textarea rows="4" placeholder="Scope block..." data-testid="scope-block-input" prop:value=move || block.get() on:input=move |ev| block.set(event_target_value(&ev))></textarea>
+                <input type="text" placeholder="Note" data-testid="scope-note-input" prop:value=move || note.get() on:input=move |ev| note.set(event_target_value(&ev)) />
                 <button type="submit" class="button small" data-testid="scope-prompt-stage-btn">"Stage"</button>
             </form>
         </div>

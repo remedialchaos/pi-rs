@@ -12,6 +12,7 @@ use crate::activity::label::Described;
 use crate::activity::model::{Step, StepStatus, ToolActivityTable, call_status};
 use crate::chord_bridge::{FrameError, GrantedBinding, encode_part, encode_string, encode_varint};
 use crate::cost::AssistantCost;
+use crate::state::artifact_kinds::{InlineArtifactBlock, extract_inline_artifacts};
 use crate::state::attachments::UploadEntry;
 use crate::state::composer_state::{
     PickedFile, decode_draft, encode_draft, pick_files, referenced_files, rename_references,
@@ -368,6 +369,17 @@ pub const P2_ARTIFACTS: ContractSpec = ContractSpec {
     flags: &[],
 };
 
+pub const P2_ARTIFACT_PAGE: ContractSpec = ContractSpec {
+    name: "p2.artifact-page",
+    version: 2,
+    fingerprint: 0xc4816e7da706374c,
+    address_kind: ContractAddressKind::Server,
+    state: &["summary", "value"],
+    methods: &["answer", "report", "setState"],
+    grantable: &["setState"],
+    flags: &[],
+};
+
 pub const P2_TREE: ContractSpec = ContractSpec {
     name: "p2.tree",
     version: 4,
@@ -459,6 +471,7 @@ pub const ALL_CONTRACTS: &[ContractSpec] = &[
     P2_CHAT,
     P2_CHAT_COSTS,
     P2_ARTIFACTS,
+    P2_ARTIFACT_PAGE,
     P2_TREE,
     P2_TERMINALS,
     P2_VOICE_MODE,
@@ -468,6 +481,7 @@ pub const ALL_CONTRACTS: &[ContractSpec] = &[
     P2_DEVICES,
     P2_DISCORD,
     P2_ENVS,
+    P2_SANDBOX_SECRETS,
     P2_PORTS,
     P2_LOGS,
     P2_LOG_NOTICES,
@@ -728,6 +742,11 @@ pub fn hold_for_contract(
             let sid = session.unwrap_or("");
             (json!({ "session": sid }), json!({}))
         }
+        "p2.artifact-page" => {
+            let sid = session.unwrap_or("");
+            let aid = view.unwrap_or("");
+            (json!({ "session": sid, "id": aid }), json!({}))
+        }
         "p2.session-metrics" => {
             let sid = session.unwrap_or("");
             let v = view.unwrap_or("web");
@@ -770,6 +789,7 @@ pub struct ProjectedMessage {
     pub text: String,
     pub streaming: bool,
     pub activities: Vec<ChatActivity>,
+    pub inline_artifacts: Vec<InlineArtifactBlock>,
 }
 
 fn extract_text_blocks(content: &Value) -> String {
@@ -817,6 +837,7 @@ pub fn project_chat_transcript(view: &Value, tools: &ToolActivityTable) -> Vec<P
                 text: text.to_owned(),
                 streaming: false,
                 activities: Vec::new(),
+                inline_artifacts: Vec::new(),
             });
             continue;
         }
@@ -830,6 +851,7 @@ pub fn project_chat_transcript(view: &Value, tools: &ToolActivityTable) -> Vec<P
                     text: extract_text_blocks(&model["content"]),
                     streaming: false,
                     activities: Vec::new(),
+                    inline_artifacts: Vec::new(),
                 });
             }
             Some("assistant") => {
@@ -875,12 +897,18 @@ pub fn project_chat_transcript(view: &Value, tools: &ToolActivityTable) -> Vec<P
                         }
                     }
                 }
+                let tool_pairs: Vec<(&str, &str)> = activities
+                    .iter()
+                    .map(|a| (a.step.name.as_str(), a.step.output.as_str()))
+                    .collect();
+                let inline_artifacts = extract_inline_artifacts(&text, &tool_pairs);
                 rows.push(ProjectedMessage {
                     id,
                     role: ProjectedRole::Assistant,
                     text,
                     streaming: false,
                     activities,
+                    inline_artifacts,
                 });
             }
             Some("toolResult") => {
@@ -903,6 +931,8 @@ pub fn project_chat_transcript(view: &Value, tools: &ToolActivityTable) -> Vec<P
                         output: extract_text_blocks(&model["content"]),
                         duration_ms: model["durationMs"].as_u64(),
                     };
+                    let inline_artifacts =
+                        extract_inline_artifacts("", &[(step.name.as_str(), step.output.as_str())]);
                     let described = describe(&step, tools);
                     rows.push(ProjectedMessage {
                         id,
@@ -910,6 +940,7 @@ pub fn project_chat_transcript(view: &Value, tools: &ToolActivityTable) -> Vec<P
                         text: String::new(),
                         streaming: false,
                         activities: vec![ChatActivity { step, described }],
+                        inline_artifacts,
                     });
                 }
             }
@@ -924,12 +955,19 @@ pub fn project_chat_transcript(view: &Value, tools: &ToolActivityTable) -> Vec<P
         } else {
             ProjectedRole::Assistant
         };
+        let live_text = extract_text_blocks(&live["content"]);
+        let inline_artifacts = if role == ProjectedRole::Assistant {
+            extract_inline_artifacts(&live_text, &[])
+        } else {
+            Vec::new()
+        };
         rows.push(ProjectedMessage {
             id: "live".to_owned(),
             role,
-            text: extract_text_blocks(&live["content"]),
+            text: live_text,
             streaming: true,
             activities: Vec::new(),
+            inline_artifacts,
         });
     }
 
@@ -1137,11 +1175,76 @@ pub fn decode_models_view(
     }
 }
 
+/// Structured section tabs for `SettingsPanel` (`apps/p2/plugins/settings/web.tsx`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SettingsSection {
+    #[default]
+    Appearance,
+    Detail,
+    Models,
+    Backup,
+    Voice,
+    Devices,
+    Shortcuts,
+    Advanced,
+}
+
+impl SettingsSection {
+    pub const ALL: &[Self] = &[
+        Self::Appearance,
+        Self::Detail,
+        Self::Models,
+        Self::Backup,
+        Self::Voice,
+        Self::Devices,
+        Self::Shortcuts,
+        Self::Advanced,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Appearance => "Appearance",
+            Self::Detail => "Detail",
+            Self::Models => "Models",
+            Self::Backup => "Backup",
+            Self::Voice => "Voice",
+            Self::Devices => "Devices",
+            Self::Shortcuts => "Shortcuts",
+            Self::Advanced => "Advanced",
+        }
+    }
+}
+
 /// Decoded `p2.settings` view.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SettingsView {
     pub entries: IndexMap<String, String>,
     pub error: Option<String>,
+}
+
+impl SettingsView {
+    /// Returns a setting string value if present.
+    pub fn get_str(&self, key: &str) -> Option<&str> {
+        self.entries.get(key).map(String::as_str)
+    }
+
+    /// Returns parsed chat detail level (`1..=4`, default `2`).
+    pub fn detail_level(&self) -> u8 {
+        self.entries
+            .get("detail")
+            .and_then(|v| v.parse::<u8>().ok())
+            .filter(|&d| (1..=4).contains(&d))
+            .unwrap_or(2)
+    }
+
+    /// Returns configured thinking level (`off|minimal|low|medium|high|xhigh|max`).
+    pub fn thinking_level(&self) -> &str {
+        self.entries
+            .get("thinkingLevel")
+            .map(String::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("high")
+    }
 }
 
 pub fn decode_settings_view(
@@ -1437,7 +1540,12 @@ pub struct ArtifactSummaryView {
 pub struct ArtifactsView {
     pub items: Vec<ArtifactSummaryView>,
     pub selected_id: Option<String>,
+    pub selected_version: u64,
     pub selected_content: Option<String>,
+    pub selected_previous_content: Option<String>,
+    pub bridge_errors: Vec<String>,
+    pub bridge_logs: Vec<(String, String)>,
+    pub frame_height: Option<u32>,
     pub can_remove: bool,
 }
 
@@ -1446,7 +1554,12 @@ impl Default for ArtifactsView {
         Self {
             items: Vec::new(),
             selected_id: None,
+            selected_version: 1,
             selected_content: None,
+            selected_previous_content: None,
+            bridge_errors: Vec::new(),
+            bridge_logs: Vec::new(),
+            frame_height: None,
             can_remove: true,
         }
     }
@@ -1472,6 +1585,135 @@ pub fn decode_artifact_content(read_result: &Value) -> Option<(String, String)> 
     let id = read_result["summary"]["id"].as_str()?.to_owned();
     let content = read_result["content"].as_str()?.to_owned();
     Some((id, content))
+}
+
+/// Decodes an artifact `read` RPC result including its version number.
+pub fn decode_artifact_read_version(read_result: &Value) -> Option<(String, u64, String)> {
+    let id = read_result["summary"]["id"].as_str()?.to_owned();
+    let version = read_result["version"]
+        .as_u64()
+        .or_else(|| read_result["summary"]["version"].as_u64())
+        .unwrap_or(1);
+    let content = read_result["content"].as_str()?.to_owned();
+    Some((id, version, content))
+}
+
+/// Visual row in an indented session branch graph (`TreePanel`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TreeGraphRow {
+    pub entry: u64,
+    pub conversation: u64,
+    pub role: String,
+    pub text: String,
+    pub depth: usize,
+    pub connector: String,
+    pub branch_label: Option<String>,
+    pub is_current_branch: bool,
+}
+
+/// Builds an indented visual branch graph with Unicode tree connectors and optional search filtering.
+pub fn build_tree_graph(tree: &TreeView, filter: &str) -> Vec<TreeGraphRow> {
+    let q = filter.trim().to_ascii_lowercase();
+    let active_conv = tree.current.unwrap_or(tree.main);
+    let branch_labels: HashMap<u64, String> = tree
+        .branches
+        .iter()
+        .map(|b| {
+            (
+                b.conversation,
+                b.label
+                    .clone()
+                    .unwrap_or_else(|| format!("Branch {}", b.conversation)),
+            )
+        })
+        .collect();
+
+    let mut children: HashMap<Option<u64>, Vec<&TreeNodeView>> = HashMap::new();
+    let node_ids: std::collections::HashSet<u64> = tree.nodes.iter().map(|n| n.entry).collect();
+    for node in &tree.nodes {
+        let parent_key = node.parent.filter(|p| node_ids.contains(p));
+        children.entry(parent_key).or_default().push(node);
+    }
+    for list in children.values_mut() {
+        list.sort_by_key(|n| (n.conversation != active_conv, n.entry));
+    }
+
+    fn walk(
+        parent: Option<u64>,
+        depth: usize,
+        prefix: &str,
+        active_conv: u64,
+        branch_labels: &HashMap<u64, String>,
+        children: &HashMap<Option<u64>, Vec<&TreeNodeView>>,
+        out: &mut Vec<TreeGraphRow>,
+    ) {
+        let Some(kids) = children.get(&parent) else {
+            return;
+        };
+        let count = kids.len();
+        for (idx, node) in kids.iter().enumerate() {
+            let is_last = idx + 1 == count;
+            let connector = if depth == 0 {
+                if node.conversation == active_conv {
+                    "●".to_owned()
+                } else {
+                    "○".to_owned()
+                }
+            } else {
+                format!("{prefix}{}", if is_last { "└─ " } else { "├─ " })
+            };
+            let next_prefix = if depth == 0 {
+                String::new()
+            } else {
+                format!("{prefix}{}", if is_last { "   " } else { "│  " })
+            };
+            let is_tip = !children.contains_key(&Some(node.entry));
+            let branch_label = is_tip
+                .then(|| branch_labels.get(&node.conversation).cloned())
+                .flatten();
+            out.push(TreeGraphRow {
+                entry: node.entry,
+                conversation: node.conversation,
+                role: node.role.clone(),
+                text: node.text.clone(),
+                depth,
+                connector,
+                branch_label,
+                is_current_branch: node.conversation == active_conv,
+            });
+            walk(
+                Some(node.entry),
+                depth + 1,
+                &next_prefix,
+                active_conv,
+                branch_labels,
+                children,
+                out,
+            );
+        }
+    }
+
+    let mut rows = Vec::with_capacity(tree.nodes.len());
+    walk(
+        None,
+        0,
+        "",
+        active_conv,
+        &branch_labels,
+        &children,
+        &mut rows,
+    );
+    if !q.is_empty() {
+        rows.retain(|r| {
+            r.text.to_ascii_lowercase().contains(&q)
+                || r.role.to_ascii_lowercase().contains(&q)
+                || r.branch_label
+                    .as_deref()
+                    .is_some_and(|l| l.to_ascii_lowercase().contains(&q))
+                || r.entry.to_string().contains(&q)
+        });
+    }
+    rows
 }
 
 /// Decoded `p2.tree` view.
@@ -2573,7 +2815,7 @@ mod tests {
 
     #[test]
     fn all_contracts_resolve_empty_and_full_grants_in_utf16_order() {
-        assert_eq!(ALL_CONTRACTS.len(), 41);
+        assert_eq!(ALL_CONTRACTS.len(), 43);
         for spec in ALL_CONTRACTS {
             let empty = spec.resolve_binding(&[]).expect("empty grants");
             for w in empty.state_names().windows(2) {

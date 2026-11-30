@@ -17,7 +17,7 @@ pub const COMMAND_MENU_CSS: &str = include_str!("../assets/command-menu/command-
 /// Elanor's Drawer/Ticker extras (`elanor-extra/elanor-extra.css`).
 pub const ELANOR_EXTRA_CSS: &str = include_str!("../assets/elanor-extra/elanor-extra.css");
 
-/// Every embedded stylesheet, with the path `p2` serves it under. Kept in a stable order
+/// Every embedded core stylesheet, with the path `p2` serves it under. Kept in a stable order
 /// so the server can emit the same `<link>` sequence as upstream (`elanor.css` first).
 pub const STYLESHEETS: &[(&str, &str)] = &[
     ("elanor.css", ELANOR_CSS),
@@ -29,6 +29,74 @@ pub const STYLESHEETS: &[(&str, &str)] = &[
     ("elanor-extra/elanor-extra.css", ELANOR_EXTRA_CSS),
 ];
 
+/// All 16 vendored upstream plugin stylesheets imported by `browser.css`.
+pub const PLUGIN_STYLESHEETS: &[(&str, &str)] = &[
+    (
+        "plugins/artifacts/artifacts.css",
+        include_str!("../assets/plugins/artifacts/artifacts.css"),
+    ),
+    (
+        "plugins/chat-mode/style.css",
+        include_str!("../assets/plugins/chat-mode/style.css"),
+    ),
+    (
+        "plugins/discord/style.css",
+        include_str!("../assets/plugins/discord/style.css"),
+    ),
+    (
+        "plugins/envs/style.css",
+        include_str!("../assets/plugins/envs/style.css"),
+    ),
+    (
+        "plugins/familiar/style.css",
+        include_str!("../assets/plugins/familiar/style.css"),
+    ),
+    (
+        "plugins/history/activity.css",
+        include_str!("../assets/plugins/history/activity.css"),
+    ),
+    (
+        "plugins/logs/style.css",
+        include_str!("../assets/plugins/logs/style.css"),
+    ),
+    (
+        "plugins/ports/activity.css",
+        include_str!("../assets/plugins/ports/activity.css"),
+    ),
+    (
+        "plugins/scope-prompt/style.css",
+        include_str!("../assets/plugins/scope-prompt/style.css"),
+    ),
+    (
+        "plugins/sessions/sidebar/style.css",
+        include_str!("../assets/plugins/sessions/sidebar/style.css"),
+    ),
+    (
+        "plugins/settings/settings.css",
+        include_str!("../assets/plugins/settings/settings.css"),
+    ),
+    (
+        "plugins/telemetry/traces.css",
+        include_str!("../assets/plugins/telemetry/traces.css"),
+    ),
+    (
+        "plugins/terminals/terminal-clipboard.css",
+        include_str!("../assets/plugins/terminals/terminal-clipboard.css"),
+    ),
+    (
+        "plugins/tree/tree.css",
+        include_str!("../assets/plugins/tree/tree.css"),
+    ),
+    (
+        "plugins/views/views.css",
+        include_str!("../assets/plugins/views/views.css"),
+    ),
+    (
+        "plugins/voice/style.css",
+        include_str!("../assets/plugins/voice/style.css"),
+    ),
+];
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -36,8 +104,9 @@ mod tests {
     #[test]
     fn all_stylesheets_are_non_empty_and_distinct() {
         assert_eq!(STYLESHEETS.len(), 7);
+        assert_eq!(PLUGIN_STYLESHEETS.len(), 16);
         let mut seen = std::collections::HashSet::new();
-        for (name, css) in STYLESHEETS {
+        for (name, css) in STYLESHEETS.iter().chain(PLUGIN_STYLESHEETS.iter()) {
             assert!(!css.is_empty(), "{name} is empty");
             assert!(css.len() > 20, "{name} is too short to be a stylesheet");
             assert!(seen.insert(*css), "{name} duplicates another stylesheet");

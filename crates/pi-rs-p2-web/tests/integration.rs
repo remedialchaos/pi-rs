@@ -169,7 +169,7 @@ fn all_builtin_contracts_encode_canonical_hold_frames() {
     use pi_rs_p2_web::chord_bridge::decode_varint;
 
     // Includes P2_SUBAGENT_CONTROL, P2_SHARE_INVITE, and P2_PROJECT_COORDINATORS.
-    assert_eq!(ALL_CONTRACTS.len(), 41);
+    assert_eq!(ALL_CONTRACTS.len(), 43);
     for (idx, spec) in ALL_CONTRACTS.iter().enumerate() {
         let hold_id = (idx + 1) as u64;
         let frame = hold_for_contract(hold_id, spec, Some("s-1"), Some(2), Some("web"));
@@ -512,4 +512,87 @@ fn phase3_protocol_v2_grantable_coordinators_and_radius_invites() {
         .insert("view".into(), exp.unwrap_or_default());
     clear_invite_expiry(&mut sharing, "view");
     assert!(sharing.invite_expires_at.is_empty());
+}
+
+#[test]
+fn wave_2b_structured_settings_tree_graph_scope_block_and_inline_svg() {
+    use pi_rs_p2_web::browser_plugins::{
+        SettingsSection, TreeBranchView, TreeNodeView, TreeView, build_tree_graph,
+        decode_settings_view,
+    };
+    use pi_rs_p2_web::ui::chat::inline_artifact_srcdoc;
+    use pi_rs_p2_web::ui::plugin_panels::{format_scope_block, parse_sandbox_mounts};
+
+    assert_eq!(SettingsSection::ALL.len(), 8);
+    let settings = decode_settings_view(
+        Some(&serde_json::json!({"detail": 3, "thinkingLevel": "xhigh", "ownerName": "Ada"})),
+        None,
+    );
+    assert_eq!(settings.detail_level(), 3);
+    assert_eq!(settings.thinking_level(), "xhigh");
+    assert_eq!(settings.get_str("ownerName"), Some("Ada"));
+
+    let tree = TreeView {
+        current: Some(1),
+        main: 1,
+        branches: vec![
+            TreeBranchView {
+                conversation: 1,
+                label: Some("main".into()),
+            },
+            TreeBranchView {
+                conversation: 2,
+                label: Some("alt".into()),
+            },
+        ],
+        nodes: vec![
+            TreeNodeView {
+                conversation: 1,
+                entry: 1,
+                parent: None,
+                role: "user".into(),
+                text: "Start task".into(),
+            },
+            TreeNodeView {
+                conversation: 1,
+                entry: 2,
+                parent: Some(1),
+                role: "assistant".into(),
+                text: "Primary answer".into(),
+            },
+            TreeNodeView {
+                conversation: 2,
+                entry: 3,
+                parent: Some(1),
+                role: "assistant".into(),
+                text: "Alternative branch".into(),
+            },
+        ],
+    };
+    let rows = build_tree_graph(&tree, "");
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0].connector, "●");
+    assert!(rows[1].connector.contains("├─") || rows[1].connector.contains("└─"));
+    assert_eq!(rows[2].depth, 1);
+    let filtered = build_tree_graph(&tree, "alternative");
+    assert_eq!(filtered.len(), 1);
+    assert_eq!(filtered[0].entry, 3);
+
+    let scope = format_scope_block(
+        "div",
+        Some("main"),
+        Some("region"),
+        Some("chat"),
+        "Hello   world",
+    );
+    assert!(scope.starts_with("<scope tag=\"div\" id=\"main\" role=\"region\" testid=\"chat\">"));
+    assert!(scope.contains("Hello world"));
+
+    let mounts = parse_sandbox_mounts("~/repo:/work:ro\n/tmp/a:/a\ninvalid");
+    assert_eq!(mounts.len(), 2);
+    assert!(mounts[0].readonly);
+    assert!(!mounts[1].readonly);
+
+    let doc = inline_artifact_srcdoc("svg", "<svg></svg>");
+    assert!(doc.contains("<!doctype html>") && doc.contains("<svg></svg>"));
 }

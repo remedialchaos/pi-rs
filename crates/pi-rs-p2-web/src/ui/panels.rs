@@ -2,17 +2,19 @@
 
 use crate::browser_plugins::{
     ArtifactsView, DEFAULT_INVITE_SECONDS, INVITE_DURATIONS, McpServersView, ModelsView,
-    SettingsView, SharingView, TreeView, format_valid_until_utc,
+    SettingsSection, SettingsView, SharingView, TreeView, build_tree_graph, format_valid_until_utc,
 };
 use crate::markdown::{render_diff_html, render_html};
-use crate::state::artifact_kinds::ArtifactTextCache;
+use crate::state::artifact_kinds::{ArtifactBridgeMessage, ArtifactTextCache};
 #[cfg(target_arch = "wasm32")]
 use crate::state::artifact_kinds::{
-    BlockSnapshot, ReadingPlace, capture_reading_place, compute_scroll_delta, is_heading_tag,
+    BlockSnapshot, ReadingPlace, capture_reading_place, compute_scroll_delta,
+    is_allowed_artifact_origin, is_heading_tag, parse_artifact_bridge_message,
 };
 use leptos::prelude::*;
 
-/// Interactive Settings panel (`p2.settings` `update` mutations).
+/// Interactive Settings panel (`p2.settings` `update` mutations) with structured sections
+/// (`Appearance`, `Detail`, `Models`, `Backup`, `Voice`, `Devices`, `Shortcuts`, `Advanced`).
 #[component]
 pub fn SettingsPanel(
     view_state: SettingsView,
@@ -20,72 +22,322 @@ pub fn SettingsPanel(
     on_close: Callback<()>,
     on_update: Callback<(String, String)>,
     on_unset: Callback<String>,
+    #[prop(optional)] theme_label: Option<Signal<&'static str>>,
+    #[prop(optional)] on_cycle_theme: Option<Callback<()>>,
+    #[prop(optional)] on_open_section_panel: Option<Callback<&'static str>>,
 ) -> impl IntoView {
+    let active_section = RwSignal::new(SettingsSection::Appearance);
     let new_key = RwSignal::new(String::new());
     let new_val = RwSignal::new(String::new());
+    let owner_name = RwSignal::new(
+        view_state
+            .get_str("ownerName")
+            .unwrap_or_default()
+            .to_owned(),
+    );
+    let detail_val = RwSignal::new(view_state.detail_level().to_string());
+    let thinking_val = RwSignal::new(view_state.thinking_level().to_owned());
+    let default_model_val = RwSignal::new(
+        view_state
+            .get_str("defaultModel")
+            .unwrap_or_default()
+            .to_owned(),
+    );
+    let compaction_val = RwSignal::new(
+        view_state
+            .get_str("compaction")
+            .unwrap_or_default()
+            .to_owned(),
+    );
+    let voice_engine_val = RwSignal::new(
+        view_state
+            .get_str("voiceEngine")
+            .unwrap_or_default()
+            .to_owned(),
+    );
+    let entries_clone = view_state.entries.clone();
 
     view! {
-        <div class="sheet" role="dialog" aria-label="Settings" data-testid="panel-settings">
+        <div class="sheet settings-window" role="dialog" aria-label="Settings" data-testid="panel-settings">
             <button type="button" class="sheet-head" data-testid="side-panel-close" on:click=move |_| on_close.run(())>"Settings ×"</button>
             {err.map(|e| view! { <p class="muted small">{format!("Status: {e}")}</p> })}
-            <form
-                class="panel-form"
-                on:submit=move |ev| {
-                    ev.prevent_default();
-                    let k = new_key.get_untracked().trim().to_owned();
-                    let v = new_val.get_untracked();
-                    if !k.is_empty() {
-                        on_update.run((k, v));
-                        new_key.set(String::new());
-                        new_val.set(String::new());
-                    }
-                }
-            >
-                <input
-                    type="text"
-                    placeholder="Setting key (e.g. detail)"
-                    data-testid="settings-key-input"
-                    prop:value=move || new_key.get()
-                    on:input=move |ev| new_key.set(event_target_value(&ev))
-                />
-                <input
-                    type="text"
-                    placeholder="JSON or string value"
-                    data-testid="settings-val-input"
-                    prop:value=move || new_val.get()
-                    on:input=move |ev| new_val.set(event_target_value(&ev))
-                />
-                <button type="submit" class="button small" data-testid="settings-save-btn">"Save"</button>
-            </form>
-            <dl class="settings-list">
-                {view_state.entries.into_iter().map(|(k, v)| {
-                    let key_edit = k.clone();
-                    let key_del = k.clone();
-                    let val_sig = RwSignal::new(v);
+            <nav class="settings-nav" aria-label="Settings sections" data-testid="settings-sections">
+                {SettingsSection::ALL.iter().copied().map(|sec| {
+                    let is_active = move || active_section.get() == sec;
                     view! {
-                        <div class="settings-row">
-                            <dt>{k}</dt>
-                            <dd class="settings-edit-row">
-                                <input
-                                    type="text"
-                                    prop:value=move || val_sig.get()
-                                    on:input=move |ev| val_sig.set(event_target_value(&ev))
-                                />
-                                <button
-                                    type="button"
-                                    class="button small"
-                                    on:click=move |_| on_update.run((key_edit.clone(), val_sig.get_untracked()))
-                                >"Apply"</button>
-                                <button
-                                    type="button"
-                                    class="button small"
-                                    on:click=move |_| on_unset.run(key_del.clone())
-                                >"Reset"</button>
-                            </dd>
-                        </div>
+                        <button
+                            type="button"
+                            class="settings-nav-item"
+                            data-section=sec.label()
+                            aria-current=move || is_active().then_some("page")
+                            on:click=move |_| active_section.set(sec)
+                        >{sec.label()}</button>
                     }
                 }).collect_view()}
-            </dl>
+            </nav>
+            <div class="settings-pane">
+                {move || {
+                    let entries_for_adv = entries_clone.clone();
+                    match active_section.get() {
+                        SettingsSection::Appearance => view! {
+                            <section class="settings-section" data-testid="settings-section-appearance">
+                                <p class="muted small">"Appearance and identity settings."</p>
+                                <div class="settings-row">
+                                    <span>"Theme"</span>
+                                    <button
+                                        type="button"
+                                        class="button small"
+                                        data-testid="settings-theme-btn"
+                                        on:click=move |_| {
+                                            if let Some(cb) = on_cycle_theme {
+                                                cb.run(());
+                                            } else {
+                                                on_update.run(("theme".into(), "toggle".into()));
+                                            }
+                                        }
+                                    >
+                                        {move || theme_label.map_or("System / Light / Dark", |s| s.get())}
+                                    </button>
+                                </div>
+                                <div class="settings-row">
+                                    <label class="field">
+                                        <span class="small muted">"Your name on messages"</span>
+                                        <input
+                                            type="text"
+                                            placeholder="Owner"
+                                            data-testid="settings-owner-name"
+                                            prop:value=move || owner_name.get()
+                                            on:input=move |ev| owner_name.set(event_target_value(&ev))
+                                        />
+                                    </label>
+                                    <button
+                                        type="button"
+                                        class="button small"
+                                        on:click=move |_| {
+                                            let v = owner_name.get_untracked().trim().to_owned();
+                                            if v.is_empty() {
+                                                on_unset.run("ownerName".into());
+                                            } else {
+                                                on_update.run(("ownerName".into(), v));
+                                            }
+                                        }
+                                    >"Save"</button>
+                                </div>
+                            </section>
+                        }.into_any(),
+                        SettingsSection::Detail => view! {
+                            <section class="settings-section" data-testid="settings-section-detail">
+                                <label class="field">
+                                    <span class="small muted">"Chat detail level"</span>
+                                    <select
+                                        class="input"
+                                        data-testid="settings-detail-select"
+                                        prop:value=move || detail_val.get()
+                                        on:change=move |ev| {
+                                            let v = event_target_value(&ev);
+                                            detail_val.set(v.clone());
+                                            on_update.run(("detail".into(), v));
+                                        }
+                                    >
+                                        <option value="1">"1: only the answer, the rest on one wheel"</option>
+                                        <option value="2">"2: texts, thinking and calls on wheels"</option>
+                                        <option value="3">"3: thinking too (collapsed), calls on wheels"</option>
+                                        <option value="4">"4: everything, each call as a row"</option>
+                                    </select>
+                                </label>
+                            </section>
+                        }.into_any(),
+                        SettingsSection::Models => view! {
+                            <section class="settings-section" data-testid="settings-section-models">
+                                <label class="field">
+                                    <span class="small muted">"Thinking level"</span>
+                                    <select
+                                        class="input"
+                                        data-testid="settings-thinking-select"
+                                        prop:value=move || thinking_val.get()
+                                        on:change=move |ev| {
+                                            let v = event_target_value(&ev);
+                                            thinking_val.set(v.clone());
+                                            on_update.run(("thinkingLevel".into(), v));
+                                        }
+                                    >
+                                        <option value="off">"off"</option>
+                                        <option value="minimal">"minimal"</option>
+                                        <option value="low">"low"</option>
+                                        <option value="medium">"medium"</option>
+                                        <option value="high">"high"</option>
+                                        <option value="xhigh">"xhigh"</option>
+                                        <option value="max">"max"</option>
+                                    </select>
+                                </label>
+                                <div class="settings-row">
+                                    <input
+                                        type="text"
+                                        placeholder="Default model JSON or provider/model"
+                                        prop:value=move || default_model_val.get()
+                                        on:input=move |ev| default_model_val.set(event_target_value(&ev))
+                                    />
+                                    <button
+                                        type="button"
+                                        class="button small"
+                                        on:click=move |_| {
+                                            let v = default_model_val.get_untracked().trim().to_owned();
+                                            if v.is_empty() {
+                                                on_unset.run("defaultModel".into());
+                                            } else {
+                                                on_update.run(("defaultModel".into(), v));
+                                            }
+                                        }
+                                    >"Save"</button>
+                                </div>
+                                {on_open_section_panel.map(|cb| view! {
+                                    <button type="button" class="button small" on:click=move |_| cb.run("models")>
+                                        "Open Model Picker"
+                                    </button>
+                                })}
+                            </section>
+                        }.into_any(),
+                        SettingsSection::Backup => view! {
+                            <section class="settings-section" data-testid="settings-section-backup">
+                                <p class="muted small">"Compaction and session persistence preferences."</p>
+                                <div class="settings-row">
+                                    <input
+                                        type="text"
+                                        placeholder="Compaction config JSON"
+                                        prop:value=move || compaction_val.get()
+                                        on:input=move |ev| compaction_val.set(event_target_value(&ev))
+                                    />
+                                    <button
+                                        type="button"
+                                        class="button small"
+                                        on:click=move |_| {
+                                            let v = compaction_val.get_untracked().trim().to_owned();
+                                            if v.is_empty() {
+                                                on_unset.run("compaction".into());
+                                            } else {
+                                                on_update.run(("compaction".into(), v));
+                                            }
+                                        }
+                                    >"Save"</button>
+                                </div>
+                            </section>
+                        }.into_any(),
+                        SettingsSection::Voice => view! {
+                            <section class="settings-section" data-testid="settings-section-voice">
+                                <p class="muted small">"Voice engine and hands-free capture settings."</p>
+                                <div class="settings-row">
+                                    <input
+                                        type="text"
+                                        placeholder="Voice engine preference"
+                                        prop:value=move || voice_engine_val.get()
+                                        on:input=move |ev| voice_engine_val.set(event_target_value(&ev))
+                                    />
+                                    <button
+                                        type="button"
+                                        class="button small"
+                                        on:click=move |_| {
+                                            let v = voice_engine_val.get_untracked().trim().to_owned();
+                                            if v.is_empty() {
+                                                on_unset.run("voiceEngine".into());
+                                            } else {
+                                                on_update.run(("voiceEngine".into(), v));
+                                            }
+                                        }
+                                    >"Save"</button>
+                                </div>
+                                {on_open_section_panel.map(|cb| view! {
+                                    <button type="button" class="button small" on:click=move |_| cb.run("voice")>
+                                        "Open Voice Controls"
+                                    </button>
+                                })}
+                            </section>
+                        }.into_any(),
+                        SettingsSection::Devices => view! {
+                            <section class="settings-section" data-testid="settings-section-devices">
+                                <p class="muted small">"Pair another browser, mobile device, or CLI host."</p>
+                                {on_open_section_panel.map(|cb| view! {
+                                    <button type="button" class="button small" on:click=move |_| cb.run("devices")>
+                                        "Manage Paired Devices"
+                                    </button>
+                                })}
+                            </section>
+                        }.into_any(),
+                        SettingsSection::Shortcuts => view! {
+                            <section class="settings-section" data-testid="settings-section-shortcuts">
+                                <dl class="settings-shortcuts">
+                                    <div class="settings-row"><dt>"⌘K / Ctrl+K"</dt><dd>"Command Menu"</dd></div>
+                                    <div class="settings-row"><dt>"⌘B / Ctrl+B"</dt><dd>"Toggle Sidebar"</dd></div>
+                                    <div class="settings-row"><dt>"⌘J / Ctrl+J"</dt><dd>"Toggle Terminal"</dd></div>
+                                    <div class="settings-row"><dt>"⌘. / Double ⌘"</dt><dd>"Scope Prompt Picker"</dd></div>
+                                    <div class="settings-row"><dt>"Esc"</dt><dd>"Close Panel / Stop"</dd></div>
+                                </dl>
+                            </section>
+                        }.into_any(),
+                        SettingsSection::Advanced => view! {
+                            <section class="settings-section" data-testid="settings-section-advanced">
+                                <form
+                                    class="panel-form"
+                                    on:submit=move |ev| {
+                                        ev.prevent_default();
+                                        let k = new_key.get_untracked().trim().to_owned();
+                                        let v = new_val.get_untracked();
+                                        if !k.is_empty() {
+                                            on_update.run((k, v));
+                                            new_key.set(String::new());
+                                            new_val.set(String::new());
+                                        }
+                                    }
+                                >
+                                    <input
+                                        type="text"
+                                        placeholder="Setting key (e.g. detail)"
+                                        data-testid="settings-key-input"
+                                        prop:value=move || new_key.get()
+                                        on:input=move |ev| new_key.set(event_target_value(&ev))
+                                    />
+                                    <input
+                                        type="text"
+                                        placeholder="JSON or string value"
+                                        data-testid="settings-val-input"
+                                        prop:value=move || new_val.get()
+                                        on:input=move |ev| new_val.set(event_target_value(&ev))
+                                    />
+                                    <button type="submit" class="button small" data-testid="settings-save-btn">"Save"</button>
+                                </form>
+                                <dl class="settings-list">
+                                    {entries_for_adv.into_iter().map(|(k, v)| {
+                                        let key_edit = k.clone();
+                                        let key_del = k.clone();
+                                        let val_sig = RwSignal::new(v);
+                                        view! {
+                                            <div class="settings-row">
+                                                <dt>{k}</dt>
+                                                <dd class="settings-edit-row">
+                                                    <input
+                                                        type="text"
+                                                        prop:value=move || val_sig.get()
+                                                        on:input=move |ev| val_sig.set(event_target_value(&ev))
+                                                    />
+                                                    <button
+                                                        type="button"
+                                                        class="button small"
+                                                        on:click=move |_| on_update.run((key_edit.clone(), val_sig.get_untracked()))
+                                                    >"Apply"</button>
+                                                    <button
+                                                        type="button"
+                                                        class="button small"
+                                                        on:click=move |_| on_unset.run(key_del.clone())
+                                                    >"Reset"</button>
+                                                </dd>
+                                            </div>
+                                        }
+                                    }).collect_view()}
+                                </dl>
+                            </section>
+                        }.into_any(),
+                    }
+                }}
+            </div>
         </div>
     }
 }
@@ -413,7 +665,8 @@ pub fn SharingPanel(
     }
 }
 
-/// Interactive Session Tree panel (`select`, `navigate`, `branch`, `rename`).
+/// Interactive Session Tree panel (`select`, `navigate`, `branch`, `rename`) with visual branch graph
+/// and search/filter input.
 #[component]
 pub fn TreePanel(
     view_state: TreeView,
@@ -425,12 +678,23 @@ pub fn TreePanel(
     on_rename_branch: Callback<(u64, String)>,
 ) -> impl IntoView {
     let rename_label = RwSignal::new(String::new());
+    let search_q = RwSignal::new(String::new());
     let current = view_state.current;
+    let tree_for_graph = view_state.clone();
 
     view! {
-        <div class="sheet" role="dialog" aria-label="Session Tree" data-testid="panel-tree">
+        <div class="sheet tree-panel" role="dialog" aria-label="Session Tree" data-testid="panel-tree">
             <button type="button" class="sheet-head" data-testid="side-panel-close" on:click=move |_| on_close.run(())>"Session Tree ×"</button>
             {err.map(|e| view! { <p class="muted small">{format!("Unavailable: {e}")}</p> })}
+            <div class="panel-form">
+                <input
+                    type="search"
+                    placeholder="Filter branches or turns..."
+                    data-testid="tree-search-input"
+                    prop:value=move || search_q.get()
+                    on:input=move |ev| search_q.set(event_target_value(&ev))
+                />
+            </div>
             <div class="tree-rename-row">
                 <input
                     type="text"
@@ -452,7 +716,7 @@ pub fn TreePanel(
                     >"Rename"</button>
                 })}
             </div>
-            <ul class="plugin-list">
+            <ul class="plugin-list tree-branches" data-testid="tree-branches">
                 {view_state.branches.into_iter().map(|b| {
                     let conv = b.conversation;
                     let is_current = current == Some(conv);
@@ -460,35 +724,56 @@ pub fn TreePanel(
                     view! {
                         <li class="tree-branch-row" data-current=is_current.to_string()>
                             <button type="button" on:click=move |_| on_select_branch.run(conv)>
-                                {if is_current { format!("● {label}") } else { label }}
+                                <span class=if is_current { "tree-ref main" } else { "tree-ref" }>
+                                    {if is_current { format!("● {label}") } else { label }}
+                                </span>
                             </button>
                         </li>
                     }
                 }).collect_view()}
             </ul>
-            {(!view_state.nodes.is_empty()).then(|| view! {
-                <div class="tree-nodes">
-                    <p class="small muted">"Entries"</p>
-                    <ul class="plugin-list">
-                        {view_state.nodes.into_iter().map(|n| {
-                            let entry = n.entry;
-                            let preview: String = n.text.chars().take(60).collect();
-                            view! {
-                                <li class="tree-node-row">
-                                    <span class="small">{format!("#{} [{}] {}", entry, n.role, preview)}</span>
-                                    <button type="button" class="button small" on:click=move |_| on_navigate.run(entry)>"Jump"</button>
-                                    <button type="button" class="button small" on:click=move |_| on_branch.run(entry)>"Branch"</button>
-                                </li>
-                            }
-                        }).collect_view()}
-                    </ul>
-                </div>
-            })}
+            {move || {
+                let rows = build_tree_graph(&tree_for_graph, &search_q.get());
+                (!rows.is_empty()).then(|| view! {
+                    <div class="tree-nodes tree-toc">
+                        <p class="small muted">"Branch graph"</p>
+                        <ul class="plugin-list tree-graph" data-testid="tree-graph">
+                            {rows.into_iter().map(|row| {
+                                let entry = row.entry;
+                                let preview: String = row.text.chars().take(72).collect();
+                                let indent_style = format!("padding-left: {}px", row.depth.min(8) * 14);
+                                view! {
+                                    <li
+                                        class=if row.is_current_branch { "tree-node-row current" } else { "tree-node-row inset" }
+                                        data-depth=row.depth.to_string()
+                                        style=indent_style
+                                    >
+                                        <span class="tree-connector mono small muted">{row.connector}</span>
+                                        <span class="tree-line">
+                                            {row.branch_label.map(|lbl| view! {
+                                                <span class=if row.is_current_branch { "tree-ref main" } else { "tree-ref" }>{lbl}</span>
+                                            })}
+                                            <span class="tree-text small" data-role=row.role.clone()>
+                                                {format!("#{entry} [{}] {preview}", row.role)}
+                                            </span>
+                                        </span>
+                                        <div class="row-actions">
+                                            <button type="button" class="button small" on:click=move |_| on_navigate.run(entry)>"Jump"</button>
+                                            <button type="button" class="button small" on:click=move |_| on_branch.run(entry)>"Branch"</button>
+                                        </div>
+                                    </li>
+                                }
+                            }).collect_view()}
+                        </ul>
+                    </div>
+                })
+            }}
         </div>
     }
 }
 
-/// Interactive Artifacts panel with sandboxed `/artifact-frame` iframe, markdown view, diff toggle, and delete.
+/// Interactive Artifacts panel with sandboxed `/artifact-frame` iframe + `postMessage` bridge,
+/// markdown view with scroll preservation, `v-1` diff toggle, and delete.
 #[component]
 pub fn ArtifactsPanel(
     view_state: ArtifactsView,
@@ -497,13 +782,18 @@ pub fn ArtifactsPanel(
     on_close: Callback<()>,
     on_read: Callback<String>,
     on_remove: Callback<String>,
+    #[prop(optional)] on_bridge_message: Option<Callback<(String, ArtifactBridgeMessage)>>,
 ) -> impl IntoView {
     let show_diff = RwSignal::new(false);
+    let frame_height = RwSignal::new(view_state.frame_height);
     let cached_text = StoredValue::new(ArtifactTextCache::default());
     #[cfg(target_arch = "wasm32")]
     let reading_place = StoredValue::new(ReadingPlace::default());
     #[cfg(target_arch = "wasm32")]
     let md_scroller = NodeRef::<leptos::html::Div>::new();
+    #[cfg(target_arch = "wasm32")]
+    let iframe_ref = NodeRef::<leptos::html::Iframe>::new();
+
     let selected_kind = view_state
         .selected_id
         .as_deref()
@@ -514,13 +804,89 @@ pub fn ArtifactsPanel(
         .as_deref()
         .and_then(|id| view_state.items.iter().find(|i| i.id == id))
         .map(|i| i.version)
-        .unwrap_or(1);
+        .unwrap_or(view_state.selected_version.max(1));
+
     if let (Some(aid), Some(fresh)) = (
         view_state.selected_id.as_deref(),
         view_state.selected_content.clone(),
     ) {
-        cached_text.update_value(|cache| cache.update(aid, selected_version, fresh));
+        cached_text.update_value(|cache| {
+            cache.update(aid, selected_version, fresh);
+            if selected_version > 1
+                && let Some(prev) = view_state.selected_previous_content.clone()
+            {
+                cache.record_version(aid, selected_version - 1, prev);
+            }
+        });
     }
+
+    #[cfg(target_arch = "wasm32")]
+    {
+        let selected_for_listener = view_state.selected_id.clone();
+        Effect::new(move |_| {
+            use wasm_bindgen::JsCast;
+            use wasm_bindgen::closure::Closure;
+            let Some(aid) = selected_for_listener.clone() else {
+                return;
+            };
+            let win = window();
+            let page_origin = win.location().origin().unwrap_or_default();
+            let cb =
+                Closure::<dyn Fn(web_sys::MessageEvent)>::new(move |ev: web_sys::MessageEvent| {
+                    if !is_allowed_artifact_origin(&ev.origin(), &page_origin) {
+                        return;
+                    }
+                    let Some(frame_el) = iframe_ref.get_untracked() else {
+                        return;
+                    };
+                    let Ok(content_win) = js_sys::Reflect::get(&frame_el, &"contentWindow".into())
+                    else {
+                        return;
+                    };
+                    if content_win.is_null() || content_win.is_undefined() {
+                        return;
+                    }
+                    let Ok(ev_source) = js_sys::Reflect::get(&ev, &"source".into()) else {
+                        return;
+                    };
+                    if ev_source != content_win {
+                        return;
+                    }
+                    let Ok(json_str) = js_sys::JSON::stringify(&ev.data()) else {
+                        return;
+                    };
+                    let Some(text) = json_str.as_string() else {
+                        return;
+                    };
+                    let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) else {
+                        return;
+                    };
+                    let Some(msg) = parse_artifact_bridge_message(&val) else {
+                        return;
+                    };
+                    if let ArtifactBridgeMessage::Resize { height } = msg {
+                        frame_height.set(Some(height));
+                    }
+                    if let Some(handler) = on_bridge_message {
+                        handler.run((aid.clone(), msg));
+                    }
+                });
+            let _ = win.add_event_listener_with_callback("message", cb.as_ref().unchecked_ref());
+            let cb_holder = StoredValue::new_local(cb);
+            on_cleanup(move || {
+                cb_holder.with_value(|c| {
+                    let _ = window()
+                        .remove_event_listener_with_callback("message", c.as_ref().unchecked_ref());
+                });
+            });
+        });
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = (&frame_height, &on_bridge_message);
+
+    let bridge_errors = view_state.bridge_errors.clone();
+    let bridge_logs = view_state.bridge_logs.clone();
+    let prev_from_view = view_state.selected_previous_content.clone();
 
     view! {
         <div class="sheet" role="dialog" aria-label="Artifacts" data-testid="panel-artifacts">
@@ -556,26 +922,59 @@ pub fn ArtifactsPanel(
                         cached_text.with_value(|c| c.visible_for(&aid).map(str::to_owned))
                     })
                     .unwrap_or_default();
+                let prev_content = prev_from_view
+                    .clone()
+                    .or_else(|| {
+                        cached_text.with_value(|c| {
+                            c.previous_for(&aid, selected_version).map(str::to_owned)
+                        })
+                    })
+                    .unwrap_or_default();
+                let diff_label = if selected_version > 1 {
+                    format!("Diff v{} → v{}", selected_version - 1, selected_version)
+                } else {
+                    "Source (v1)".to_owned()
+                };
+                let errors_for_diag = bridge_errors.clone();
+                let logs_for_diag = bridge_logs.clone();
                 view! {
                     <div class="artifact-viewer" data-testid="artifact-viewer">
                         <div class="artifact-viewer-toolbar">
-                            <button type="button" class="button small" on:click=move |_| show_diff.update(|d| *d = !*d)>
-                                {move || if show_diff.get() { "Preview" } else { "Diff / Source" }}
+                            <button type="button" class="button small" data-testid="artifact-diff-toggle" on:click=move |_| show_diff.update(|d| *d = !*d)>
+                                {move || if show_diff.get() { "Preview".to_owned() } else { diff_label.clone() }}
                             </button>
                         </div>
                         {move || {
                             if show_diff.get() {
-                                let diff_html = render_diff_html("", &content);
-                                view! { <div class="artifact-diff" inner_html=diff_html></div> }.into_any()
+                                let diff_html = render_diff_html(&prev_content, &content);
+                                view! { <div class="artifact-diff" data-testid="artifact-diff" inner_html=diff_html></div> }.into_any()
                             } else if is_frame && let Some(src) = frame_src.clone() {
-                                view! {
-                                    <iframe
-                                        class="artifact-iframe"
-                                        data-testid="artifact-iframe"
-                                        sandbox="allow-scripts allow-modals allow-pointer-lock"
-                                        src=src
-                                    ></iframe>
-                                }.into_any()
+                                #[cfg(target_arch = "wasm32")]
+                                {
+                                    view! {
+                                        <iframe
+                                            node_ref=iframe_ref
+                                            class="views-frame artifact-iframe"
+                                            data-testid="artifact-iframe"
+                                            sandbox="allow-scripts allow-modals allow-pointer-lock"
+                                            referrerpolicy="no-referrer"
+                                            style=move || frame_height.get().map(|h| format!("height: {h}px")).unwrap_or_default()
+                                            src=src
+                                        ></iframe>
+                                    }.into_any()
+                                }
+                                #[cfg(not(target_arch = "wasm32"))]
+                                {
+                                    view! {
+                                        <iframe
+                                            class="views-frame artifact-iframe"
+                                            data-testid="artifact-iframe"
+                                            sandbox="allow-scripts allow-modals allow-pointer-lock"
+                                            referrerpolicy="no-referrer"
+                                            src=src
+                                        ></iframe>
+                                    }.into_any()
+                                }
                             } else if kind == "md" {
                                 let html = render_html(&content);
                                 #[cfg(target_arch = "wasm32")]
@@ -628,6 +1027,20 @@ pub fn ArtifactsPanel(
                                 view! { <pre class="artifact-preview">{content.clone()}</pre> }.into_any()
                             }
                         }}
+                        {(!errors_for_diag.is_empty() || !logs_for_diag.is_empty()).then(|| view! {
+                            <div class="artifact-diagnostics" data-testid="artifact-diagnostics">
+                                {(!errors_for_diag.is_empty()).then(|| view! {
+                                    <div class="notice error small">
+                                        {errors_for_diag.join(" · ")}
+                                    </div>
+                                })}
+                                {(!logs_for_diag.is_empty()).then(|| view! {
+                                    <pre class="logs-output small">
+                                        {logs_for_diag.iter().map(|(lvl, msg)| format!("[{lvl}] {msg}")).collect::<Vec<_>>().join("\n")}
+                                    </pre>
+                                })}
+                            </div>
+                        })}
                     </div>
                 }
             })}

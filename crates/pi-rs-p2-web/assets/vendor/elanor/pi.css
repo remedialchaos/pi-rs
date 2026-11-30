@@ -16,13 +16,13 @@
   --primitive-color-amethyst-violet-220: oklch(81.09% 0.0493 295);
   --primitive-color-amethyst-violet-260: oklch(77.65% 0.0672 295);
   --primitive-color-amethyst-violet-300: oklch(74.2% 0.0875 295);
-  --primitive-color-amethyst-violet-320: oklch(72.47% 0.0984 295);
-  --primitive-color-amethyst-violet-360: oklch(69.02% 0.1208 295);
   --primitive-color-amethyst-violet-400: oklch(65.56% 0.1426 295);
   --primitive-color-amethyst-violet-420: oklch(63.83% 0.1525 295);
   --primitive-color-amethyst-violet-460: oklch(60.36% 0.1682 295);
   --primitive-color-amethyst-violet-500: oklch(56.88% 0.1761 295);
+  --primitive-color-amethyst-violet-520: oklch(55.14% 0.1764 295);
   --primitive-color-amethyst-violet-540: oklch(53.4% 0.1741 295);
+  --primitive-color-amethyst-violet-560: oklch(51.65% 0.1686 295);
   --primitive-color-amethyst-violet-580: oklch(49.9% 0.161 295);
   --primitive-color-amethyst-violet-600: oklch(48.15% 0.1519 295);
   --primitive-color-amethyst-violet-640: oklch(44.62% 0.1303 295);
@@ -49,13 +49,13 @@
   --primitive-color-calamine-blue-220: oklch(81.09% 0.0544 202.43);
   --primitive-color-calamine-blue-260: oklch(77.65% 0.0676 202.43);
   --primitive-color-calamine-blue-300: oklch(74.2% 0.0778 202.43);
-  --primitive-color-calamine-blue-320: oklch(72.47% 0.0816 202.43);
-  --primitive-color-calamine-blue-360: oklch(69.02% 0.0865 202.43);
   --primitive-color-calamine-blue-400: oklch(65.56% 0.0881 202.43);
   --primitive-color-calamine-blue-420: oklch(63.83% 0.0878 202.43);
   --primitive-color-calamine-blue-460: oklch(60.36% 0.0856 202.43);
   --primitive-color-calamine-blue-500: oklch(56.88% 0.0816 202.43);
+  --primitive-color-calamine-blue-520: oklch(55.14% 0.0791 202.43);
   --primitive-color-calamine-blue-540: oklch(53.4% 0.0762 202.43);
+  --primitive-color-calamine-blue-560: oklch(51.65% 0.0732 202.43);
   --primitive-color-calamine-blue-580: oklch(49.9% 0.0699 202.43);
   --primitive-color-calamine-blue-600: oklch(48.15% 0.0664 202.43);
   --primitive-color-calamine-blue-640: oklch(44.62% 0.059 202.43);
@@ -81,13 +81,13 @@
   --primitive-color-cerulian-blue-220: oklch(81.09% 0.048 231.49);
   --primitive-color-cerulian-blue-260: oklch(77.65% 0.0631 231.49);
   --primitive-color-cerulian-blue-300: oklch(74.2% 0.077 231.49);
-  --primitive-color-cerulian-blue-320: oklch(72.47% 0.0828 231.49);
-  --primitive-color-cerulian-blue-360: oklch(69.02% 0.0914 231.49);
   --primitive-color-cerulian-blue-400: oklch(65.56% 0.0959 231.49);
   --primitive-color-cerulian-blue-420: oklch(63.83% 0.0967 231.49);
   --primitive-color-cerulian-blue-460: oklch(60.36% 0.0958 231.49);
   --primitive-color-cerulian-blue-500: oklch(56.88% 0.0921 231.49);
+  --primitive-color-cerulian-blue-520: oklch(55.14% 0.0894 231.49);
   --primitive-color-cerulian-blue-540: oklch(53.4% 0.0863 231.49);
+  --primitive-color-cerulian-blue-560: oklch(51.65% 0.0828 231.49);
   --primitive-color-cerulian-blue-580: oklch(49.9% 0.079 231.49);
   --primitive-color-cerulian-blue-600: oklch(48.15% 0.075 231.49);
   --primitive-color-cerulian-blue-640: oklch(44.62% 0.0663 231.49);
@@ -113,13 +113,13 @@
   --primitive-color-coral-red-220: oklch(81.09% 0.0591 25);
   --primitive-color-coral-red-260: oklch(77.65% 0.0821 25);
   --primitive-color-coral-red-300: oklch(74.2% 0.1087 25);
-  --primitive-color-coral-red-320: oklch(72.47% 0.123 25);
-  --primitive-color-coral-red-360: oklch(69.02% 0.152 25);
   --primitive-color-coral-red-400: oklch(65.56% 0.1795 25);
   --primitive-color-coral-red-420: oklch(63.83% 0.1927 25);
   --primitive-color-coral-red-460: oklch(60.36% 0.2048 25);
   --primitive-color-coral-red-500: oklch(56.88% 0.2013 25);
+  --primitive-color-coral-red-520: oklch(55.14% 0.1955 25);
   --primitive-color-coral-red-540: oklch(53.4% 0.1877 25);
+  --primitive-color-coral-red-560: oklch(51.65% 0.1785 25);
   --primitive-color-coral-red-580: oklch(49.9% 0.1682 25);
   --primitive-color-coral-red-600: oklch(48.15% 0.1571 25);
   --primitive-color-coral-red-640: oklch(44.62% 0.1343 25);
@@ -145,13 +145,13 @@
   --primitive-color-cream-yellow-220: oklch(81.09% 0.1192 82.36);
   --primitive-color-cream-yellow-260: oklch(77.65% 0.1324 82.36);
   --primitive-color-cream-yellow-300: oklch(74.2% 0.1384 82.36);
-  --primitive-color-cream-yellow-320: oklch(72.47% 0.1389 82.36);
-  --primitive-color-cream-yellow-360: oklch(69.02% 0.1368 82.36);
   --primitive-color-cream-yellow-400: oklch(65.56% 0.1325 82.36);
   --primitive-color-cream-yellow-420: oklch(63.83% 0.1299 82.36);
   --primitive-color-cream-yellow-460: oklch(60.36% 0.1239 82.36);
   --primitive-color-cream-yellow-500: oklch(56.88% 0.1171 82.36);
+  --primitive-color-cream-yellow-520: oklch(55.14% 0.1134 82.36);
   --primitive-color-cream-yellow-540: oklch(53.4% 0.1096 82.36);
+  --primitive-color-cream-yellow-560: oklch(51.65% 0.1056 82.36);
   --primitive-color-cream-yellow-580: oklch(49.9% 0.1014 82.36);
   --primitive-color-cream-yellow-600: oklch(48.15% 0.0971 82.36);
   --primitive-color-cream-yellow-640: oklch(44.62% 0.0882 82.36);
@@ -187,13 +187,13 @@
   --primitive-color-graphite-220: oklch(81.09% 0 0);
   --primitive-color-graphite-260: oklch(77.65% 0 0);
   --primitive-color-graphite-300: oklch(74.2% 0 0);
-  --primitive-color-graphite-320: oklch(72.47% 0 0);
-  --primitive-color-graphite-360: oklch(69.02% 0 0);
   --primitive-color-graphite-400: oklch(65.56% 0 0);
   --primitive-color-graphite-420: oklch(63.83% 0 0);
   --primitive-color-graphite-460: oklch(60.36% 0 0);
   --primitive-color-graphite-500: oklch(56.88% 0 0);
+  --primitive-color-graphite-520: oklch(55.14% 0 0);
   --primitive-color-graphite-540: oklch(53.4% 0 0);
+  --primitive-color-graphite-560: oklch(51.65% 0 0);
   --primitive-color-graphite-580: oklch(49.9% 0 0);
   --primitive-color-graphite-600: oklch(48.15% 0 0);
   --primitive-color-graphite-640: oklch(44.62% 0 0);
@@ -220,13 +220,13 @@
   --primitive-color-turquoise-green-220: oklch(81.09% 0.0639 158.68);
   --primitive-color-turquoise-green-260: oklch(77.65% 0.0808 158.68);
   --primitive-color-turquoise-green-300: oklch(74.2% 0.0946 158.68);
-  --primitive-color-turquoise-green-320: oklch(72.47% 0.0999 158.68);
-  --primitive-color-turquoise-green-360: oklch(69.02% 0.1072 158.68);
   --primitive-color-turquoise-green-400: oklch(65.56% 0.1101 158.68);
   --primitive-color-turquoise-green-420: oklch(63.83% 0.1101 158.68);
   --primitive-color-turquoise-green-460: oklch(60.36% 0.1077 158.68);
   --primitive-color-turquoise-green-500: oklch(56.88% 0.1026 158.68);
+  --primitive-color-turquoise-green-520: oklch(55.14% 0.0993 158.68);
   --primitive-color-turquoise-green-540: oklch(53.4% 0.0956 158.68);
+  --primitive-color-turquoise-green-560: oklch(51.65% 0.0916 158.68);
   --primitive-color-turquoise-green-580: oklch(49.9% 0.0872 158.68);
   --primitive-color-turquoise-green-600: oklch(48.15% 0.0826 158.68);
   --primitive-color-turquoise-green-640: oklch(44.62% 0.0728 158.68);
@@ -252,6 +252,7 @@
   --primitive-dimension-0: 0rem;
   --primitive-dimension-25: 0.0625rem;
   --primitive-dimension-50: 0.125rem;
+  --primitive-dimension-75: 0.1875rem;
   --primitive-dimension-100: 0.25rem;
   --primitive-dimension-150: 0.375rem;
   --primitive-dimension-200: 0.5rem;
@@ -363,18 +364,26 @@
   --primitive-number-line-height-1600: 1.142857;
   --primitive-number-line-height-1700: 1.083333;
   --primitive-number-opacity-0: 0;
+  --primitive-number-opacity-80: 0.08;
+  --primitive-number-opacity-100: 0.1;
+  --primitive-number-opacity-140: 0.14;
   --primitive-number-opacity-150: 0.15;
   --primitive-number-opacity-250: 0.25;
+  --primitive-number-opacity-350: 0.35;
   --primitive-number-opacity-400: 0.4;
+  --primitive-number-opacity-500: 0.5;
   --primitive-number-opacity-600: 0.6;
   --primitive-number-opacity-1000: 1;
+  --primitive-number-pace-300: 300;
   --primitive-number-scale-900: 0.9;
   --primitive-number-scale-980: 0.98;
   --primitive-number-scale-1000: 1;
   --semantic-color-background-backdrop: oklch(17.76% 0 0 / 0.15);
   --semantic-color-background-canvas: var(--primitive-color-graphite-25);
   --semantic-color-background-checkbox: var(--semantic-color-background-fill-ghost-neutral);
+  /* Use for an unselected checkbox container while it is actively pressed. */
   --semantic-color-background-checkbox-active: var(--semantic-color-background-fill-ghost-neutral-active);
+  /* Use for an unselected checkbox container when it is hovered. */
   --semantic-color-background-checkbox-hover: var(--semantic-color-background-fill-ghost-neutral-hover);
   --semantic-color-background-checkbox-selected: var(--semantic-color-background-fill-selected);
   --semantic-color-background-fill-data-viz-100: var(--primitive-color-data-viz-100);
@@ -388,20 +397,20 @@
   --semantic-color-background-fill-data-viz-900: var(--primitive-color-data-viz-900);
   --semantic-color-background-fill-data-viz-1000: var(--primitive-color-data-viz-1000);
   --semantic-color-background-fill-ghost: var(--primitive-color-transparent);
-  --semantic-color-background-fill-ghost-active: var(--primitive-color-cerulian-blue-80);
-  --semantic-color-background-fill-ghost-hover: var(--primitive-color-cerulian-blue-40);
+  --semantic-color-background-fill-ghost-active: oklch(48.15% 0.075 231.49 / 0.14);
+  --semantic-color-background-fill-ghost-hover: oklch(48.15% 0.075 231.49 / 0.08);
   --semantic-color-background-fill-ghost-information: var(--primitive-color-transparent);
-  --semantic-color-background-fill-ghost-information-active: var(--primitive-color-cerulian-blue-80);
-  --semantic-color-background-fill-ghost-information-hover: var(--primitive-color-cerulian-blue-40);
+  --semantic-color-background-fill-ghost-information-active: oklch(48.15% 0.075 231.49 / 0.14);
+  --semantic-color-background-fill-ghost-information-hover: oklch(48.15% 0.075 231.49 / 0.08);
   --semantic-color-background-fill-ghost-negative: var(--primitive-color-transparent);
-  --semantic-color-background-fill-ghost-negative-active: var(--primitive-color-coral-red-80);
-  --semantic-color-background-fill-ghost-negative-hover: var(--primitive-color-coral-red-40);
+  --semantic-color-background-fill-ghost-negative-active: oklch(48.15% 0.1571 25 / 0.14);
+  --semantic-color-background-fill-ghost-negative-hover: oklch(48.15% 0.1571 25 / 0.08);
   --semantic-color-background-fill-ghost-neutral: var(--primitive-color-transparent);
-  --semantic-color-background-fill-ghost-neutral-active: var(--primitive-color-graphite-80);
-  --semantic-color-background-fill-ghost-neutral-hover: var(--primitive-color-graphite-40);
+  --semantic-color-background-fill-ghost-neutral-active: oklch(17.76% 0 0 / 0.14);
+  --semantic-color-background-fill-ghost-neutral-hover: oklch(17.76% 0 0 / 0.08);
   --semantic-color-background-fill-ghost-positive: var(--primitive-color-transparent);
-  --semantic-color-background-fill-ghost-positive-active: var(--primitive-color-turquoise-green-80);
-  --semantic-color-background-fill-ghost-positive-hover: var(--primitive-color-turquoise-green-40);
+  --semantic-color-background-fill-ghost-positive-active: oklch(48.15% 0.0826 158.68 / 0.14);
+  --semantic-color-background-fill-ghost-positive-hover: oklch(48.15% 0.0826 158.68 / 0.08);
   --semantic-color-background-fill-primary: var(--primitive-color-cerulian-blue-600);
   --semantic-color-background-fill-primary-active: var(--primitive-color-cerulian-blue-680);
   --semantic-color-background-fill-primary-hover: var(--primitive-color-cerulian-blue-640);
@@ -436,7 +445,9 @@
   --semantic-color-background-fill-selected-active: var(--primitive-color-cerulian-blue-580);
   --semantic-color-background-fill-selected-hover: var(--primitive-color-cerulian-blue-540);
   --semantic-color-background-radio: var(--semantic-color-background-fill-ghost-neutral);
+  /* Use while a neutral ghost filled interactive element is actively pressed. */
   --semantic-color-background-radio-active: var(--semantic-color-background-fill-ghost-neutral-active);
+  /* Use when a neutral ghost filled interactive element is hovered. */
   --semantic-color-background-radio-hover: var(--semantic-color-background-fill-ghost-neutral-hover);
   --semantic-color-background-radio-selected: var(--semantic-color-background-fill-selected);
   --semantic-color-background-radio-selected-active: var(--semantic-color-background-fill-selected-active);
@@ -453,12 +464,15 @@
   --semantic-color-background-switch: var(--primitive-color-graphite-500);
   --semantic-color-background-switch-knob: var(--primitive-color-white);
   --semantic-color-background-switch-selected: var(--semantic-color-background-fill-selected);
+  --semantic-color-border-edge: oklch(17.76% 0 0 / 0.1);
   --semantic-color-border-information: var(--primitive-color-cerulian-blue-500);
   --semantic-color-border-negative: var(--primitive-color-coral-red-500);
   --semantic-color-border-positive: var(--primitive-color-turquoise-green-500);
   --semantic-color-border-primary: var(--primitive-color-graphite-500);
   --semantic-color-border-secondary: var(--primitive-color-graphite-100);
   --semantic-color-border-warning: var(--primitive-color-cream-yellow-500);
+  --semantic-color-focus-halo: oklch(56.88% 0.0921 231.49 / 0.35);
+  --semantic-color-focus-halo-negative: oklch(56.88% 0.2013 25 / 0.35);
   --semantic-color-focus-ring: var(--primitive-color-cerulian-blue-500);
   --semantic-color-focus-ring-negative: var(--primitive-color-coral-red-500);
   --semantic-color-focus-ring-positive: var(--primitive-color-turquoise-green-500);
@@ -508,7 +522,9 @@
   --semantic-color-text-primary: var(--primitive-color-black);
   --semantic-color-text-secondary: var(--primitive-color-graphite-600);
   --semantic-color-text-warning: var(--primitive-color-cream-yellow-600);
-  --semantic-dimension-border-width-default: var(--semantic-dimension-border-width-medium);
+  --semantic-dimension-blur-backdrop: var(--primitive-dimension-100);
+  --semantic-dimension-border-width-default: var(--semantic-dimension-border-width-small);
+  --semantic-dimension-border-width-focus-halo: var(--primitive-dimension-75);
   --semantic-dimension-border-width-focus-ring: var(--primitive-dimension-border-width-200);
   --semantic-dimension-border-width-large: var(--primitive-dimension-border-width-300);
   --semantic-dimension-border-width-medium: var(--primitive-dimension-border-width-200);
@@ -524,6 +540,8 @@
   --semantic-dimension-radius-medium: var(--primitive-dimension-radius-200);
   --semantic-dimension-radius-small: var(--primitive-dimension-radius-100);
   --semantic-dimension-size-icon: var(--primitive-dimension-500);
+  --semantic-dimension-size-icon-small: var(--primitive-dimension-300);
+  --semantic-dimension-size-inline-element: var(--primitive-dimension-500);
   --semantic-dimension-size-large: var(--primitive-dimension-1000);
   --semantic-dimension-size-max-height-search-dialog: var(--primitive-dimension-12000);
   --semantic-dimension-size-max-width-content-large: var(--primitive-dimension-30400);
@@ -576,8 +594,12 @@
   --semantic-dimension-space-padding-xxxx-large: var(--primitive-dimension-1200);
   --semantic-dimension-travel-keyboard-key: var(--primitive-dimension-25);
   --semantic-dimension-travel-popup: var(--primitive-dimension-100);
+  --semantic-dimension-travel-press: var(--primitive-dimension-50);
   --semantic-dimension-travel-rest: var(--primitive-dimension-0);
   --semantic-duration-confirmation: var(--primitive-duration-2000);
+  --semantic-duration-loading-delay: var(--primitive-duration-0);
+  --semantic-duration-press: var(--primitive-duration-150);
+  --semantic-duration-transcript-reveal-catch-up: var(--primitive-duration-600);
   --semantic-font-family-code: var(--primitive-font-family-mono);
   --semantic-font-family-prose: var(--primitive-font-family-serif);
   --semantic-font-family-ui: var(--primitive-font-family-serif);
@@ -594,6 +616,7 @@
   --semantic-number-layer-raised: var(--primitive-number-layer-1);
   --semantic-number-layer-sticky: var(--primitive-number-layer-100);
   --semantic-number-opacity-disabled: var(--primitive-number-opacity-400);
+  --semantic-number-opacity-dragging: var(--primitive-number-opacity-400);
   --semantic-number-opacity-hidden: var(--primitive-number-opacity-0);
   --semantic-number-opacity-pulse: var(--primitive-number-opacity-600);
   --semantic-number-opacity-stale: var(--primitive-number-opacity-250);
@@ -601,17 +624,26 @@
   --semantic-number-scale-navigation-menu: var(--primitive-number-scale-900);
   --semantic-number-scale-popup: var(--primitive-number-scale-980);
   --semantic-number-scale-rest: var(--primitive-number-scale-1000);
+  --semantic-number-transcript-reveal-pace: var(--primitive-number-pace-300);
   /* Use to separate floating panels such as dropdowns from the surface beneath them. */
   --semantic-shadow-popup: 2px 2px 8px 0px rgb(0% 0% 0% / 0.15);
   /* Use under sticky elements, such as a pinned toolbar or table of contents, while content scrolls beneath them. Fade it in as content starts to pass underneath. */
   --semantic-shadow-sticky: 0px 4px 8px 0px rgb(0% 0% 0% / 0.15);
-  /* Use for opacity when something appears or disappears, such as popups, scrollbars, backdrops, and page crossfades. */
+  /* Use for opacity when something appears or disappears, such as popups, scrollbars, and backdrops. Fade content that takes the place of other content with `fade.content`. */
   --semantic-transition-fade: var(--semantic-transition-fade-duration) var(--semantic-transition-fade-delay) var(--semantic-transition-fade-timing-function);
-  /* Use for opacity when something appears or disappears, such as popups, scrollbars, backdrops, and page crossfades. */
+  /* Use for content fading in as it takes the place of its placeholder or of other content, such as a skeleton giving way to what loaded, a crossfade between pages, or streamed text appearing letter by letter. */
+  --semantic-transition-fade-content: var(--semantic-transition-fade-content-duration) var(--semantic-transition-fade-content-delay) var(--semantic-transition-fade-content-timing-function);
+  /* Use for content fading in as it takes the place of its placeholder or of other content, such as a skeleton giving way to what loaded, a crossfade between pages, or streamed text appearing letter by letter. */
+  --semantic-transition-fade-content-delay: var(--primitive-duration-0);
+  /* Use for content fading in as it takes the place of its placeholder or of other content, such as a skeleton giving way to what loaded, a crossfade between pages, or streamed text appearing letter by letter. */
+  --semantic-transition-fade-content-duration: var(--primitive-duration-300);
+  /* Use for content fading in as it takes the place of its placeholder or of other content, such as a skeleton giving way to what loaded, a crossfade between pages, or streamed text appearing letter by letter. */
+  --semantic-transition-fade-content-timing-function: var(--primitive-cubic-bezier-ease-out);
+  /* Use for opacity when something appears or disappears, such as popups, scrollbars, and backdrops. Fade content that takes the place of other content with `fade.content`. */
   --semantic-transition-fade-delay: var(--primitive-duration-0);
-  /* Use for opacity when something appears or disappears, such as popups, scrollbars, backdrops, and page crossfades. */
+  /* Use for opacity when something appears or disappears, such as popups, scrollbars, and backdrops. Fade content that takes the place of other content with `fade.content`. */
   --semantic-transition-fade-duration: var(--primitive-duration-150);
-  /* Use for opacity when something appears or disappears, such as popups, scrollbars, backdrops, and page crossfades. */
+  /* Use for opacity when something appears or disappears, such as popups, scrollbars, and backdrops. Fade content that takes the place of other content with `fade.content`. */
   --semantic-transition-fade-timing-function: var(--primitive-cubic-bezier-ease-out);
   /* Use for color, background, border, and shadow changes, such as hover, press, and the switch track. */
   --semantic-transition-feedback: var(--semantic-transition-feedback-duration) var(--semantic-transition-feedback-delay) var(--semantic-transition-feedback-timing-function);
@@ -645,6 +677,12 @@
   --semantic-transition-movement-indicator-duration: var(--primitive-duration-200);
   /* Use when a selection indicator answering a click moves to a new position or size, such as a tab indicator or a switch thumb. */
   --semantic-transition-movement-indicator-timing-function: var(--primitive-cubic-bezier-ease-out-cubic);
+  /* Use for moving between places in an interface, such as a page sliding in, a view swiped aside and snapping back, or a tab indicator following the view in use, and for panes growing or shrinking as one comes or goes. */
+  --semantic-transition-movement-navigation: var(--semantic-transition-movement-navigation-duration) var(--semantic-transition-movement-navigation-delay) var(--semantic-transition-movement-navigation-timing-function);
+  /* Use for moving between places in an interface, such as a page sliding in, a view swiped aside and snapping back, or a tab indicator following the view in use, and for panes growing or shrinking as one comes or goes. */
+  --semantic-transition-movement-navigation-delay: var(--primitive-duration-0);
+  /* Use for moving between places in an interface, such as a page sliding in, a view swiped aside and snapping back, or a tab indicator following the view in use, and for panes growing or shrinking as one comes or goes. */
+  --semantic-transition-movement-navigation-duration: var(--primitive-duration-300);
   /* Component token for the navigation menu popup moving and resizing between triggers, and for its entry scale. */
   --semantic-transition-movement-navigation-menu: var(--semantic-transition-movement-navigation-menu-duration) var(--semantic-transition-movement-navigation-menu-delay) var(--semantic-transition-movement-navigation-menu-timing-function);
   /* Component token for the navigation menu popup moving and resizing between triggers, and for its entry scale. */
@@ -653,6 +691,8 @@
   --semantic-transition-movement-navigation-menu-duration: var(--primitive-duration-300);
   /* Component token for the navigation menu popup moving and resizing between triggers, and for its entry scale. */
   --semantic-transition-movement-navigation-menu-timing-function: var(--primitive-cubic-bezier-ease-out-quint);
+  /* Use for moving between places in an interface, such as a page sliding in, a view swiped aside and snapping back, or a tab indicator following the view in use, and for panes growing or shrinking as one comes or goes. */
+  --semantic-transition-movement-navigation-timing-function: var(--primitive-cubic-bezier-ease-out-quart);
   /* Use for the scale or slide of popups as they open and close, such as dropdowns, menus, popovers, tooltips, and modals. Fade their opacity with `transition.fade`. */
   --semantic-transition-movement-popup: var(--semantic-transition-movement-popup-duration) var(--semantic-transition-movement-popup-delay) var(--semantic-transition-movement-popup-timing-function);
   /* Use for the scale or slide of popups as they open and close, such as dropdowns, menus, popovers, tooltips, and modals. Fade their opacity with `transition.fade`. */
@@ -661,6 +701,30 @@
   --semantic-transition-movement-popup-duration: var(--primitive-duration-150);
   /* Use for the scale or slide of popups as they open and close, such as dropdowns, menus, popovers, tooltips, and modals. Fade their opacity with `transition.fade`. */
   --semantic-transition-movement-popup-timing-function: var(--primitive-cubic-bezier-ease-out-cubic);
+  /* Use for a control growing as it is pressed (`dimension.travel.press`), such as a button or a field under a finger. Settle it back with `movement.release`. */
+  --semantic-transition-movement-press: var(--semantic-transition-movement-press-duration) var(--semantic-transition-movement-press-delay) var(--semantic-transition-movement-press-timing-function);
+  /* Use for a control growing as it is pressed (`dimension.travel.press`), such as a button or a field under a finger. Settle it back with `movement.release`. */
+  --semantic-transition-movement-press-delay: var(--primitive-duration-0);
+  /* Use for a control growing as it is pressed (`dimension.travel.press`), such as a button or a field under a finger. Settle it back with `movement.release`. */
+  --semantic-transition-movement-press-duration: var(--primitive-duration-150);
+  /* Use for a control growing as it is pressed (`dimension.travel.press`), such as a button or a field under a finger. Settle it back with `movement.release`. */
+  --semantic-transition-movement-press-timing-function: var(--primitive-cubic-bezier-ease-out-cubic);
+  /* Use for a pressed control settling back to its size when it is let go, without overshooting. Grow it with `movement.press`. */
+  --semantic-transition-movement-release: var(--semantic-transition-movement-release-duration) var(--semantic-transition-movement-release-delay) var(--semantic-transition-movement-release-timing-function);
+  /* Use for a pressed control settling back to its size when it is let go, without overshooting. Grow it with `movement.press`. */
+  --semantic-transition-movement-release-delay: var(--primitive-duration-0);
+  /* Use for a pressed control settling back to its size when it is let go, without overshooting. Grow it with `movement.press`. */
+  --semantic-transition-movement-release-duration: var(--primitive-duration-300);
+  /* Use for a pressed control settling back to its size when it is let go, without overshooting. Grow it with `movement.press`. */
+  --semantic-transition-movement-release-timing-function: var(--primitive-cubic-bezier-ease-out-cubic);
+  /* Use for content moving inside its scroll area on its own, such as a list following its end while text streams in, an item added at the end gliding into view, or content that arrived out of view sliding in. A component following a moving target can run it as a critically damped spring that is most of the way there (about 92%) after the duration. */
+  --semantic-transition-movement-scroll: var(--semantic-transition-movement-scroll-duration) var(--semantic-transition-movement-scroll-delay) var(--semantic-transition-movement-scroll-timing-function);
+  /* Use for content moving inside its scroll area on its own, such as a list following its end while text streams in, an item added at the end gliding into view, or content that arrived out of view sliding in. A component following a moving target can run it as a critically damped spring that is most of the way there (about 92%) after the duration. */
+  --semantic-transition-movement-scroll-delay: var(--primitive-duration-0);
+  /* Use for content moving inside its scroll area on its own, such as a list following its end while text streams in, an item added at the end gliding into view, or content that arrived out of view sliding in. A component following a moving target can run it as a critically damped spring that is most of the way there (about 92%) after the duration. */
+  --semantic-transition-movement-scroll-duration: var(--primitive-duration-300);
+  /* Use for content moving inside its scroll area on its own, such as a list following its end while text streams in, an item added at the end gliding into view, or content that arrived out of view sliding in. A component following a moving target can run it as a critically damped spring that is most of the way there (about 92%) after the duration. */
+  --semantic-transition-movement-scroll-timing-function: var(--primitive-cubic-bezier-ease-out-cubic);
   /* Component token for the table of contents indicator following the reading position. Overshoots slightly before it settles. */
   --semantic-transition-movement-table-of-contents-indicator: var(--semantic-transition-movement-table-of-contents-indicator-duration) var(--semantic-transition-movement-table-of-contents-indicator-delay) var(--semantic-transition-movement-table-of-contents-indicator-timing-function);
   /* Component token for the table of contents indicator following the reading position. Overshoots slightly before it settles. */
@@ -669,13 +733,13 @@
   --semantic-transition-movement-table-of-contents-indicator-duration: var(--primitive-duration-600);
   /* Component token for the table of contents indicator following the reading position. Overshoots slightly before it settles. */
   --semantic-transition-movement-table-of-contents-indicator-timing-function: var(--primitive-cubic-bezier-ease-out-back);
-  /* Use for one half of a repeating opacity pulse that shows content is loading, such as a skeleton, between `opacity.visible` and `opacity.pulse`. Do not use for elements appearing or disappearing; use `fade`. */
+  /* Use for one half of a repeating opacity pulse that shows content is loading or work is going on, such as a skeleton or the label of a running step, between `opacity.visible` and `opacity.pulse`. Do not use for elements appearing or disappearing; use `fade`. */
   --semantic-transition-pulse: var(--semantic-transition-pulse-duration) var(--semantic-transition-pulse-delay) var(--semantic-transition-pulse-timing-function);
-  /* Use for one half of a repeating opacity pulse that shows content is loading, such as a skeleton, between `opacity.visible` and `opacity.pulse`. Do not use for elements appearing or disappearing; use `fade`. */
+  /* Use for one half of a repeating opacity pulse that shows content is loading or work is going on, such as a skeleton or the label of a running step, between `opacity.visible` and `opacity.pulse`. Do not use for elements appearing or disappearing; use `fade`. */
   --semantic-transition-pulse-delay: var(--primitive-duration-0);
-  /* Use for one half of a repeating opacity pulse that shows content is loading, such as a skeleton, between `opacity.visible` and `opacity.pulse`. Do not use for elements appearing or disappearing; use `fade`. */
+  /* Use for one half of a repeating opacity pulse that shows content is loading or work is going on, such as a skeleton or the label of a running step, between `opacity.visible` and `opacity.pulse`. Do not use for elements appearing or disappearing; use `fade`. */
   --semantic-transition-pulse-duration: var(--primitive-duration-1000);
-  /* Use for one half of a repeating opacity pulse that shows content is loading, such as a skeleton, between `opacity.visible` and `opacity.pulse`. Do not use for elements appearing or disappearing; use `fade`. */
+  /* Use for one half of a repeating opacity pulse that shows content is loading or work is going on, such as a skeleton or the label of a running step, between `opacity.visible` and `opacity.pulse`. Do not use for elements appearing or disappearing; use `fade`. */
   --semantic-transition-pulse-timing-function: var(--primitive-cubic-bezier-ease-in-out-cubic);
   /* Use to dim content to `opacity.stale`; the delay keeps fast updates from flickering. Apply it only in the stale state, so content restores instantly. */
   --semantic-transition-stale: var(--semantic-transition-stale-duration) var(--semantic-transition-stale-delay) var(--semantic-transition-stale-timing-function);
@@ -918,25 +982,25 @@
   /* Use for interface labels: form field and fieldset labels, and structural labels such as navigation and menu group labels and the table of contents title. The primary UI style's size, half a step heavier than medium, so a label stands apart from the value beside it. Do not use for default interface copy. */
   --semantic-typography-ui-label-font-family: var(--semantic-font-family-ui);
   /* Use for interface labels: form field and fieldset labels, and structural labels such as navigation and menu group labels and the table of contents title. The primary UI style's size, half a step heavier than medium, so a label stands apart from the value beside it. Do not use for default interface copy. */
-  --semantic-typography-ui-label-font-size: var(--primitive-dimension-font-size-300);
+  --semantic-typography-ui-label-font-size: var(--primitive-dimension-font-size-400);
   /* Use for interface labels: form field and fieldset labels, and structural labels such as navigation and menu group labels and the table of contents title. The primary UI style's size, half a step heavier than medium, so a label stands apart from the value beside it. Do not use for default interface copy. */
   --semantic-typography-ui-label-font-weight: var(--primitive-font-weight-550);
   /* Use for interface labels: form field and fieldset labels, and structural labels such as navigation and menu group labels and the table of contents title. The primary UI style's size, half a step heavier than medium, so a label stands apart from the value beside it. Do not use for default interface copy. */
   --semantic-typography-ui-label-letter-spacing: var(--primitive-dimension-letter-spacing-normal);
   /* Use for interface labels: form field and fieldset labels, and structural labels such as navigation and menu group labels and the table of contents title. The primary UI style's size, half a step heavier than medium, so a label stands apart from the value beside it. Do not use for default interface copy. */
-  --semantic-typography-ui-label-line-height: var(--primitive-number-line-height-300);
+  --semantic-typography-ui-label-line-height: var(--primitive-number-line-height-400);
   /* Use for default text in application interfaces, including controls, labels, and navigation. */
   --semantic-typography-ui-primary: var(--semantic-typography-ui-primary-font-weight) var(--semantic-typography-ui-primary-font-size)/var(--semantic-typography-ui-primary-line-height) var(--semantic-typography-ui-primary-font-family);
   /* Use for default text in application interfaces, including controls, labels, and navigation. */
   --semantic-typography-ui-primary-font-family: var(--semantic-font-family-ui);
   /* Use for default text in application interfaces, including controls, labels, and navigation. */
-  --semantic-typography-ui-primary-font-size: var(--primitive-dimension-font-size-300);
+  --semantic-typography-ui-primary-font-size: var(--primitive-dimension-font-size-400);
   /* Use for default text in application interfaces, including controls, labels, and navigation. */
   --semantic-typography-ui-primary-font-weight: var(--primitive-font-weight-400);
   /* Use for default text in application interfaces, including controls, labels, and navigation. */
   --semantic-typography-ui-primary-letter-spacing: var(--primitive-dimension-letter-spacing-normal);
   /* Use for default text in application interfaces, including controls, labels, and navigation. */
-  --semantic-typography-ui-primary-line-height: var(--primitive-number-line-height-300);
+  --semantic-typography-ui-primary-line-height: var(--primitive-number-line-height-400);
   /* Component token for the search dialog's field, the dialog's main input. Larger than the primary UI style, so the query reads as the dialog's heading. Do not use for other fields. */
   --semantic-typography-ui-search-dialog-input: var(--semantic-typography-ui-search-dialog-input-font-weight) var(--semantic-typography-ui-search-dialog-input-font-size)/var(--semantic-typography-ui-search-dialog-input-line-height) var(--semantic-typography-ui-search-dialog-input-font-family);
   /* Component token for the search dialog's field, the dialog's main input. Larger than the primary UI style, so the query reads as the dialog's heading. Do not use for other fields. */
@@ -954,25 +1018,25 @@
   /* Use for supporting interface text, such as helper text or secondary labels. A step heavier than the primary UI style, so the smaller size stays legible. Use the primary UI style for default interface copy. */
   --semantic-typography-ui-secondary-font-family: var(--semantic-font-family-ui);
   /* Use for supporting interface text, such as helper text or secondary labels. A step heavier than the primary UI style, so the smaller size stays legible. Use the primary UI style for default interface copy. */
-  --semantic-typography-ui-secondary-font-size: var(--primitive-dimension-font-size-200);
+  --semantic-typography-ui-secondary-font-size: var(--primitive-dimension-font-size-300);
   /* Use for supporting interface text, such as helper text or secondary labels. A step heavier than the primary UI style, so the smaller size stays legible. Use the primary UI style for default interface copy. */
   --semantic-typography-ui-secondary-font-weight: var(--primitive-font-weight-500);
   /* Use for supporting interface text, such as helper text or secondary labels. A step heavier than the primary UI style, so the smaller size stays legible. Use the primary UI style for default interface copy. */
   --semantic-typography-ui-secondary-letter-spacing: var(--primitive-dimension-letter-spacing-normal);
   /* Use for supporting interface text, such as helper text or secondary labels. A step heavier than the primary UI style, so the smaller size stays legible. Use the primary UI style for default interface copy. */
-  --semantic-typography-ui-secondary-line-height: var(--primitive-number-line-height-200);
+  --semantic-typography-ui-secondary-line-height: var(--primitive-number-line-height-300);
   /* Use for the lowest-priority interface text, such as compact metadata or supplemental labels. A step and a half heavier than the primary UI style, so the smallest size stays legible. Do not use when the primary or secondary UI style provides sufficient hierarchy. */
   --semantic-typography-ui-tertiary: var(--semantic-typography-ui-tertiary-font-weight) var(--semantic-typography-ui-tertiary-font-size)/var(--semantic-typography-ui-tertiary-line-height) var(--semantic-typography-ui-tertiary-font-family);
   /* Use for the lowest-priority interface text, such as compact metadata or supplemental labels. A step and a half heavier than the primary UI style, so the smallest size stays legible. Do not use when the primary or secondary UI style provides sufficient hierarchy. */
   --semantic-typography-ui-tertiary-font-family: var(--semantic-font-family-ui);
   /* Use for the lowest-priority interface text, such as compact metadata or supplemental labels. A step and a half heavier than the primary UI style, so the smallest size stays legible. Do not use when the primary or secondary UI style provides sufficient hierarchy. */
-  --semantic-typography-ui-tertiary-font-size: var(--primitive-dimension-font-size-100);
+  --semantic-typography-ui-tertiary-font-size: var(--primitive-dimension-font-size-200);
   /* Use for the lowest-priority interface text, such as compact metadata or supplemental labels. A step and a half heavier than the primary UI style, so the smallest size stays legible. Do not use when the primary or secondary UI style provides sufficient hierarchy. */
   --semantic-typography-ui-tertiary-font-weight: var(--primitive-font-weight-550);
   /* Use for the lowest-priority interface text, such as compact metadata or supplemental labels. A step and a half heavier than the primary UI style, so the smallest size stays legible. Do not use when the primary or secondary UI style provides sufficient hierarchy. */
   --semantic-typography-ui-tertiary-letter-spacing: var(--primitive-dimension-letter-spacing-normal);
   /* Use for the lowest-priority interface text, such as compact metadata or supplemental labels. A step and a half heavier than the primary UI style, so the smallest size stays legible. Do not use when the primary or secondary UI style provides sufficient hierarchy. */
-  --semantic-typography-ui-tertiary-line-height: var(--primitive-number-line-height-100);
+  --semantic-typography-ui-tertiary-line-height: var(--primitive-number-line-height-200);
 }
 
 :root[data-color-scheme="light"] {
@@ -1017,63 +1081,63 @@
     /* Use when a default bounded element intentionally has no visible fill and should reveal its parent background. */
     --semantic-color-background-fill-ghost: var(--primitive-color-transparent);
     /* Use while a default ghost filled interactive element is actively pressed. */
-    --semantic-color-background-fill-ghost-active: var(--primitive-color-cerulian-blue-820);
+    --semantic-color-background-fill-ghost-active: oklch(65.56% 0.0959 231.49 / 0.14);
     /* Use when a default ghost filled interactive element is hovered. */
-    --semantic-color-background-fill-ghost-hover: var(--primitive-color-cerulian-blue-860);
+    --semantic-color-background-fill-ghost-hover: oklch(65.56% 0.0959 231.49 / 0.08);
     /* Use when an informational bounded element intentionally has no visible fill and should reveal its parent background. */
     --semantic-color-background-fill-ghost-information: var(--primitive-color-transparent);
     /* Use while an informational ghost filled interactive element is actively pressed. */
-    --semantic-color-background-fill-ghost-information-active: var(--primitive-color-cerulian-blue-820);
+    --semantic-color-background-fill-ghost-information-active: oklch(65.56% 0.0959 231.49 / 0.14);
     /* Use when an informational ghost filled interactive element is hovered. */
-    --semantic-color-background-fill-ghost-information-hover: var(--primitive-color-cerulian-blue-860);
+    --semantic-color-background-fill-ghost-information-hover: oklch(65.56% 0.0959 231.49 / 0.08);
     /* Use when a negative bounded element intentionally has no visible fill and should reveal its parent background. */
     --semantic-color-background-fill-ghost-negative: var(--primitive-color-transparent);
     /* Use while a negative ghost filled interactive element is actively pressed. */
-    --semantic-color-background-fill-ghost-negative-active: var(--primitive-color-coral-red-820);
+    --semantic-color-background-fill-ghost-negative-active: oklch(65.56% 0.1795 25 / 0.14);
     /* Use when a negative ghost filled interactive element is hovered. */
-    --semantic-color-background-fill-ghost-negative-hover: var(--primitive-color-coral-red-860);
+    --semantic-color-background-fill-ghost-negative-hover: oklch(65.56% 0.1795 25 / 0.08);
     /* Use when a neutral bounded element intentionally has no visible fill and should reveal its parent background. */
     --semantic-color-background-fill-ghost-neutral: var(--primitive-color-transparent);
     /* Use while a neutral ghost filled interactive element is actively pressed. */
-    --semantic-color-background-fill-ghost-neutral-active: var(--primitive-color-graphite-820);
+    --semantic-color-background-fill-ghost-neutral-active: oklch(97.31% 0 0 / 0.14);
     /* Use when a neutral ghost filled interactive element is hovered. */
-    --semantic-color-background-fill-ghost-neutral-hover: var(--primitive-color-graphite-860);
+    --semantic-color-background-fill-ghost-neutral-hover: oklch(97.31% 0 0 / 0.08);
     /* Use when a positive bounded element intentionally has no visible fill and should reveal its parent background. */
     --semantic-color-background-fill-ghost-positive: var(--primitive-color-transparent);
     /* Use while a positive ghost filled interactive element is actively pressed. */
-    --semantic-color-background-fill-ghost-positive-active: var(--primitive-color-turquoise-green-820);
+    --semantic-color-background-fill-ghost-positive-active: oklch(65.56% 0.1101 158.68 / 0.14);
     /* Use when a positive ghost filled interactive element is hovered. */
-    --semantic-color-background-fill-ghost-positive-hover: var(--primitive-color-turquoise-green-860);
+    --semantic-color-background-fill-ghost-positive-hover: oklch(65.56% 0.1101 158.68 / 0.08);
     /* Use for default high-prominence filled elements such as primary buttons, strong badges, or prominent actions. */
-    --semantic-color-background-fill-primary: var(--primitive-color-cerulian-blue-400);
+    --semantic-color-background-fill-primary: var(--primitive-color-cerulian-blue-600);
     /* Use while a default high-prominence filled interactive element is actively pressed. */
-    --semantic-color-background-fill-primary-active: var(--primitive-color-cerulian-blue-320);
+    --semantic-color-background-fill-primary-active: var(--primitive-color-cerulian-blue-520);
     /* Use when a default high-prominence filled interactive element is hovered. */
-    --semantic-color-background-fill-primary-hover: var(--primitive-color-cerulian-blue-360);
+    --semantic-color-background-fill-primary-hover: var(--primitive-color-cerulian-blue-560);
     /* Use for high-prominence filled elements that communicate neutral information or guidance. */
-    --semantic-color-background-fill-primary-information: var(--primitive-color-cerulian-blue-400);
+    --semantic-color-background-fill-primary-information: var(--primitive-color-cerulian-blue-600);
     /* Use while an informational high-prominence filled interactive element is actively pressed. */
-    --semantic-color-background-fill-primary-information-active: var(--primitive-color-cerulian-blue-320);
+    --semantic-color-background-fill-primary-information-active: var(--primitive-color-cerulian-blue-520);
     /* Use when an informational high-prominence filled interactive element is hovered. */
-    --semantic-color-background-fill-primary-information-hover: var(--primitive-color-cerulian-blue-360);
+    --semantic-color-background-fill-primary-information-hover: var(--primitive-color-cerulian-blue-560);
     /* Use for high-prominence filled elements that trigger or communicate a negative action or outcome. */
-    --semantic-color-background-fill-primary-negative: var(--primitive-color-coral-red-400);
+    --semantic-color-background-fill-primary-negative: var(--primitive-color-coral-red-600);
     /* Use while a negative high-prominence filled interactive element is actively pressed. */
-    --semantic-color-background-fill-primary-negative-active: var(--primitive-color-coral-red-320);
+    --semantic-color-background-fill-primary-negative-active: var(--primitive-color-coral-red-520);
     /* Use when a negative high-prominence filled interactive element is hovered. */
-    --semantic-color-background-fill-primary-negative-hover: var(--primitive-color-coral-red-360);
+    --semantic-color-background-fill-primary-negative-hover: var(--primitive-color-coral-red-560);
     /* Use for high-prominence filled elements that require a neutral treatment. */
-    --semantic-color-background-fill-primary-neutral: var(--primitive-color-graphite-400);
+    --semantic-color-background-fill-primary-neutral: var(--primitive-color-graphite-600);
     /* Use while a neutral high-prominence filled interactive element is actively pressed. */
-    --semantic-color-background-fill-primary-neutral-active: var(--primitive-color-graphite-320);
+    --semantic-color-background-fill-primary-neutral-active: var(--primitive-color-graphite-520);
     /* Use when a neutral high-prominence filled interactive element is hovered. */
-    --semantic-color-background-fill-primary-neutral-hover: var(--primitive-color-graphite-360);
+    --semantic-color-background-fill-primary-neutral-hover: var(--primitive-color-graphite-560);
     /* Use for high-prominence filled elements that trigger or communicate a positive action or outcome. */
-    --semantic-color-background-fill-primary-positive: var(--primitive-color-turquoise-green-400);
+    --semantic-color-background-fill-primary-positive: var(--primitive-color-turquoise-green-600);
     /* Use while a positive high-prominence filled interactive element is actively pressed. */
-    --semantic-color-background-fill-primary-positive-active: var(--primitive-color-turquoise-green-320);
+    --semantic-color-background-fill-primary-positive-active: var(--primitive-color-turquoise-green-520);
     /* Use when a positive high-prominence filled interactive element is hovered. */
-    --semantic-color-background-fill-primary-positive-hover: var(--primitive-color-turquoise-green-360);
+    --semantic-color-background-fill-primary-positive-hover: var(--primitive-color-turquoise-green-560);
     /* Use for lower-prominence filled elements such as secondary buttons, neutral chips, or subtle selected states. */
     --semantic-color-background-fill-secondary: var(--primitive-color-graphite-800);
     /* Use while a neutral lower-prominence filled interactive element is actively pressed. */
@@ -1139,13 +1203,15 @@
     /* Use when a neutral lower-prominence filled interactive element is hovered. */
     --semantic-color-background-slider-track-hover: var(--semantic-color-background-fill-secondary-hover);
     /* Use for standard structural containers such as cards, panels, and content sections. */
-    --semantic-color-background-surface: var(--primitive-color-graphite-800);
+    --semantic-color-background-surface: var(--primitive-color-black);
     /* Use for the switch track when it is off. */
     --semantic-color-background-switch: var(--primitive-color-graphite-400);
     /* Use for the movable knob inside a switch track. */
     --semantic-color-background-switch-knob: var(--primitive-color-black);
     /* Use for selected controls and progress indicators that require a distinct accent fill. */
     --semantic-color-background-switch-selected: var(--semantic-color-background-fill-selected);
+    /* Use for the edge of an element that stands on its own, such as a filled control, a field or a popup: translucent, so it is a step off whatever it is drawn on, in either direction. Draw it inside the element. Do not use for dividers, or as the only cue identifying a control where its contrast is not checked. */
+    --semantic-color-border-edge: oklch(97.31% 0 0 / 0.1);
     /* Use for boundaries around elements that communicate neutral information or guidance. */
     --semantic-color-border-information: var(--primitive-color-cerulian-blue-400);
     /* Use for boundaries around elements that communicate an error, unfavorable outcome, or negative consequence. */
@@ -1158,6 +1224,10 @@
     --semantic-color-border-secondary: var(--primitive-color-graphite-700);
     /* Use for boundaries around elements that warn about a potential issue requiring attention. */
     --semantic-color-border-warning: var(--primitive-color-cream-yellow-400);
+    /* Use for the halo around an interactive element with keyboard focus. */
+    --semantic-color-focus-halo: oklch(65.56% 0.0959 231.49 / 0.5);
+    /* Use for the halo around an element with keyboard focus in a negative or error state. */
+    --semantic-color-focus-halo-negative: oklch(65.56% 0.1795 25 / 0.5);
     /* Use for the default visible keyboard-focus indicator around an interactive element. */
     --semantic-color-focus-ring: var(--primitive-color-cerulian-blue-400);
     /* Use for the visible keyboard-focus indicator around an element in a negative or error state. */
@@ -1237,7 +1307,7 @@
     /* Use for text that communicates an error, unfavorable outcome, or negative consequence. */
     --semantic-color-text-negative: var(--primitive-color-coral-red-300);
     /* Use for text placed on primary fills such as prominent filled buttons, chips, or badges. */
-    --semantic-color-text-on-primary-fill: var(--primitive-color-black);
+    --semantic-color-text-on-primary-fill: var(--primitive-color-white);
     /* Use for text placed on secondary fills that have lower visual prominence than primary fills. */
     --semantic-color-text-on-secondary-fill: var(--primitive-color-graphite-200);
     /* Use for text placed on secondary fills that communicate neutral information or guidance. */
@@ -1256,6 +1326,10 @@
     --semantic-color-text-secondary: var(--primitive-color-graphite-300);
     /* Use for text that warns about a potential issue requiring attention. */
     --semantic-color-text-warning: var(--primitive-color-cream-yellow-300);
+    /* Use to separate floating panels such as dropdowns from the surface beneath them. */
+    --semantic-shadow-popup: 2px 4px 16px 0px rgb(0% 0% 0% / 0.5);
+    /* Use under sticky elements, such as a pinned toolbar or table of contents, while content scrolls beneath them. Fade it in as content starts to pass underneath. */
+    --semantic-shadow-sticky: 0px 4px 8px 0px rgb(0% 0% 0% / 0.15);
   }
 }
 
@@ -1296,63 +1370,63 @@
   /* Use when a default bounded element intentionally has no visible fill and should reveal its parent background. */
   --semantic-color-background-fill-ghost: var(--primitive-color-transparent);
   /* Use while a default ghost filled interactive element is actively pressed. */
-  --semantic-color-background-fill-ghost-active: var(--primitive-color-cerulian-blue-820);
+  --semantic-color-background-fill-ghost-active: oklch(65.56% 0.0959 231.49 / 0.14);
   /* Use when a default ghost filled interactive element is hovered. */
-  --semantic-color-background-fill-ghost-hover: var(--primitive-color-cerulian-blue-860);
+  --semantic-color-background-fill-ghost-hover: oklch(65.56% 0.0959 231.49 / 0.08);
   /* Use when an informational bounded element intentionally has no visible fill and should reveal its parent background. */
   --semantic-color-background-fill-ghost-information: var(--primitive-color-transparent);
   /* Use while an informational ghost filled interactive element is actively pressed. */
-  --semantic-color-background-fill-ghost-information-active: var(--primitive-color-cerulian-blue-820);
+  --semantic-color-background-fill-ghost-information-active: oklch(65.56% 0.0959 231.49 / 0.14);
   /* Use when an informational ghost filled interactive element is hovered. */
-  --semantic-color-background-fill-ghost-information-hover: var(--primitive-color-cerulian-blue-860);
+  --semantic-color-background-fill-ghost-information-hover: oklch(65.56% 0.0959 231.49 / 0.08);
   /* Use when a negative bounded element intentionally has no visible fill and should reveal its parent background. */
   --semantic-color-background-fill-ghost-negative: var(--primitive-color-transparent);
   /* Use while a negative ghost filled interactive element is actively pressed. */
-  --semantic-color-background-fill-ghost-negative-active: var(--primitive-color-coral-red-820);
+  --semantic-color-background-fill-ghost-negative-active: oklch(65.56% 0.1795 25 / 0.14);
   /* Use when a negative ghost filled interactive element is hovered. */
-  --semantic-color-background-fill-ghost-negative-hover: var(--primitive-color-coral-red-860);
+  --semantic-color-background-fill-ghost-negative-hover: oklch(65.56% 0.1795 25 / 0.08);
   /* Use when a neutral bounded element intentionally has no visible fill and should reveal its parent background. */
   --semantic-color-background-fill-ghost-neutral: var(--primitive-color-transparent);
   /* Use while a neutral ghost filled interactive element is actively pressed. */
-  --semantic-color-background-fill-ghost-neutral-active: var(--primitive-color-graphite-820);
+  --semantic-color-background-fill-ghost-neutral-active: oklch(97.31% 0 0 / 0.14);
   /* Use when a neutral ghost filled interactive element is hovered. */
-  --semantic-color-background-fill-ghost-neutral-hover: var(--primitive-color-graphite-860);
+  --semantic-color-background-fill-ghost-neutral-hover: oklch(97.31% 0 0 / 0.08);
   /* Use when a positive bounded element intentionally has no visible fill and should reveal its parent background. */
   --semantic-color-background-fill-ghost-positive: var(--primitive-color-transparent);
   /* Use while a positive ghost filled interactive element is actively pressed. */
-  --semantic-color-background-fill-ghost-positive-active: var(--primitive-color-turquoise-green-820);
+  --semantic-color-background-fill-ghost-positive-active: oklch(65.56% 0.1101 158.68 / 0.14);
   /* Use when a positive ghost filled interactive element is hovered. */
-  --semantic-color-background-fill-ghost-positive-hover: var(--primitive-color-turquoise-green-860);
+  --semantic-color-background-fill-ghost-positive-hover: oklch(65.56% 0.1101 158.68 / 0.08);
   /* Use for default high-prominence filled elements such as primary buttons, strong badges, or prominent actions. */
-  --semantic-color-background-fill-primary: var(--primitive-color-cerulian-blue-400);
+  --semantic-color-background-fill-primary: var(--primitive-color-cerulian-blue-600);
   /* Use while a default high-prominence filled interactive element is actively pressed. */
-  --semantic-color-background-fill-primary-active: var(--primitive-color-cerulian-blue-320);
+  --semantic-color-background-fill-primary-active: var(--primitive-color-cerulian-blue-520);
   /* Use when a default high-prominence filled interactive element is hovered. */
-  --semantic-color-background-fill-primary-hover: var(--primitive-color-cerulian-blue-360);
+  --semantic-color-background-fill-primary-hover: var(--primitive-color-cerulian-blue-560);
   /* Use for high-prominence filled elements that communicate neutral information or guidance. */
-  --semantic-color-background-fill-primary-information: var(--primitive-color-cerulian-blue-400);
+  --semantic-color-background-fill-primary-information: var(--primitive-color-cerulian-blue-600);
   /* Use while an informational high-prominence filled interactive element is actively pressed. */
-  --semantic-color-background-fill-primary-information-active: var(--primitive-color-cerulian-blue-320);
+  --semantic-color-background-fill-primary-information-active: var(--primitive-color-cerulian-blue-520);
   /* Use when an informational high-prominence filled interactive element is hovered. */
-  --semantic-color-background-fill-primary-information-hover: var(--primitive-color-cerulian-blue-360);
+  --semantic-color-background-fill-primary-information-hover: var(--primitive-color-cerulian-blue-560);
   /* Use for high-prominence filled elements that trigger or communicate a negative action or outcome. */
-  --semantic-color-background-fill-primary-negative: var(--primitive-color-coral-red-400);
+  --semantic-color-background-fill-primary-negative: var(--primitive-color-coral-red-600);
   /* Use while a negative high-prominence filled interactive element is actively pressed. */
-  --semantic-color-background-fill-primary-negative-active: var(--primitive-color-coral-red-320);
+  --semantic-color-background-fill-primary-negative-active: var(--primitive-color-coral-red-520);
   /* Use when a negative high-prominence filled interactive element is hovered. */
-  --semantic-color-background-fill-primary-negative-hover: var(--primitive-color-coral-red-360);
+  --semantic-color-background-fill-primary-negative-hover: var(--primitive-color-coral-red-560);
   /* Use for high-prominence filled elements that require a neutral treatment. */
-  --semantic-color-background-fill-primary-neutral: var(--primitive-color-graphite-400);
+  --semantic-color-background-fill-primary-neutral: var(--primitive-color-graphite-600);
   /* Use while a neutral high-prominence filled interactive element is actively pressed. */
-  --semantic-color-background-fill-primary-neutral-active: var(--primitive-color-graphite-320);
+  --semantic-color-background-fill-primary-neutral-active: var(--primitive-color-graphite-520);
   /* Use when a neutral high-prominence filled interactive element is hovered. */
-  --semantic-color-background-fill-primary-neutral-hover: var(--primitive-color-graphite-360);
+  --semantic-color-background-fill-primary-neutral-hover: var(--primitive-color-graphite-560);
   /* Use for high-prominence filled elements that trigger or communicate a positive action or outcome. */
-  --semantic-color-background-fill-primary-positive: var(--primitive-color-turquoise-green-400);
+  --semantic-color-background-fill-primary-positive: var(--primitive-color-turquoise-green-600);
   /* Use while a positive high-prominence filled interactive element is actively pressed. */
-  --semantic-color-background-fill-primary-positive-active: var(--primitive-color-turquoise-green-320);
+  --semantic-color-background-fill-primary-positive-active: var(--primitive-color-turquoise-green-520);
   /* Use when a positive high-prominence filled interactive element is hovered. */
-  --semantic-color-background-fill-primary-positive-hover: var(--primitive-color-turquoise-green-360);
+  --semantic-color-background-fill-primary-positive-hover: var(--primitive-color-turquoise-green-560);
   /* Use for lower-prominence filled elements such as secondary buttons, neutral chips, or subtle selected states. */
   --semantic-color-background-fill-secondary: var(--primitive-color-graphite-800);
   /* Use while a neutral lower-prominence filled interactive element is actively pressed. */
@@ -1418,13 +1492,15 @@
   /* Use when a neutral lower-prominence filled interactive element is hovered. */
   --semantic-color-background-slider-track-hover: var(--semantic-color-background-fill-secondary-hover);
   /* Use for standard structural containers such as cards, panels, and content sections. */
-  --semantic-color-background-surface: var(--primitive-color-graphite-800);
+  --semantic-color-background-surface: var(--primitive-color-black);
   /* Use for the switch track when it is off. */
   --semantic-color-background-switch: var(--primitive-color-graphite-400);
   /* Use for the movable knob inside a switch track. */
   --semantic-color-background-switch-knob: var(--primitive-color-black);
   /* Use for selected controls and progress indicators that require a distinct accent fill. */
   --semantic-color-background-switch-selected: var(--semantic-color-background-fill-selected);
+  /* Use for the edge of an element that stands on its own, such as a filled control, a field or a popup: translucent, so it is a step off whatever it is drawn on, in either direction. Draw it inside the element. Do not use for dividers, or as the only cue identifying a control where its contrast is not checked. */
+  --semantic-color-border-edge: oklch(97.31% 0 0 / 0.1);
   /* Use for boundaries around elements that communicate neutral information or guidance. */
   --semantic-color-border-information: var(--primitive-color-cerulian-blue-400);
   /* Use for boundaries around elements that communicate an error, unfavorable outcome, or negative consequence. */
@@ -1437,6 +1513,10 @@
   --semantic-color-border-secondary: var(--primitive-color-graphite-700);
   /* Use for boundaries around elements that warn about a potential issue requiring attention. */
   --semantic-color-border-warning: var(--primitive-color-cream-yellow-400);
+  /* Use for the halo around an interactive element with keyboard focus. */
+  --semantic-color-focus-halo: oklch(65.56% 0.0959 231.49 / 0.5);
+  /* Use for the halo around an element with keyboard focus in a negative or error state. */
+  --semantic-color-focus-halo-negative: oklch(65.56% 0.1795 25 / 0.5);
   /* Use for the default visible keyboard-focus indicator around an interactive element. */
   --semantic-color-focus-ring: var(--primitive-color-cerulian-blue-400);
   /* Use for the visible keyboard-focus indicator around an element in a negative or error state. */
@@ -1516,7 +1596,7 @@
   /* Use for text that communicates an error, unfavorable outcome, or negative consequence. */
   --semantic-color-text-negative: var(--primitive-color-coral-red-300);
   /* Use for text placed on primary fills such as prominent filled buttons, chips, or badges. */
-  --semantic-color-text-on-primary-fill: var(--primitive-color-black);
+  --semantic-color-text-on-primary-fill: var(--primitive-color-white);
   /* Use for text placed on secondary fills that have lower visual prominence than primary fills. */
   --semantic-color-text-on-secondary-fill: var(--primitive-color-graphite-200);
   /* Use for text placed on secondary fills that communicate neutral information or guidance. */
@@ -1535,6 +1615,10 @@
   --semantic-color-text-secondary: var(--primitive-color-graphite-300);
   /* Use for text that warns about a potential issue requiring attention. */
   --semantic-color-text-warning: var(--primitive-color-cream-yellow-300);
+  /* Use to separate floating panels such as dropdowns from the surface beneath them. */
+  --semantic-shadow-popup: 2px 4px 16px 0px rgb(0% 0% 0% / 0.5);
+  /* Use under sticky elements, such as a pinned toolbar or table of contents, while content scrolls beneath them. Fade it in as content starts to pass underneath. */
+  --semantic-shadow-sticky: 0px 4px 8px 0px rgb(0% 0% 0% / 0.15);
 }
 
 [data-text-context="ui"] {
@@ -1617,6 +1701,12 @@
     --semantic-transition-movement-indicator-duration: var(--primitive-duration-0);
     /* Instant when the reader prefers reduced motion. Use when a selection indicator answering a click moves to a new position or size, such as a tab indicator or a switch thumb. */
     --semantic-transition-movement-indicator-timing-function: var(--primitive-cubic-bezier-ease-out-cubic);
+    /* Instant when the reader prefers reduced motion. Use for moving between places in an interface, such as a page sliding in, a view swiped aside and snapping back, or a tab indicator following the view in use, and for panes growing or shrinking as one comes or goes. */
+    --semantic-transition-movement-navigation: var(--semantic-transition-movement-navigation-duration) var(--semantic-transition-movement-navigation-delay) var(--semantic-transition-movement-navigation-timing-function);
+    /* Instant when the reader prefers reduced motion. Use for moving between places in an interface, such as a page sliding in, a view swiped aside and snapping back, or a tab indicator following the view in use, and for panes growing or shrinking as one comes or goes. */
+    --semantic-transition-movement-navigation-delay: var(--primitive-duration-0);
+    /* Instant when the reader prefers reduced motion. Use for moving between places in an interface, such as a page sliding in, a view swiped aside and snapping back, or a tab indicator following the view in use, and for panes growing or shrinking as one comes or goes. */
+    --semantic-transition-movement-navigation-duration: var(--primitive-duration-0);
     /* Instant when the reader prefers reduced motion. Component token for the navigation menu popup moving and resizing between triggers, and for its entry scale. */
     --semantic-transition-movement-navigation-menu: var(--semantic-transition-movement-navigation-menu-duration) var(--semantic-transition-movement-navigation-menu-delay) var(--semantic-transition-movement-navigation-menu-timing-function);
     /* Instant when the reader prefers reduced motion. Component token for the navigation menu popup moving and resizing between triggers, and for its entry scale. */
@@ -1625,6 +1715,8 @@
     --semantic-transition-movement-navigation-menu-duration: var(--primitive-duration-0);
     /* Instant when the reader prefers reduced motion. Component token for the navigation menu popup moving and resizing between triggers, and for its entry scale. */
     --semantic-transition-movement-navigation-menu-timing-function: var(--primitive-cubic-bezier-ease-out-quint);
+    /* Instant when the reader prefers reduced motion. Use for moving between places in an interface, such as a page sliding in, a view swiped aside and snapping back, or a tab indicator following the view in use, and for panes growing or shrinking as one comes or goes. */
+    --semantic-transition-movement-navigation-timing-function: var(--primitive-cubic-bezier-ease-out-quart);
     /* Instant when the reader prefers reduced motion. Use for the scale or slide of popups as they open and close, such as dropdowns, menus, popovers, tooltips, and modals. Fade their opacity with `transition.fade`. */
     --semantic-transition-movement-popup: var(--semantic-transition-movement-popup-duration) var(--semantic-transition-movement-popup-delay) var(--semantic-transition-movement-popup-timing-function);
     /* Instant when the reader prefers reduced motion. Use for the scale or slide of popups as they open and close, such as dropdowns, menus, popovers, tooltips, and modals. Fade their opacity with `transition.fade`. */
@@ -1633,6 +1725,30 @@
     --semantic-transition-movement-popup-duration: var(--primitive-duration-0);
     /* Instant when the reader prefers reduced motion. Use for the scale or slide of popups as they open and close, such as dropdowns, menus, popovers, tooltips, and modals. Fade their opacity with `transition.fade`. */
     --semantic-transition-movement-popup-timing-function: var(--primitive-cubic-bezier-ease-out-cubic);
+    /* Instant when the reader prefers reduced motion. Use for a control growing as it is pressed (`dimension.travel.press`), such as a button or a field under a finger. Settle it back with `movement.release`. */
+    --semantic-transition-movement-press: var(--semantic-transition-movement-press-duration) var(--semantic-transition-movement-press-delay) var(--semantic-transition-movement-press-timing-function);
+    /* Instant when the reader prefers reduced motion. Use for a control growing as it is pressed (`dimension.travel.press`), such as a button or a field under a finger. Settle it back with `movement.release`. */
+    --semantic-transition-movement-press-delay: var(--primitive-duration-0);
+    /* Instant when the reader prefers reduced motion. Use for a control growing as it is pressed (`dimension.travel.press`), such as a button or a field under a finger. Settle it back with `movement.release`. */
+    --semantic-transition-movement-press-duration: var(--primitive-duration-0);
+    /* Instant when the reader prefers reduced motion. Use for a control growing as it is pressed (`dimension.travel.press`), such as a button or a field under a finger. Settle it back with `movement.release`. */
+    --semantic-transition-movement-press-timing-function: var(--primitive-cubic-bezier-ease-out-cubic);
+    /* Instant when the reader prefers reduced motion. Use for a pressed control settling back to its size when it is let go, without overshooting. Grow it with `movement.press`. */
+    --semantic-transition-movement-release: var(--semantic-transition-movement-release-duration) var(--semantic-transition-movement-release-delay) var(--semantic-transition-movement-release-timing-function);
+    /* Instant when the reader prefers reduced motion. Use for a pressed control settling back to its size when it is let go, without overshooting. Grow it with `movement.press`. */
+    --semantic-transition-movement-release-delay: var(--primitive-duration-0);
+    /* Instant when the reader prefers reduced motion. Use for a pressed control settling back to its size when it is let go, without overshooting. Grow it with `movement.press`. */
+    --semantic-transition-movement-release-duration: var(--primitive-duration-0);
+    /* Instant when the reader prefers reduced motion. Use for a pressed control settling back to its size when it is let go, without overshooting. Grow it with `movement.press`. */
+    --semantic-transition-movement-release-timing-function: var(--primitive-cubic-bezier-ease-out-cubic);
+    /* Instant when the reader prefers reduced motion. Use for content moving inside its scroll area on its own, such as a list following its end while text streams in, an item added at the end gliding into view, or content that arrived out of view sliding in. A component following a moving target can run it as a critically damped spring that is most of the way there (about 92%) after the duration. */
+    --semantic-transition-movement-scroll: var(--semantic-transition-movement-scroll-duration) var(--semantic-transition-movement-scroll-delay) var(--semantic-transition-movement-scroll-timing-function);
+    /* Instant when the reader prefers reduced motion. Use for content moving inside its scroll area on its own, such as a list following its end while text streams in, an item added at the end gliding into view, or content that arrived out of view sliding in. A component following a moving target can run it as a critically damped spring that is most of the way there (about 92%) after the duration. */
+    --semantic-transition-movement-scroll-delay: var(--primitive-duration-0);
+    /* Instant when the reader prefers reduced motion. Use for content moving inside its scroll area on its own, such as a list following its end while text streams in, an item added at the end gliding into view, or content that arrived out of view sliding in. A component following a moving target can run it as a critically damped spring that is most of the way there (about 92%) after the duration. */
+    --semantic-transition-movement-scroll-duration: var(--primitive-duration-0);
+    /* Instant when the reader prefers reduced motion. Use for content moving inside its scroll area on its own, such as a list following its end while text streams in, an item added at the end gliding into view, or content that arrived out of view sliding in. A component following a moving target can run it as a critically damped spring that is most of the way there (about 92%) after the duration. */
+    --semantic-transition-movement-scroll-timing-function: var(--primitive-cubic-bezier-ease-out-cubic);
     /* Instant when the reader prefers reduced motion. Component token for the table of contents indicator following the reading position. Overshoots slightly before it settles. */
     --semantic-transition-movement-table-of-contents-indicator: var(--semantic-transition-movement-table-of-contents-indicator-duration) var(--semantic-transition-movement-table-of-contents-indicator-delay) var(--semantic-transition-movement-table-of-contents-indicator-timing-function);
     /* Instant when the reader prefers reduced motion. Component token for the table of contents indicator following the reading position. Overshoots slightly before it settles. */

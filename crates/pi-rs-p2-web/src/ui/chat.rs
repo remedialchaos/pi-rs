@@ -3,6 +3,7 @@
 use crate::activity::model::default_tool_activities;
 use crate::browser_plugins::ChatActivity;
 use crate::markdown::{highlight_code, render_html};
+use crate::state::artifact_kinds::InlineArtifactBlock;
 use crate::state::virtual_list::{DEFAULT_ROW_HEIGHT_PX, MIN_OVERSCAN_PX, RowLayout};
 use crate::ui::activity_ui::ActivityRow;
 use leptos::prelude::*;
@@ -17,6 +18,8 @@ pub struct ChatMessage {
     pub streaming: bool,
     /// Tool/activity cards associated with this turn.
     pub activities: Vec<ChatActivity>,
+    /// Inline HTML/SVG/Markdown artifacts rendered inside this turn.
+    pub inline_artifacts: Vec<InlineArtifactBlock>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,6 +55,7 @@ pub fn append_stream_token(messages: &mut Vec<ChatMessage>, id: &str, token: &st
         text: token.to_owned(),
         streaming: true,
         activities: Vec::new(),
+        inline_artifacts: Vec::new(),
     });
     true
 }
@@ -76,9 +80,23 @@ pub fn Code(code: String, #[prop(optional)] language: Option<String>) -> impl In
     }
 }
 
+/// Formats an inline SVG or HTML snippet into a self-contained sandboxed `srcdoc` document.
+pub fn inline_artifact_srcdoc(kind: &str, content: &str) -> String {
+    if kind == "svg" {
+        format!(
+            "<!doctype html><html><head><meta charset=\"utf-8\"><style>html,body{{margin:0;padding:8px;display:flex;justify-content:center;align-items:center;background:transparent;}}svg{{max-width:100%;height:auto;}}</style></head><body>{content}</body></html>"
+        )
+    } else {
+        content.to_owned()
+    }
+}
+
 /// One transcript row. Assistant text is rendered as Elanor Markdown; user text is escaped.
 #[component]
-pub fn MessageRow(message: ChatMessage) -> impl IntoView {
+pub fn MessageRow(
+    message: ChatMessage,
+    #[prop(optional)] session_id: Option<String>,
+) -> impl IntoView {
     let is_assistant = message.role == MessageRole::Assistant;
     let is_tool = message.role == MessageRole::Tool;
     let role = message.role.as_str();
@@ -89,6 +107,7 @@ pub fn MessageRow(message: ChatMessage) -> impl IntoView {
     };
     let text = message.text.clone();
     let activities = message.activities.clone();
+    let inline_artifacts = message.inline_artifacts.clone();
     let tools = default_tool_activities();
     view! {
         <div class="chat-row" data-role=role data-streaming=message.streaming.to_string() data-entry-id=message.id.clone()>
@@ -106,6 +125,61 @@ pub fn MessageRow(message: ChatMessage) -> impl IntoView {
                     <div class="chat-activities" data-testid="chat-activities">
                         {activities.into_iter().map(|act| {
                             view! { <ActivityRow step=act.step described=act.described tools=tools.clone() /> }
+                        }).collect_view()}
+                    </div>
+                }
+            })}
+            {(!inline_artifacts.is_empty()).then(|| {
+                let sid = session_id.clone();
+                view! {
+                    <div class="chat-inline-artifacts" data-testid="chat-inline-artifacts">
+                        {inline_artifacts.into_iter().map(|art| {
+                            let kind = art.kind.clone();
+                            let title = art.title.clone();
+                            let aid = art.id.clone();
+                            let ver = art.version;
+                            let content = art.content.clone();
+                            let frame_src = sid.as_deref().filter(|s| !s.is_empty()).map(|s| {
+                                format!("/artifact-frame?session={s}&id={aid}&version={ver}")
+                            });
+                            view! {
+                                <div class="artifact-inline-card" data-testid="chat-inline-artifact" data-artifact-id=aid.clone() data-artifact-kind=kind.clone()>
+                                    <div class="artifact-inline-head small muted">{format!("{title} ({kind} v{ver})")}</div>
+                                    {if kind == "md" {
+                                        let md_html = render_html(content.as_deref().unwrap_or(""));
+                                        view! {
+                                            <div class="elanor-markdown artifact-md inline" inner_html=md_html></div>
+                                        }.into_any()
+                                    } else if let Some(raw) = content {
+                                        let doc = inline_artifact_srcdoc(&kind, &raw);
+                                        view! {
+                                            <iframe
+                                                class="views-frame artifact-frame inline"
+                                                data-testid="chat-inline-artifact-frame"
+                                                title=title.clone()
+                                                sandbox="allow-scripts allow-modals allow-pointer-lock"
+                                                referrerpolicy="no-referrer"
+                                                srcdoc=doc
+                                            ></iframe>
+                                        }.into_any()
+                                    } else if let Some(src) = frame_src {
+                                        view! {
+                                            <iframe
+                                                class="views-frame artifact-frame inline"
+                                                data-testid="chat-inline-artifact-frame"
+                                                title=title.clone()
+                                                sandbox="allow-scripts allow-modals allow-pointer-lock"
+                                                referrerpolicy="no-referrer"
+                                                src=src
+                                            ></iframe>
+                                        }.into_any()
+                                    } else {
+                                        view! {
+                                            <p class="small muted">{format!("Artifact: {title}")}</p>
+                                        }.into_any()
+                                    }}
+                                </div>
+                            }
                         }).collect_view()}
                     </div>
                 }
@@ -218,7 +292,10 @@ const VIRTUALIZE_THRESHOLD: usize = 80;
 /// The transcript: a scroll container of reactive message rows. Streaming token appends
 /// mutate only the last row through the signal, so a long transcript is never re-diffed.
 #[component]
-pub fn Chat(messages: RwSignal<Vec<ChatMessage>>) -> impl IntoView {
+pub fn Chat(
+    messages: RwSignal<Vec<ChatMessage>>,
+    #[prop(optional)] session_id: Option<Signal<Option<String>>>,
+) -> impl IntoView {
     let scroll_top = RwSignal::new(0.0f64);
     let viewport_h = RwSignal::new(720.0f64);
 
@@ -267,8 +344,17 @@ pub fn Chat(messages: RwSignal<Vec<ChatMessage>>) -> impl IntoView {
                 <div class="virtual-spacer-top" style=move || format!("height: {}px", windowed.get().0)></div>
                 <For
                     each=move || windowed.get().2
-                    key=|message| (message.id.clone(), message.text.clone(), message.streaming, message.activities.len())
-                    children={move |message: ChatMessage| view! { <MessageRow message=message /> }}
+                    key=|message| (
+                        message.id.clone(),
+                        message.text.clone(),
+                        message.streaming,
+                        message.activities.len(),
+                        message.inline_artifacts.len(),
+                    )
+                    children={move |message: ChatMessage| {
+                        let sid = session_id.and_then(|s| s.get_untracked());
+                        view! { <MessageRow message=message session_id=sid.unwrap_or_default() /> }
+                    }}
                 />
                 <div class="virtual-spacer-bottom" style=move || format!("height: {}px", windowed.get().1)></div>
             </div>
@@ -287,6 +373,7 @@ mod tests {
             text: text.into(),
             streaming,
             activities: Vec::new(),
+            inline_artifacts: Vec::new(),
         }
     }
 
