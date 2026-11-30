@@ -5,7 +5,10 @@ use std::{
     fs,
     path::Path,
     process::{Command, Stdio},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -21,18 +24,31 @@ use serde_json::{Value, json};
 
 type TestResult<T = ()> = Result<T, Box<dyn Error + Send + Sync>>;
 
+static NEXT_TMUX_SOCKET: AtomicU64 = AtomicU64::new(1);
+
 struct TmuxSession {
+    socket: String,
     name: String,
 }
 
 impl TmuxSession {
+    fn cmd(&self) -> Command {
+        let mut command = Command::new("tmux");
+        command.args(["-L", &self.socket, "-f", "/dev/null"]);
+        command
+    }
+
     fn spawn(name: &str, width: u16, height: u16, command: &str) -> TestResult<Self> {
-        let _ = Command::new("tmux")
-            .args(["kill-session", "-t", name])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-        let status = Command::new("tmux")
+        let seq = NEXT_TMUX_SOCKET.fetch_add(1, Ordering::Relaxed);
+        let socket = format!("pi-rs-tui-{}-{seq}", std::process::id());
+        let session = Self {
+            socket,
+            name: name.to_owned(),
+        };
+        let stderr_log = std::env::temp_dir().join(format!("{}.stderr.log", session.socket));
+        let wrapped = format!("{command} 2>'{}'", stderr_log.display());
+        let output = session
+            .cmd()
             .args([
                 "new-session",
                 "-d",
@@ -42,19 +58,19 @@ impl TmuxSession {
                 &width.to_string(),
                 "-y",
                 &height.to_string(),
-                command,
+                &wrapped,
             ])
-            .status()?;
-        if !status.success() {
-            return Err(format!("tmux new-session failed for {name}").into());
+            .output()?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(format!("tmux new-session failed for {name}: {stderr}").into());
         }
-        Ok(Self {
-            name: name.to_owned(),
-        })
+        Ok(session)
     }
 
     fn resize(&self, width: u16, height: u16) -> TestResult {
-        let status = Command::new("tmux")
+        let output = self
+            .cmd()
             .args([
                 "resize-window",
                 "-t",
@@ -64,29 +80,34 @@ impl TmuxSession {
                 "-y",
                 &height.to_string(),
             ])
-            .status()?;
-        if !status.success() {
-            return Err(format!("tmux resize-window failed for {}", self.name).into());
+            .output()?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(format!("tmux resize-window failed for {}: {stderr}", self.name).into());
         }
         Ok(())
     }
 
     fn send_literal(&self, text: &str) -> TestResult {
-        let status = Command::new("tmux")
+        let output = self
+            .cmd()
             .args(["send-keys", "-t", &self.name, "-l", text])
-            .status()?;
-        if !status.success() {
-            return Err(format!("tmux send-keys -l failed for {}", self.name).into());
+            .output()?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(format!("tmux send-keys -l failed for {}: {stderr}", self.name).into());
         }
         Ok(())
     }
 
     fn send_key(&self, key: &str) -> TestResult {
-        let status = Command::new("tmux")
+        let output = self
+            .cmd()
             .args(["send-keys", "-t", &self.name, key])
-            .status()?;
-        if !status.success() {
-            return Err(format!("tmux send-keys {key} failed for {}", self.name).into());
+            .output()?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(format!("tmux send-keys {key} failed for {}: {stderr}", self.name).into());
         }
         Ok(())
     }
@@ -101,9 +122,10 @@ impl TmuxSession {
         for byte in bytes {
             args.push(format!("{byte:02x}"));
         }
-        let status = Command::new("tmux").args(&args).status()?;
-        if !status.success() {
-            return Err(format!("tmux send-keys -H failed for {}", self.name).into());
+        let output = self.cmd().args(&args).output()?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(format!("tmux send-keys -H failed for {}: {stderr}", self.name).into());
         }
         Ok(())
     }
@@ -114,9 +136,16 @@ impl TmuxSession {
             args.push("-e");
         }
         args.push("-p");
-        let output = Command::new("tmux").args(&args).output()?;
+        let output = self.cmd().args(&args).output()?;
         if !output.status.success() {
-            return Err(format!("tmux capture-pane failed for {}", self.name).into());
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let log_path = std::env::temp_dir().join(format!("{}.stderr.log", self.socket));
+            let child_stderr = fs::read_to_string(&log_path).unwrap_or_default();
+            return Err(format!(
+                "tmux capture-pane failed for {}: {stderr}\nchild stderr:\n{child_stderr}",
+                self.name
+            )
+            .into());
         }
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     }
@@ -142,11 +171,13 @@ impl TmuxSession {
 
 impl Drop for TmuxSession {
     fn drop(&mut self) {
-        let _ = Command::new("tmux")
-            .args(["kill-session", "-t", &self.name])
+        let _ = self
+            .cmd()
+            .args(["kill-server"])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
+        let _ = fs::remove_file(std::env::temp_dir().join(format!("{}.stderr.log", self.socket)));
     }
 }
 

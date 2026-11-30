@@ -61,13 +61,14 @@ impl Member {
                 .decoder
                 .decode(&changes)
                 .map_err(|e| Error::Invalid(e.to_string()))?;
-            apply(
-                self.value
-                    .take()
-                    .ok_or_else(|| Error::Invalid("Missing session snapshot".into()))?,
-                &ops,
-            )
-            .map_err(|e| Error::Invalid(e.to_string()))?
+            let before = match self.value.take() {
+                Some(value) => value,
+                None if matches!(ops.first(), Some(pi_rs_chord::delta::Op::Replace(_))) => {
+                    JsonValue::Null
+                }
+                None => return Err(Error::Invalid("Missing session snapshot".into())),
+            };
+            apply(before, &ops).map_err(|e| Error::Invalid(e.to_string()))?
         };
         Ok(self.value.insert(value))
     }
@@ -2123,4 +2124,48 @@ fn wire_member_names(
         contract.current(),
         &allowed,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pi_rs_chord::delta::{Encoder, Op, Segment};
+
+    #[test]
+    fn member_read_accepts_initial_replace_delta_and_rejects_non_replace_without_snapshot() {
+        let mut member = Member::default();
+        let mut encoder = Encoder::default();
+
+        // Non-replace delta before any snapshot must still fail.
+        let set_wire = encoder
+            .encode(&[Op::Set(
+                vec![Segment::Key("k".into())],
+                JsonValue::from_serde(json!(1)),
+            )])
+            .expect("encode set");
+        let set_json = JsonValue::Array(set_wire).to_serde().expect("set serde");
+        let set_part = Part::Text(pi_rs_chord::json::stringify(&set_json).expect("stringify set"));
+        let err = member
+            .read(&set_part, false)
+            .expect_err("non-replace delta without snapshot must fail");
+        assert!(err.to_string().contains("Missing session snapshot"));
+
+        // Replace delta when member hydrated after Bound (no initial snapshot) must succeed.
+        let mut member = Member::default();
+        let mut encoder = Encoder::default();
+        let replace_wire = encoder
+            .encode(&[Op::Replace(JsonValue::from_serde(json!({ "ready": true })))])
+            .expect("encode replace");
+        let replace_json = JsonValue::Array(replace_wire)
+            .to_serde()
+            .expect("replace serde");
+        let replace_part =
+            Part::Text(pi_rs_chord::json::stringify(&replace_json).expect("stringify replace"));
+        let value = member
+            .read(&replace_part, false)
+            .expect("initial Replace delta must hydrate member")
+            .to_serde()
+            .expect("to_serde");
+        assert_eq!(value, json!({ "ready": true }));
+    }
 }
