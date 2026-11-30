@@ -441,9 +441,10 @@ async fn proxy_tunnel(proxy: &Url, target: &Url) -> Result<ProxyStream> {
 fn pick_delta(body: &Value, continuation: &Continuation) -> Option<Value> {
     let a = body.as_object()?;
     let b = continuation.request.as_object()?;
-    let mut current = a.iter().filter(|(k, _)| k.as_str() != "input");
-    let old = b.iter().filter(|(k, _)| k.as_str() != "input");
-    if !current.by_ref().eq(old) {
+    let ignore = |k: &str| matches!(k, "input" | "previous_response_id" | "max_output_tokens");
+    let current = a.iter().filter(|(k, _)| !ignore(k.as_str()));
+    let old = b.iter().filter(|(k, _)| !ignore(k.as_str()));
+    if !current.eq(old) {
         return None;
     }
     let source = a.get("input")?.as_array()?;
@@ -1026,5 +1027,44 @@ mod proxy_tests {
         assert_eq!(header[..2], [0x16, 0x03]);
         assert!(tunnel.is_err());
         Ok(())
+    }
+
+    #[test]
+    fn pick_delta_ignores_max_output_tokens_and_previous_response_id() {
+        let first_input = json!([{"role": "user", "content": "hi"}]);
+        let assistant_item = json!({"type": "message", "role": "assistant", "content": "hello"});
+        let next_turn = json!({"role": "user", "content": "next"});
+        let continuation = Continuation {
+            response_id: "resp_1".into(),
+            request: json!({
+                "model": "gpt-5",
+                "instructions": "be brief",
+                "max_output_tokens": 4096,
+                "previous_response_id": "resp_0",
+                "input": first_input,
+            }),
+            items: vec![assistant_item.clone()],
+        };
+        let next_body = json!({
+            "model": "gpt-5",
+            "instructions": "be brief",
+            "max_output_tokens": 1024,
+            "input": [
+                {"role": "user", "content": "hi"},
+                assistant_item,
+                next_turn.clone(),
+            ],
+        });
+        let delta = pick_delta(&next_body, &continuation);
+        assert!(delta.is_some(), "changed max_output_tokens must continue");
+        if let Some(delta) = delta {
+            assert_eq!(delta["previous_response_id"], "resp_1");
+            assert_eq!(delta["max_output_tokens"], 1024);
+            assert_eq!(delta["input"], json!([next_turn]));
+        }
+
+        let mut different_model = next_body;
+        different_model["model"] = json!("gpt-5-mini");
+        assert!(pick_delta(&different_model, &continuation).is_none());
     }
 }

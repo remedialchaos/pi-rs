@@ -117,7 +117,7 @@ impl BuiltinProviderSpec {
             "radius" => {
                 provider.chat_apis.insert(Api::PiMessages);
                 provider.classifier_apis.insert(ClassifierApi::PiDecision);
-                provider.classifier_apis.insert(ClassifierApi::PiDecision);
+                provider.image_apis.insert(ImageApi::PiImage);
                 provider.source = Some(Arc::new(RadiusSource {
                     gateway: Url::parse("https://radius.pi.dev")?,
                 }));
@@ -613,15 +613,17 @@ pub fn radius_provider(
     };
     provider.chat_apis.insert(Api::PiMessages);
     provider.classifier_apis.insert(ClassifierApi::PiDecision);
+    provider.image_apis.insert(ImageApi::PiImage);
     if gateway.as_str().trim_end_matches('/') == "https://radius.pi.dev" {
         provider.models = Catalog::embedded()?
-            .chat_models("radius")
-            .into_iter()
-            .flat_map(|m| m.values())
-            .cloned()
-            .map(|mut m| {
-                m.provider.clone_from(&id);
-                AnyModel::Chat(m)
+            .all_provider_models("radius")
+            .map(|mut model| {
+                match &mut model {
+                    AnyModel::Chat(m) => m.provider.clone_from(&id),
+                    AnyModel::Image(m) => m.provider.clone_from(&id),
+                    AnyModel::Classifier(m) => m.provider.clone_from(&id),
+                }
+                model
             })
             .collect::<Vec<_>>()
             .into();
@@ -648,8 +650,12 @@ fn radius_models(value: &Value, provider: &str) -> Option<Vec<AnyModel>> {
                 .map(AnyModel::Chat)
         })
         .collect();
-    if let Some(classifiers) = value.get("classifiers").and_then(Value::as_array) {
-        models.extend(classifiers.iter().filter_map(|raw| {
+    if let Some(decision) = value
+        .get("decision")
+        .and_then(Value::as_array)
+        .or_else(|| value.get("classifiers").and_then(Value::as_array))
+    {
+        models.extend(decision.iter().filter_map(|raw| {
             let mut payload = raw.clone();
             let payload_obj = payload.as_object_mut()?;
             payload_obj.insert("type".into(), Value::String("classifier".into()));
@@ -659,6 +665,37 @@ fn radius_models(value: &Value, provider: &str) -> Option<Vec<AnyModel>> {
             serde_json::from_value::<crate::model::ClassifierModel>(payload)
                 .ok()
                 .map(AnyModel::Classifier)
+        }));
+    }
+    if let Some(images) = value.get("images").and_then(Value::as_array) {
+        models.extend(images.iter().filter_map(|raw| {
+            let obj = raw.as_object()?;
+            let input = obj.get("input")?.as_array()?;
+            let output = obj.get("output")?.as_array()?;
+            if !output.iter().any(|v| v.as_str() == Some("image")) {
+                return None;
+            }
+            if !obj.get("cost").is_some_and(Value::is_object) {
+                return None;
+            }
+            let sanitize = |values: &[Value]| -> Vec<Value> {
+                values
+                    .iter()
+                    .filter(|v| matches!(v.as_str(), Some("text" | "image")))
+                    .cloned()
+                    .collect()
+            };
+            let mut payload = raw.clone();
+            let payload_obj = payload.as_object_mut()?;
+            payload_obj.insert("input".into(), Value::Array(sanitize(input)));
+            payload_obj.insert("output".into(), Value::Array(sanitize(output)));
+            payload_obj.insert("type".into(), Value::String("image".into()));
+            payload_obj.insert("api".into(), Value::String("pi-image".into()));
+            payload_obj.insert("provider".into(), Value::String(provider.into()));
+            payload_obj.insert("baseUrl".into(), Value::String(base.into()));
+            serde_json::from_value::<crate::model::ImageModel>(payload)
+                .ok()
+                .map(AnyModel::Image)
         }));
     }
     Some(models)
@@ -722,20 +759,22 @@ impl ModelSource for RadiusSource {
     }
 }
 
+fn openrouter_per_million(pricing: &Value, key: &str, default: f64) -> f64 {
+    pricing[key]
+        .as_str()
+        .and_then(crate::http::parse_float_prefix)
+        .filter(|n| *n >= 0.0)
+        .map_or(default, |n| (n * 1e12).round() / 1e6)
+}
+
 pub fn openrouter_cost(pricing: &Value) -> ModelCost {
     fn rates(pricing: &Value, fallback: &ModelCostRates) -> ModelCostRates {
-        let per_million = |key: &str, default: f64| {
-            pricing[key]
-                .as_str()
-                .and_then(crate::http::parse_float_prefix)
-                .filter(|n| *n >= 0.0)
-                .map_or(default, |n| (n * 1e12).round() / 1e6)
-        };
         ModelCostRates {
-            input: per_million("prompt", fallback.input),
-            output: per_million("completion", fallback.output),
-            cache_read: per_million("input_cache_read", fallback.cache_read),
-            cache_write: per_million("input_cache_write", fallback.cache_write),
+            input: openrouter_per_million(pricing, "prompt", fallback.input),
+            output: openrouter_per_million(pricing, "completion", fallback.output),
+            image_output: fallback.image_output,
+            cache_read: openrouter_per_million(pricing, "input_cache_read", fallback.cache_read),
+            cache_write: openrouter_per_million(pricing, "input_cache_write", fallback.cache_write),
         }
     }
     let base = rates(pricing, &ModelCostRates::default());
@@ -757,6 +796,18 @@ pub fn openrouter_cost(pricing: &Value) -> ModelCost {
         })
         .collect();
     ModelCost { rates: base, tiers }
+}
+
+pub fn openrouter_image_cost(pricing: &Value) -> ModelCost {
+    let mut cost = openrouter_cost(pricing);
+    if pricing.get("image_output").is_some_and(|v| !v.is_null()) {
+        cost.rates.image_output = Some(openrouter_per_million(
+            pricing,
+            "image_output",
+            cost.rates.output,
+        ));
+    }
+    cost
 }
 
 /// Use a key's OpenRouter model allowances without changing its image or classifier catalog.

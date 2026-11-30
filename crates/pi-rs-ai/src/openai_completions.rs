@@ -16,7 +16,7 @@ use crate::simple_options::{
     build_base_options, clamp_thinking_budget_to_answer_room, resolve_sampling_params,
     thinking_budget_for_level,
 };
-use crate::sse::SseReader;
+use crate::sse::{SseReader, stream_idle_timeout};
 use crate::transcript::{
     TranscriptToolSupport, get_declared_tools, input_text, render_system_message_update,
     resolve_transcript, resolve_transcript_tools, system_message_text,
@@ -516,7 +516,7 @@ fn add_reasoning(
                 field(body, effort);
             }
         }
-        "deepseek" => {
+        "deepseek" | "ant-ling" => {
             if enabled || allow_off {
                 body["thinking"] = json!({"type":if enabled{"enabled"}else{"disabled"}});
             }
@@ -527,11 +527,6 @@ fn add_reasoning(
         "openrouter" => {
             if enabled || allow_off {
                 body["reasoning"] = json!({"effort":effort.unwrap_or("none")});
-            }
-        }
-        "ant-ling" => {
-            if enabled && let Some(e) = mapped.and_then(Option::as_deref) {
-                body["reasoning"] = json!({"effort":e});
             }
         }
         "together" => {
@@ -838,7 +833,10 @@ async fn consume(
     fields: &HashMap<String, String>,
 ) -> Result<StopReason> {
     state.start();
-    let mut sse = SseReader::new(response.bytes_stream());
+    let mut sse = SseReader::with_idle_timeout(
+        response.bytes_stream(),
+        stream_idle_timeout(options.request.timeout_ms),
+    );
     let mut text_index = None;
     let mut thinking_index = None;
     let mut details = Vec::new();

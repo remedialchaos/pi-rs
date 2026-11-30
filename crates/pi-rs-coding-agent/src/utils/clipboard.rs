@@ -11,7 +11,7 @@ use base64::engine::general_purpose::STANDARD;
 
 use super::clipboard_command::{ClipboardCommandOpts, run_clipboard_command};
 use super::output_files::create_output_file_stream;
-use super::wsl::is_wsl_with;
+use super::wsl::is_wsl_for_platform;
 
 pub const MAX_OSC52_ENCODED_LENGTH: usize = 100_000;
 
@@ -81,12 +81,15 @@ impl ClipboardEnv {
             && self.termux_version.is_none()
     }
 
-    fn is_wsl(&self) -> bool {
-        is_wsl_with(|key| match key {
-            "WSL_DISTRO_NAME" => std::env::var(key).ok(),
-            "WSLENV" => std::env::var(key).ok(),
-            _ => None,
-        })
+    fn is_wsl(&self, platform: Platform) -> bool {
+        let platform = match platform {
+            Platform::Linux => "linux",
+            Platform::Darwin => "darwin",
+            Platform::Windows => "win32",
+            Platform::Android => "android",
+            Platform::Other => "other",
+        };
+        is_wsl_for_platform(platform, |key| std::env::var(key).ok())
     }
 }
 
@@ -243,7 +246,7 @@ pub fn copy_text(text: &str, platform: Platform, env: &ClipboardEnv) -> Result<(
         }
     }
 
-    let wsl = platform == Platform::Linux && env.is_wsl();
+    let wsl = env.is_wsl(platform);
     let mut osc52_emitted = false;
     if !copied && wsl {
         if env.wt_session.is_some() {

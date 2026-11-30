@@ -17,7 +17,7 @@ use crate::http::{HttpRequest, abortable, endpoint, payload, request_headers, se
 use crate::model::{Api, Model, ModelInputModality, ThinkingLevel};
 use crate::request::{ProviderHeaders, StreamOptions, provider_env_value};
 use crate::simple_options::build_base_options;
-use crate::sse::SseReader;
+use crate::sse::{SseReader, stream_idle_timeout};
 use crate::transcript::{
     get_current_tools, get_initial_system_message, input_text, resolve_transcript,
     system_message_text,
@@ -686,7 +686,10 @@ async fn run(
     .await?;
     state.start();
     let provider_name = if vertex { "Google Vertex" } else { "Google" };
-    let mut frames = SseReader::new(response.bytes_stream());
+    let mut frames = SseReader::with_idle_timeout(
+        response.bytes_stream(),
+        stream_idle_timeout(opts.request.timeout_ms),
+    );
     let mut current = None;
     let mut seen = HashSet::<String>::new();
     let mut finish = None;

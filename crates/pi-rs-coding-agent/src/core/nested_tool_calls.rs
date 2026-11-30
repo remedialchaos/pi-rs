@@ -458,6 +458,7 @@ mod tests {
                     cache_write: 0.0,
                     cache_write_1h: None,
                     reasoning: None,
+                    image_output: None,
                     total_tokens: 15.0,
                     cost: Cost {
                         total: 0.25,

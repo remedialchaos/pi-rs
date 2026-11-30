@@ -13,6 +13,14 @@ pub const MAX_LINE_BUFFER_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_EVENT_DATA_BYTES: usize = 32 * 1024 * 1024;
 pub const DEFAULT_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 
+pub fn stream_idle_timeout(timeout_ms: Option<u64>) -> Option<Duration> {
+    match timeout_ms {
+        Some(0) => None,
+        Some(ms) => Some(Duration::from_millis(ms)),
+        None => Some(DEFAULT_STREAM_IDLE_TIMEOUT),
+    }
+}
+
 fn intern_event_name(name: &str) -> Cow<'static, str> {
     match name {
         "" => Cow::Borrowed(""),
@@ -275,7 +283,7 @@ mod tests {
     use futures_util::Stream;
     use tokio_util::sync::CancellationToken;
 
-    use super::{SseDecoder, SseReader};
+    use super::{DEFAULT_STREAM_IDLE_TIMEOUT, SseDecoder, SseReader, stream_idle_timeout};
     use crate::error::Error;
 
     #[test]
@@ -333,6 +341,16 @@ mod tests {
             .await
             .expect_err("stalled stream must hit idle timeout");
         assert!(matches!(err, Error::Timeout(d) if d == Duration::from_millis(25)));
+    }
+
+    #[test]
+    fn stream_idle_timeout_maps_none_zero_and_custom_ms() {
+        assert_eq!(stream_idle_timeout(None), Some(DEFAULT_STREAM_IDLE_TIMEOUT));
+        assert_eq!(stream_idle_timeout(Some(0)), None);
+        assert_eq!(
+            stream_idle_timeout(Some(45)),
+            Some(Duration::from_millis(45))
+        );
     }
 
     #[test]

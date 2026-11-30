@@ -284,7 +284,25 @@ fn hydrated_catalog_retains_chat_without_discriminator_and_reads_embedded_types(
             .image_models("openrouter")
             .ok_or("missing OpenRouter images")?
             .len(),
-        74
+        71
+    );
+    assert_eq!(
+        catalog
+            .image_models("radius")
+            .ok_or("missing Radius images")?
+            .len(),
+        6
+    );
+    assert_eq!(
+        catalog
+            .classifier_models("radius")
+            .ok_or("missing Radius classifiers")?
+            .len(),
+        7
+    );
+    assert!(
+        pi_rs_ai::http::format_user_agent(&pi_rs_ai::ClientIdentity::default())
+            .starts_with("pi/1.7.0 ")
     );
     let scratch = Scratch::new()?;
     std::fs::write(scratch.0.join(".manifest.json"), r#"{"schemaVersion":6}"#)?;
@@ -628,5 +646,240 @@ fn catalog_v1_6_1_claude_thinking_off_and_retired_models() -> TestResult {
             "retired model {provider}/{retired} should be absent"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn calculate_cost_splits_image_output_rate_and_clamps_excess() -> TestResult {
+    use pi_rs_ai::{ModelCost, ModelCostRates, ModelCostTier, Usage};
+
+    let mut cost = ModelCost {
+        rates: ModelCostRates {
+            input: 2.0,
+            output: 12.0,
+            image_output: Some(120.0),
+            cache_read: 0.2,
+            cache_write: 0.375,
+        },
+        tiers: Vec::new(),
+    };
+    let make_usage = |image_output: Option<f64>| Usage {
+        input: 10.0,
+        output: 1370.0,
+        cache_read: 0.0,
+        cache_write: 0.0,
+        reasoning: Some(250.0),
+        image_output,
+        total_tokens: 1380.0,
+        ..Usage::default()
+    };
+
+    // 1120 image tokens at $120/M and 250 reasoning tokens at $12/M.
+    let mut split = make_usage(Some(1120.0));
+    assert!((split.calculate_cost(&cost).total - 0.13742).abs() < 1e-12);
+    // Without the split, all output counts as image tokens.
+    let mut unsplit = make_usage(None);
+    assert!((unsplit.calculate_cost(&cost).output - 0.1644).abs() < 1e-12);
+    // Count above output is clamped to output.
+    let mut clamped = make_usage(Some(5000.0));
+    assert!((clamped.calculate_cost(&cost).output - 0.1644).abs() < 1e-12);
+    // Tier inherits base image_output rate when tier omits image_output.
+    let tiered = ModelCost {
+        rates: cost.rates,
+        tiers: vec![ModelCostTier {
+            input_tokens_above: 5.0,
+            rates: ModelCostRates {
+                input: 4.0,
+                output: 24.0,
+                image_output: None,
+                cache_read: 0.4,
+                cache_write: 0.75,
+            },
+        }],
+    };
+    let mut tiered_usage = make_usage(Some(1120.0));
+    let expected_tiered_output = (24.0 * 250.0 + 120.0 * 1120.0) / 1e6;
+    assert!((tiered_usage.calculate_cost(&tiered).output - expected_tiered_output).abs() < 1e-12);
+
+    // Without image_output rate, all output uses text rate.
+    cost.rates.image_output = None;
+    let mut no_img_rate = make_usage(Some(1120.0));
+    assert!((no_img_rate.calculate_cost(&cost).output - 0.01644).abs() < 1e-12);
+
+    // OpenRouter image cost parses pricing.image_output separately from completion.
+    let parsed = pi_rs_ai::providers::openrouter_image_cost(&json!({
+        "prompt": "0.0000005",
+        "completion": "0.000003",
+        "image_output": "0.00006"
+    }));
+    assert_eq!(parsed.rates.input, 0.5);
+    assert_eq!(parsed.rates.output, 3.0);
+    assert_eq!(parsed.rates.image_output, Some(60.0));
+    assert_eq!(parsed.rates.cache_read, 0.0);
+    assert_eq!(parsed.rates.cache_write, 0.0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn radius_decision_and_images_catalog_refresh_and_offline_restore() -> TestResult {
+    use pi_rs_ai::models_store::InMemoryModelsStore;
+    use pi_rs_ai::registry::RefreshOptions;
+    use pi_rs_ai::{ImageApi, ImagesContext, InputContent, ModelInputModality};
+    use std::sync::Arc;
+
+    // Default gateway provider ships static chat, classifier, and image models.
+    let default_radius = pi_rs_ai::providers::radius_provider(
+        "radius-custom",
+        "Radius",
+        Url::parse("https://radius.pi.dev")?,
+    )?;
+    assert!(default_radius.image_apis.contains(&ImageApi::PiImage));
+    assert!(
+        default_radius
+            .models
+            .iter()
+            .any(|m| matches!(m, pi_rs_ai::AnyModel::Chat(c) if c.provider == "radius-custom"))
+    );
+    assert!(default_radius.models.iter().any(|m| matches!(
+        m,
+        pi_rs_ai::AnyModel::Image(i) if i.provider == "radius-custom" && i.api == ImageApi::PiImage
+    )));
+    assert!(default_radius.models.iter().any(|m| matches!(
+        m,
+        pi_rs_ai::AnyModel::Classifier(c) if c.provider == "radius-custom"
+    )));
+
+    let config_server = Server::start(vec![
+        crate::common::json_reply(json!({
+            "baseUrl": "http://127.0.0.1:0",
+            "models": [{
+                "id": "balanced",
+                "name": "Balanced",
+                "input": ["text"],
+                "reasoning": false,
+                "contextWindow": 32768,
+                "maxTokens": 1000,
+                "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0}
+            }],
+            "decision": [{
+                "id": "jev-latest",
+                "name": "Jev Latest",
+                "input": ["text"],
+                "contextWindow": 262144,
+                "cost": {"input": 0.1, "output": 0.2, "cacheRead": 0, "cacheWrite": 0}
+            }],
+            "images": [
+                {
+                    "id": "text-only-bad",
+                    "name": "Not An Image Model",
+                    "input": ["text"],
+                    "output": ["text"],
+                    "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0}
+                },
+                {
+                    "id": "nano-banana",
+                    "name": "Nano Banana",
+                    "input": ["text", "audio", "image"],
+                    "output": ["image", "video", "text"],
+                    "cost": {"input": 0.3, "output": 2.5, "imageOutput": 30, "cacheRead": 0.03, "cacheWrite": 0.083333}
+                }
+            ]
+        })),
+        crate::common::json_reply(json!({
+            "output": [{"type": "image", "data": "iVBORw0KGgo=", "mimeType": "image/png"}],
+            "usage": {"input": 12, "output": 1290, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 1302},
+            "responseId": "gen-img-radius-1"
+        })),
+    ])
+    .await?;
+
+    let provider = pi_rs_ai::providers::radius_provider(
+        "fixture",
+        "Fixture",
+        Url::parse(&config_server.url)?,
+    )?;
+    let store = Arc::new(InMemoryModelsStore::default());
+    let opts = ModelsOptions {
+        store,
+        client: Some(reqwest::Client::builder().no_proxy().build()?),
+        ..Default::default()
+    };
+    let models = Models::new(opts.clone());
+    models.set_provider(provider.clone());
+    let refresh = models.refresh(RefreshOptions::default()).await;
+    assert!(refresh.errors.is_empty(), "{:?}", refresh.errors);
+
+    // Chat list excludes decision and image models.
+    assert_eq!(models.get_models(Some("fixture")).len(), 1);
+    assert!(models.get_model("fixture", "balanced").is_some());
+    assert!(models.get_model("fixture", "jev-latest").is_none());
+    assert!(models.get_model("fixture", "nano-banana").is_none());
+
+    // Decision and image models are exposed by type; invalid image model skipped; modalities sanitized.
+    let Some(pi_rs_ai::AnyModel::Classifier(classifier)) =
+        models.get_model_of_type(pi_rs_ai::ModelType::Classifier, "fixture", "jev-latest")
+    else {
+        return Err("missing decision model".into());
+    };
+    assert_eq!(classifier.api, pi_rs_ai::ClassifierApi::PiDecision);
+    assert!(
+        models
+            .get_model_of_type(pi_rs_ai::ModelType::Image, "fixture", "text-only-bad")
+            .is_none()
+    );
+    let Some(pi_rs_ai::AnyModel::Image(mut image_model)) =
+        models.get_model_of_type(pi_rs_ai::ModelType::Image, "fixture", "nano-banana")
+    else {
+        return Err("missing image model".into());
+    };
+    assert_eq!(image_model.api, ImageApi::PiImage);
+    assert_eq!(
+        image_model.input,
+        vec![ModelInputModality::Text, ModelInputModality::Image]
+    );
+    assert_eq!(
+        image_model.output,
+        vec![ModelInputModality::Image, ModelInputModality::Text]
+    );
+    assert_eq!(image_model.cost.rates.image_output, Some(30.0));
+
+    // Models::generate_images dispatches ImageApi::PiImage through the provider.
+    image_model.base_url = format!("{}/v1", config_server.url);
+    let generated = models
+        .generate_images(
+            image_model.clone(),
+            &ImagesContext {
+                input: vec![InputContent::Text("A fox".into())],
+            },
+            pi_rs_ai::openrouter_images::ImagesOptions::from(crate::common::request()?),
+        )
+        .await;
+    assert_eq!(generated.stop_reason, StopReason::Stop, "{generated:?}");
+    assert_eq!(generated.response_id.as_deref(), Some("gen-img-radius-1"));
+    assert!(matches!(
+        generated.output.first(),
+        Some(InputContent::Image(img)) if img.data == "iVBORw0KGgo=" && img.mime_type == "image/png"
+    ));
+
+    // Offline restore recovers chat, classifier, and image models without network access.
+    let offline = Models::new(opts);
+    offline.set_provider(provider);
+    offline
+        .refresh(RefreshOptions {
+            allow_network: false,
+            ..Default::default()
+        })
+        .await;
+    assert!(
+        offline
+            .get_model_of_type(pi_rs_ai::ModelType::Classifier, "fixture", "jev-latest")
+            .is_some()
+    );
+    assert!(
+        offline
+            .get_model_of_type(pi_rs_ai::ModelType::Image, "fixture", "nano-banana")
+            .is_some()
+    );
+    assert_eq!(config_server.drain()?.len(), 2);
     Ok(())
 }

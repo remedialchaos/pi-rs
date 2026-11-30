@@ -86,6 +86,8 @@ pub(super) struct Frontend {
     pub(super) last_clear: Option<Instant>,
     pub(super) last_escape: Option<Instant>,
     status_reporter: ProgramStatusReporter,
+    /// The `/bug` hint is shown at most once per session so error output stays readable.
+    bug_report_hint_shown: bool,
 }
 
 impl Frontend {
@@ -172,6 +174,7 @@ impl Frontend {
             last_clear: None,
             last_escape: None,
             status_reporter: ProgramStatusReporter::default(),
+            bug_report_hint_shown: false,
         };
         ui.mount();
         ui.restore();
@@ -407,6 +410,27 @@ impl Frontend {
             .borrow_mut()
             .notice(text, if color == "info" { "muted" } else { color });
         self.render();
+    }
+
+    fn maybe_suggest_bug_report(&mut self, message: &pi_rs_ai::AssistantMessage) {
+        if !should_suggest_bug_report(message) {
+            return;
+        }
+        self.suggest_bug_report();
+    }
+
+    fn suggest_bug_report(&mut self) {
+        if self.bug_report_hint_shown {
+            return;
+        }
+        self.bug_report_hint_shown = true;
+        self.notice(
+            format!(
+                "If this looks like a {} bug, use /bug to send a report to the developers.",
+                config::APP_NAME
+            ),
+            "muted",
+        );
     }
 
     pub(super) fn show_armin(&mut self) {
@@ -791,6 +815,11 @@ impl Frontend {
                 self.status.borrow_mut().clear();
                 self.footer.borrow_mut().refresh(&self.bound.session, true);
             }
+            AgentSessionEvent::Core(pi_rs_agent::AgentEvent::MessageEnd {
+                message: pi_rs_agent::AgentMessage::Assistant(message),
+            }) => {
+                self.maybe_suggest_bug_report(message);
+            }
             AgentSessionEvent::AutoRetryStart {
                 attempt,
                 max_attempts,
@@ -1109,6 +1138,29 @@ impl Frontend {
     }
 }
 
+fn should_suggest_bug_report(message: &pi_rs_ai::AssistantMessage) -> bool {
+    if message.stop_reason != pi_rs_ai::StopReason::Error
+        || pi_rs_ai::is_retryable_assistant_error(message)
+    {
+        return false;
+    }
+    !message
+        .error_message
+        .as_deref()
+        .is_some_and(is_abort_or_cancel_message)
+}
+
+fn is_abort_or_cancel_message(text: &str) -> bool {
+    text.split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
+        .any(|word| {
+            word.eq_ignore_ascii_case("abort")
+                || word.eq_ignore_ascii_case("aborted")
+                || word.eq_ignore_ascii_case("cancel")
+                || word.eq_ignore_ascii_case("canceled")
+                || word.eq_ignore_ascii_case("cancelled")
+        })
+}
+
 fn parse_copied_file_paths(text: &str) -> Option<String> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
@@ -1342,5 +1394,57 @@ impl<T: Component> Component for Decoration<T> {
     }
     fn tick(&mut self, now: Instant) -> bool {
         self.content.tick(now)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn error_message(
+        stop_reason: pi_rs_ai::StopReason,
+        error_message: Option<&str>,
+    ) -> pi_rs_ai::AssistantMessage {
+        let mut message = pi_rs_ai::faux::faux_assistant_message(Vec::new());
+        message.stop_reason = stop_reason;
+        message.error_message = error_message.map(str::to_owned);
+        message
+    }
+
+    #[test]
+    fn should_suggest_bug_report_filters_non_error_retryable_and_abort_messages() {
+        assert!(should_suggest_bug_report(&error_message(
+            pi_rs_ai::StopReason::Error,
+            Some("Invalid schema from provider"),
+        )));
+        assert!(!should_suggest_bug_report(&error_message(
+            pi_rs_ai::StopReason::Stop,
+            Some("Invalid schema from provider"),
+        )));
+        assert!(!should_suggest_bug_report(&error_message(
+            pi_rs_ai::StopReason::Aborted,
+            Some("Operation aborted"),
+        )));
+        assert!(!should_suggest_bug_report(&error_message(
+            pi_rs_ai::StopReason::Error,
+            Some("429 rate limit exceeded"),
+        )));
+        assert!(!should_suggest_bug_report(&error_message(
+            pi_rs_ai::StopReason::Error,
+            Some("Request was aborted by user"),
+        )));
+        assert!(!should_suggest_bug_report(&error_message(
+            pi_rs_ai::StopReason::Error,
+            Some("Operation cancelled"),
+        )));
+        assert!(!should_suggest_bug_report(&error_message(
+            pi_rs_ai::StopReason::Error,
+            Some("Operation canceled"),
+        )));
+        // Word boundaries must not match substrings inside identifiers.
+        assert!(should_suggest_bug_report(&error_message(
+            pi_rs_ai::StopReason::Error,
+            Some("not_aborted_flag caused failure"),
+        )));
     }
 }

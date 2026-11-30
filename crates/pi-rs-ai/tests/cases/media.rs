@@ -212,6 +212,7 @@ async fn openrouter_image_generation_decodes_data_urls_and_uses_catalog_cost() -
             request: request()?,
             aspect_ratio: Some("16:9".into()),
             size: Some("2K".into()),
+            ..Default::default()
         },
     )
     .await;
@@ -427,5 +428,360 @@ async fn copilot_gpt6_luna_decisions_routes_v1_and_filters_by_account() -> TestR
         .await?;
     assert_eq!(available.len(), 1);
     assert_eq!(available[0].id(), "gpt-6-luna-decisions");
+    Ok(())
+}
+
+#[tokio::test]
+async fn pi_image_posts_to_image_preserves_usage_and_validates_errors() -> TestResult {
+    let server = Server::start(vec![
+        json_reply(json!({
+            "output": [
+                { "type": "text", "text": "Here is your fox." },
+                { "type": "image", "data": "iVBORw0KGgo=", "mimeType": "image/png" }
+            ],
+            "usage": {
+                "input": 15,
+                "output": 1290,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "reasoning": 200,
+                "imageOutput": 1000,
+                "totalTokens": 1305,
+                "cost": {
+                    "input": 0.0000045,
+                    "output": 0.003225,
+                    "cacheRead": 0,
+                    "cacheWrite": 0,
+                    "total": 0.0032295,
+                    "totalFromProvider": true
+                }
+            },
+            "responseId": "gen-img-1"
+        })),
+        json_reply(json!({
+            "output": [{ "type": "image", "data": "AAAA", "mimeType": "image/png" }],
+            "usage": { "input": 1000, "output": 2000, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 3000 }
+        })),
+        json_reply(json!({
+            "output": [{ "type": "image", "data": "AAAA", "mimeType": "image/png" }],
+            "usage": {
+                "cost": { "input": 0, "output": 0.04, "cacheRead": 0, "cacheWrite": 0, "total": 0.04, "totalFromProvider": true }
+            }
+        })),
+        (
+            axum::http::StatusCode::PAYMENT_REQUIRED,
+            Json(json!({ "error": { "message": "Insufficient credits", "code": "insufficient_credits" } })),
+        )
+            .into_response(),
+        json_reply(json!({
+            "output": [{ "type": "image", "data": "", "mimeType": "image/png" }]
+        })),
+    ])
+    .await?;
+
+    let model: ImageModel = serde_json::from_value(json!({
+        "type": "image",
+        "id": "nano-banana",
+        "name": "Nano Banana",
+        "api": "pi-image",
+        "provider": "radius",
+        "baseUrl": format!("{}/v1", server.url),
+        "input": ["text", "image"],
+        "output": ["image", "text"],
+        "cost": { "input": 0.3, "output": 2.5, "cacheRead": 0.03, "cacheWrite": 0.083333 }
+    }))?;
+    let ctx = ImagesContext {
+        input: vec![InputContent::Text("A red fox in the snow".into())],
+    };
+
+    let mut metadata = serde_json::Map::new();
+    metadata.insert("tag".into(), json!("demo"));
+    let ok = pi_rs_ai::pi_image::generate_images(
+        &model,
+        &ctx,
+        &openrouter_images::ImagesOptions {
+            request: request()?,
+            aspect_ratio: Some("16:9".into()),
+            size: Some("2K".into()),
+            session_id: Some("sess-1".into()),
+            metadata: Some(metadata),
+        },
+    )
+    .await;
+    assert_eq!(ok.stop_reason, StopReason::Stop, "{ok:?}");
+    assert_eq!(ok.response_id.as_deref(), Some("gen-img-1"));
+    assert_eq!(ok.output.len(), 2);
+    let usage = ok.usage.ok_or("missing usage")?;
+    assert_eq!(usage.reasoning, Some(200.0));
+    assert_eq!(usage.image_output, Some(1000.0));
+    assert!((usage.cost.total - 0.0032295).abs() < 1e-12);
+    assert_eq!(usage.cost.total_from_provider, Some(true));
+
+    let calls = server.drain()?;
+    assert_eq!(calls[0].path, "/v1/image");
+    let wire = calls[0].json()?;
+    assert_eq!(wire["model"], "nano-banana");
+    assert_eq!(
+        wire["options"],
+        json!({ "aspectRatio": "16:9", "size": "2K", "sessionId": "sess-1", "metadata": { "tag": "demo" } })
+    );
+
+    // Calculates cost when usage omits cost; leaves optional splits None.
+    let mut opts = openrouter_images::ImagesOptions::from(request()?);
+    opts.request.max_retries = Some(0);
+    let computed = pi_rs_ai::pi_image::generate_images(&model, &ctx, &opts).await;
+    assert_eq!(computed.stop_reason, StopReason::Stop, "{computed:?}");
+    let computed_usage = computed.usage.ok_or("missing computed usage")?;
+    assert!((computed_usage.cost.total - 0.0053).abs() < 1e-12);
+    assert_eq!(computed_usage.reasoning, None);
+    assert_eq!(computed_usage.image_output, None);
+
+    // Accepts provider-reported cost without token counts.
+    let cost_only = pi_rs_ai::pi_image::generate_images(&model, &ctx, &opts).await;
+    assert_eq!(cost_only.stop_reason, StopReason::Stop, "{cost_only:?}");
+    let cost_only_usage = cost_only.usage.ok_or("missing cost-only usage")?;
+    assert!((cost_only_usage.cost.total - 0.04).abs() < 1e-12);
+    assert_eq!(cost_only_usage.cost.total_from_provider, Some(true));
+
+    // Non-2xx error envelope.
+    let err_env = pi_rs_ai::pi_image::generate_images(&model, &ctx, &opts).await;
+    assert_eq!(err_env.stop_reason, StopReason::Error);
+    assert!(err_env.output.is_empty());
+    assert!(
+        err_env
+            .error_message
+            .as_deref()
+            .is_some_and(|s| s.contains("Insufficient credits"))
+    );
+
+    // Malformed image output block.
+    let bad_block = pi_rs_ai::pi_image::generate_images(&model, &ctx, &opts).await;
+    assert_eq!(bad_block.stop_reason, StopReason::Error);
+    assert!(bad_block.output.is_empty());
+    assert!(
+        bad_block
+            .error_message
+            .as_deref()
+            .is_some_and(|s| s.contains("invalid image block"))
+    );
+
+    // Rejects input images on text-only model without hitting network.
+    let mut text_only = model.clone();
+    text_only.input = vec![pi_rs_ai::ModelInputModality::Text];
+    let img_ctx = ImagesContext {
+        input: vec![InputContent::Image(pi_rs_ai::ImageContent {
+            kind: Default::default(),
+            data: "AAAA".into(),
+            mime_type: "image/png".into(),
+        })],
+    };
+    let rejected = pi_rs_ai::pi_image::generate_images(&text_only, &img_ctx, &opts).await;
+    assert_eq!(rejected.stop_reason, StopReason::Error);
+    assert!(
+        rejected
+            .error_message
+            .as_deref()
+            .is_some_and(|s| s.contains("does not support image input"))
+    );
+
+    // Aborted signal maps to StopReason::Aborted.
+    let aborted_opts = opts.clone();
+    aborted_opts.request.signal.cancel();
+    let aborted = pi_rs_ai::pi_image::generate_images(&model, &ctx, &aborted_opts).await;
+    assert_eq!(aborted.stop_reason, StopReason::Aborted);
+    Ok(())
+}
+
+#[tokio::test]
+async fn openrouter_images_reports_errors_finish_reasons_cost_and_token_splits() -> TestResult {
+    let server = Server::start(vec![
+        // 1. finish_reason: error with reported zero cost
+        json_reply(json!({
+            "id": "gen-err-1",
+            "usage": {
+                "prompt_tokens": 12,
+                "completion_tokens": 556,
+                "cost": 0,
+                "is_byok": false,
+                "cost_details": {
+                    "upstream_inference_cost": 0.00568,
+                    "upstream_inference_prompt_cost": 0.00012,
+                    "upstream_inference_completions_cost": 0.00556
+                }
+            },
+            "choices": [{
+                "finish_reason": "error",
+                "native_finish_reason": null,
+                "message": { "role": "assistant", "content": null }
+            }]
+        })),
+        // 2. empty choices with null error fields
+        json_reply(json!({
+            "id": "gen-empty",
+            "error": { "message": null, "code": null },
+            "choices": []
+        })),
+        // 3. blank choice error falls back to top-level error
+        json_reply(json!({
+            "id": "gen-choice-err",
+            "error": { "code": 503, "message": "Top-level error" },
+            "choices": [{
+                "finish_reason": "error",
+                "error": { "message": "   ", "code": "" },
+                "message": { "role": "assistant", "content": null }
+            }]
+        })),
+        // 4. native_finish_reason detail
+        json_reply(json!({
+            "id": "gen-native-reason",
+            "choices": [{
+                "finish_reason": "error",
+                "native_finish_reason": "IMAGE_SAFETY",
+                "message": { "role": "assistant", "content": null }
+            }]
+        })),
+        // 5. reported cost on success
+        json_reply(json!({
+            "id": "gen-ok-1",
+            "usage": {
+                "prompt_tokens": 15,
+                "completion_tokens": 1290,
+                "cost": 0.042,
+                "is_byok": false,
+                "cost_details": null
+            },
+            "choices": [{
+                "finish_reason": "stop",
+                "message": {
+                    "content": null,
+                    "images": [{ "image_url": "data:image/png;base64,ZmFrZS1wbmc=" }]
+                }
+            }]
+        })),
+        // 6. reasoning + image_tokens split priced via imageOutput rate
+        json_reply(json!({
+            "id": "gen-reasoning-1",
+            "usage": {
+                "prompt_tokens": 15,
+                "completion_tokens": 2290,
+                "completion_tokens_details": { "reasoning_tokens": 1000, "image_tokens": 1120 }
+            },
+            "choices": [{
+                "finish_reason": "stop",
+                "message": {
+                    "content": null,
+                    "images": [{ "image_url": "data:image/png;base64,ZmFrZS1wbmc=" }]
+                }
+            }]
+        })),
+    ])
+    .await?;
+
+    let model: ImageModel = serde_json::from_value(json!({
+        "type": "image",
+        "id": "google/gemini-3-pro-image",
+        "name": "Gemini 3 Pro Image",
+        "api": "openrouter-images",
+        "provider": "openrouter",
+        "baseUrl": format!("{}/api/v1", server.url),
+        "input": ["text", "image"],
+        "output": ["image", "text"],
+        "cost": { "input": 2, "output": 12, "imageOutput": 120, "cacheRead": 0.2, "cacheWrite": 0.375 }
+    }))?;
+    let ctx = ImagesContext {
+        input: vec![InputContent::Text("A compass rose".into())],
+    };
+    let opts = openrouter_images::ImagesOptions::from(request()?);
+
+    let err_zero = openrouter_images::generate_images(&model, &ctx, &opts).await;
+    assert_eq!(err_zero.stop_reason, StopReason::Error);
+    assert_eq!(
+        err_zero.error_message.as_deref(),
+        Some("Provider finish_reason: error")
+    );
+    assert!(err_zero.output.is_empty());
+    assert_eq!(err_zero.response_id.as_deref(), Some("gen-err-1"));
+    let u1 = err_zero.usage.ok_or("missing usage 1")?;
+    assert_eq!(u1.cost.total, 0.0);
+    assert_eq!(u1.cost.total_from_provider, Some(true));
+
+    let empty = openrouter_images::generate_images(&model, &ctx, &opts).await;
+    assert_eq!(empty.stop_reason, StopReason::Error);
+    assert_eq!(
+        empty.error_message.as_deref(),
+        Some("Provider returned no choices")
+    );
+
+    let fallback_err = openrouter_images::generate_images(&model, &ctx, &opts).await;
+    assert_eq!(fallback_err.stop_reason, StopReason::Error);
+    assert_eq!(
+        fallback_err.error_message.as_deref(),
+        Some("Top-level error")
+    );
+
+    let native = openrouter_images::generate_images(&model, &ctx, &opts).await;
+    assert_eq!(native.stop_reason, StopReason::Error);
+    assert_eq!(
+        native.error_message.as_deref(),
+        Some("Provider finish_reason: error (native_finish_reason: IMAGE_SAFETY)")
+    );
+
+    let reported = openrouter_images::generate_images(&model, &ctx, &opts).await;
+    assert_eq!(reported.stop_reason, StopReason::Stop);
+    let u5 = reported.usage.ok_or("missing usage 5")?;
+    assert!((u5.cost.total - 0.042).abs() < 1e-12);
+    assert_eq!(u5.cost.total_from_provider, Some(true));
+    assert_eq!(u5.reasoning, Some(0.0));
+    assert_eq!(u5.image_output, None);
+
+    let split = openrouter_images::generate_images(&model, &ctx, &opts).await;
+    assert_eq!(split.stop_reason, StopReason::Stop);
+    let u6 = split.usage.ok_or("missing usage 6")?;
+    assert_eq!(u6.output, 2290.0);
+    assert_eq!(u6.reasoning, Some(1000.0));
+    assert_eq!(u6.image_output, Some(1120.0));
+    let expected_output_cost = (1120.0 * 120.0 + 1170.0 * 12.0) / 1e6;
+    assert!((u6.cost.output - expected_output_cost).abs() < 1e-12);
+    assert_eq!(u6.cost.total_from_provider, Some(false));
+    Ok(())
+}
+
+#[tokio::test]
+async fn pi_decision_preserves_reasoning_image_output_and_cost_only_usage() -> TestResult {
+    let server = Server::start(vec![
+        json_reply(json!({
+            "answers": { "ok": { "type": "bool", "probability": 0.9 } },
+            "usage": {
+                "input": 50,
+                "output": 40,
+                "reasoning": 15,
+                "imageOutput": 10,
+                "totalTokens": 90
+            }
+        })),
+        json_reply(json!({
+            "answers": { "ok": { "type": "bool", "probability": 0.2 } },
+            "usage": {
+                "cost": { "input": 0, "output": 0.01, "cacheRead": 0, "cacheWrite": 0, "total": 0.01, "totalFromProvider": true }
+            }
+        })),
+    ])
+    .await?;
+    let m = classifier_model("pi-decision", "radius", &format!("{}/v1", server.url))?;
+    let opts = ClassifierOptions {
+        request: request()?,
+        ..Default::default()
+    };
+    let first = pi_rs_ai::pi_decision::classify(&m, &questions()?, &opts).await;
+    assert_eq!(first.stop_reason, StopReason::Stop, "{first:?}");
+    let u1 = first.usage.ok_or("missing usage 1")?;
+    assert_eq!(u1.reasoning, Some(15.0));
+    assert_eq!(u1.image_output, Some(10.0));
+
+    let second = pi_rs_ai::pi_decision::classify(&m, &questions()?, &opts).await;
+    assert_eq!(second.stop_reason, StopReason::Stop, "{second:?}");
+    let u2 = second.usage.ok_or("missing usage 2")?;
+    assert!((u2.cost.total - 0.01).abs() < 1e-12);
+    assert_eq!(u2.cost.total_from_provider, Some(true));
     Ok(())
 }

@@ -11,7 +11,7 @@ use crate::model::{CacheRetention, Model, ModelInputModality, ThinkingLevel};
 use crate::openai_compat::short_hash;
 use crate::request::{ProviderHeaders, StreamOptions};
 use crate::simple_options::build_base_options;
-use crate::sse::SseReader;
+use crate::sse::{SseReader, stream_idle_timeout};
 use crate::transcript::{
     get_current_tools, input_text, render_system_message_update, resolve_transcript,
     system_message_text,
@@ -364,7 +364,10 @@ async fn run(
         e => e,
     })?;
     state.start();
-    let mut sse = SseReader::new(response.bytes_stream());
+    let mut sse = SseReader::with_idle_timeout(
+        response.bytes_stream(),
+        stream_idle_timeout(opts.request.timeout_ms),
+    );
     let mut current = None;
     let mut tools = IndexMap::new();
     let mut finish = None;

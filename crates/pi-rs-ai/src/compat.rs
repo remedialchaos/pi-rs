@@ -293,12 +293,18 @@ pub async fn complete_simple(
 }
 
 static IMAGE_APIS: LazyLock<RwLock<IndexMap<ImageApi, ImageGenerator>>> = LazyLock::new(|| {
-    let generate: ImageGenerator = Arc::new(|model, context, options| {
+    let openrouter: ImageGenerator = Arc::new(|model, context, options| {
         Box::pin(crate::openrouter_images::generate_images(
             model, context, options,
         ))
     });
-    RwLock::new(IndexMap::from([(ImageApi::OpenRouterImages, generate)]))
+    let pi_image: ImageGenerator = Arc::new(|model, context, options| {
+        Box::pin(crate::pi_image::generate_images(model, context, options))
+    });
+    RwLock::new(IndexMap::from([
+        (ImageApi::OpenRouterImages, openrouter),
+        (ImageApi::PiImage, pi_image),
+    ]))
 });
 
 pub fn register_images_api_provider(api: ImageApi, generate: ImageGenerator) {

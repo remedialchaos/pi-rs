@@ -42,6 +42,10 @@ pub fn combine_usage(first: &Usage, second: &Usage) -> Usage {
         (None, None) => None,
         (a, b) => Some(a.unwrap_or(0.0) + b.unwrap_or(0.0)),
     };
+    let image_output = match (first.image_output, second.image_output) {
+        (None, None) => None,
+        (a, b) => Some(a.unwrap_or(0.0) + b.unwrap_or(0.0)),
+    };
     let total_from_provider = (first.cost.total_from_provider == Some(true)
         && second.cost.total_from_provider == Some(true))
     .then_some(true)
@@ -54,6 +58,7 @@ pub fn combine_usage(first: &Usage, second: &Usage) -> Usage {
         cache_write: first.cache_write + second.cache_write,
         cache_write_1h,
         reasoning,
+        image_output,
         total_tokens: first.total_tokens + second.total_tokens,
         cost: Cost {
             input: first.cost.input + second.cost.input,
@@ -231,6 +236,40 @@ mod tests {
 
         b.cost.total_from_provider = Some(false);
         assert_eq!(combine_usage(&a, &b).cost.total_from_provider, Some(false));
+    }
+
+    #[test]
+    fn combine_usage_sums_optional_image_output() {
+        let none = Usage::default();
+        assert_eq!(combine_usage(&none, &none).image_output, None);
+
+        let with_first = Usage {
+            image_output: Some(1_200.0),
+            ..Usage::default()
+        };
+        assert_eq!(
+            combine_usage(&with_first, &none).image_output,
+            Some(1_200.0)
+        );
+        assert_eq!(
+            combine_usage(&none, &with_first).image_output,
+            Some(1_200.0)
+        );
+
+        let with_second = Usage {
+            image_output: Some(800.0),
+            ..Usage::default()
+        };
+        assert_eq!(
+            combine_usage(&with_first, &with_second).image_output,
+            Some(2_000.0)
+        );
+
+        let zero = Usage {
+            image_output: Some(0.0),
+            ..Usage::default()
+        };
+        assert_eq!(combine_usage(&zero, &none).image_output, Some(0.0));
     }
 
     #[test]

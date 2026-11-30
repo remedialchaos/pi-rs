@@ -26,6 +26,7 @@ pub mod openai_completions;
 pub mod openai_decisions;
 pub mod openrouter_images;
 pub mod pi_decision;
+pub mod pi_image;
 pub mod pi_messages;
 pub mod providers;
 pub mod proxy;

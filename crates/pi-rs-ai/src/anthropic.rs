@@ -17,7 +17,7 @@ use crate::request::{ProviderHeaders, StreamOptions, provider_env_value};
 use crate::simple_options::{
     adjust_max_tokens_for_thinking, build_base_options, clamp_max_tokens_to_context,
 };
-use crate::sse::SseReader;
+use crate::sse::{SseReader, stream_idle_timeout};
 use crate::transcript::{
     get_current_tools, get_initial_system_message, input_text, render_system_message_update,
     resolve_transcript, system_message_text,
@@ -1113,7 +1113,10 @@ async fn consume(
     oauth: bool,
 ) -> Result<StopReason> {
     state.start();
-    let mut frames = SseReader::new(response.bytes_stream());
+    let mut frames = SseReader::with_idle_timeout(
+        response.bytes_stream(),
+        stream_idle_timeout(opts.request.timeout_ms),
+    );
     let mut blocks = HashMap::<u64, Block>::new();
     let mut started = false;
     let mut stopped = false;

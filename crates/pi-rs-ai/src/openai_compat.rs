@@ -109,7 +109,7 @@ pub fn detect_compat(model: &Model) -> CompletionCompat<'_> {
         tools_with_history: bool_("requiresToolsWithToolHistory", false),
         thinking_as_text: bool_("requiresThinkingAsText", false),
         assistant_reasoning_content: bool_("requiresReasoningContentOnAssistantMessages", deepseek),
-        thinking_format: string(
+        thinking_format: match string(
             "thinkingFormat",
             if deepseek {
                 "deepseek"
@@ -124,7 +124,10 @@ pub fn detect_compat(model: &Model) -> CompletionCompat<'_> {
             } else {
                 "openai"
             },
-        ),
+        ) {
+            "ant-ling" => "deepseek",
+            other => other,
+        },
         openrouter_routing: optional("openRouterRouting"),
         vercel_routing: optional("vercelGatewayRouting"),
         chat_template_kwargs: optional("chatTemplateKwargs").and_then(Value::as_object),

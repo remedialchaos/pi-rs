@@ -2,22 +2,66 @@
 
 use std::fs;
 
-/// True when `WSL_DISTRO_NAME` or `WSLENV` is set, or when `/proc/version` mentions Microsoft/WSL.
+/// Whether this process runs inside Windows Subsystem for Linux.
+///
+/// The WSL variables are only set in shells started through `wsl.exe`. Processes started by a
+/// systemd service (for example a terminal running as a user service) lack them, so
+/// `/proc/version` is the fallback.
 pub fn is_wsl() -> bool {
-    is_wsl_with(|key| std::env::var(key).ok())
+    is_wsl_for_platform(current_platform(), |key| std::env::var(key).ok())
 }
 
-/// Environment-injectable variant for tests and for callers with a synthetic environment.
+/// Platform- and environment-injectable variant (reads `/proc/version` as fallback on Linux).
+pub fn is_wsl_for_platform<F>(platform: &str, env: F) -> bool
+where
+    F: Fn(&str) -> Option<String>,
+{
+    is_wsl_from(platform, env, || fs::read_to_string("/proc/version").ok())
+}
+
+/// Environment-injectable variant for the current host OS.
 pub fn is_wsl_with<F>(env: F) -> bool
 where
     F: Fn(&str) -> Option<String>,
 {
-    if env("WSL_DISTRO_NAME").is_some() || env("WSLENV").is_some() {
+    is_wsl_for_platform(current_platform(), env)
+}
+
+/// Pure testable WSL check over platform (`"linux"`, `"win32"`, `"darwin"`, ...), environment
+/// lookup, and lazy `/proc/version` content reader.
+pub fn is_wsl_from<F, P>(platform: &str, env: F, read_proc_version: P) -> bool
+where
+    F: Fn(&str) -> Option<String>,
+    P: FnOnce() -> Option<String>,
+{
+    if platform != "linux" {
+        return false;
+    }
+    if has_non_empty(&env, "WSL_DISTRO_NAME")
+        || has_non_empty(&env, "WSL_INTEROP")
+        || has_non_empty(&env, "WSLENV")
+    {
         return true;
     }
-    match fs::read_to_string("/proc/version") {
-        Ok(release) => proc_version_is_wsl(&release),
-        Err(_) => false,
+    read_proc_version().is_some_and(|release| proc_version_is_wsl(&release))
+}
+
+fn has_non_empty<F>(env: &F, key: &str) -> bool
+where
+    F: Fn(&str) -> Option<String>,
+{
+    env(key).is_some_and(|value| !value.is_empty())
+}
+
+fn current_platform() -> &'static str {
+    if cfg!(target_os = "linux") {
+        "linux"
+    } else if cfg!(target_os = "windows") {
+        "win32"
+    } else if cfg!(target_os = "macos") {
+        "darwin"
+    } else {
+        "other"
     }
 }
 
@@ -66,22 +110,78 @@ pub fn windows_to_wsl_path(path: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
+
+    const WSL2_RELEASE: &str =
+        "Linux version 6.6.87.2-microsoft-standard-WSL2 (root@...) #1 SMP PREEMPT_DYNAMIC";
+    const LINUX_RELEASE: &str =
+        "Linux version 6.8.0-45-generic (buildd@...) #45-Ubuntu SMP PREEMPT_DYNAMIC";
 
     #[test]
     fn env_markers_win_without_reading_proc() {
-        let env = |key: &str| match key {
-            "WSL_DISTRO_NAME" => Some("Ubuntu".to_string()),
-            _ => None,
-        };
-        assert!(is_wsl_with(env));
-        let wslenv = |key: &str| match key {
-            "WSLENV" => Some(String::new()),
-            _ => None,
-        };
-        assert!(is_wsl_with(wslenv));
-        let none = |_: &str| None;
-        // The host may itself be WSL; only assert the predicate is total here.
-        let _ = is_wsl_with(none);
+        for (key, value) in [
+            ("WSL_DISTRO_NAME", "Ubuntu"),
+            ("WSL_INTEROP", "/run/WSL/123_interop"),
+            ("WSLENV", "WT_SESSION/u"),
+        ] {
+            let proc_read = Cell::new(false);
+            let detected = is_wsl_from(
+                "linux",
+                |k| (k == key).then(|| value.to_string()),
+                || {
+                    proc_read.set(true);
+                    Some(LINUX_RELEASE.to_string())
+                },
+            );
+            assert!(detected, "expected {key} to detect WSL");
+            assert!(
+                !proc_read.get(),
+                "expected {key} to avoid reading /proc/version"
+            );
+        }
+    }
+
+    #[test]
+    fn proc_version_fallback_detects_wsl_without_env_vars() {
+        let proc_read = Cell::new(false);
+        assert!(is_wsl_from(
+            "linux",
+            |_| None,
+            || {
+                proc_read.set(true);
+                Some(WSL2_RELEASE.to_string())
+            },
+        ));
+        assert!(proc_read.get());
+
+        assert!(!is_wsl_from(
+            "linux",
+            |_| None,
+            || Some(LINUX_RELEASE.to_string()),
+        ));
+        assert!(!is_wsl_from("linux", |_| None, || None));
+    }
+
+    #[test]
+    fn non_linux_platforms_never_report_wsl() {
+        let proc_read = Cell::new(false);
+        assert!(!is_wsl_from(
+            "win32",
+            |k| (k == "WSLENV").then(|| "WT_SESSION/u".to_string()),
+            || {
+                proc_read.set(true);
+                Some(WSL2_RELEASE.to_string())
+            },
+        ));
+        assert!(!is_wsl_from(
+            "darwin",
+            |k| (k == "WSL_DISTRO_NAME").then(|| "Ubuntu".to_string()),
+            || {
+                proc_read.set(true);
+                Some(WSL2_RELEASE.to_string())
+            },
+        ));
+        assert!(!proc_read.get());
     }
 
     #[test]

@@ -460,6 +460,10 @@ impl AgentLoopConfig {
     rename_all = "snake_case",
     rename_all_fields = "camelCase"
 )]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "MessageUpdate carries PartialMessage and AssistantMessageEvent by value to preserve public API and serde layout after Usage gained image_output"
+)]
 pub enum AgentEvent {
     AgentStart,
     AgentEnd {

@@ -20,7 +20,7 @@ pub const APP_TITLE: &str = "π";
 /// Upstream `piConfig.configDir`.
 pub const CONFIG_DIR_NAME: &str = ".pi";
 /// Upstream `package.json` `version` for this fork.
-pub const VERSION: &str = "1.6.1";
+pub const VERSION: &str = "1.7.0";
 /// `PI_CODING_AGENT_DIR`: overrides the user config directory when non-empty.
 pub const ENV_AGENT_DIR: &str = "PI_CODING_AGENT_DIR";
 /// `PI_CODING_AGENT_SESSION_DIR`: session directory override used by downstream units.
@@ -474,6 +474,11 @@ mod tests {
             Some(InstallChange::Removed)
         );
         Ok(())
+    }
+
+    #[test]
+    fn version_matches_release_1_7_0() {
+        assert_eq!(VERSION, "1.7.0");
     }
 
     #[test]

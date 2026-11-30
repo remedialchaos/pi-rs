@@ -299,7 +299,7 @@ fn deep_merge(base: &mut Map<String, Value>, patch: &Map<String, Value>) {
     }
 }
 
-fn merge_cost(cost: &mut ModelCost, patch: &Map<String, Value>) {
+fn merge_cost(cost: &mut ModelCost, patch: &Map<String, Value>) -> Result<(), String> {
     let rates = &mut cost.rates;
     if let Some(value) = patch.get("input").and_then(Value::as_f64) {
         rates.input = value;
@@ -321,6 +321,19 @@ fn merge_cost(cost: &mut ModelCost, patch: &Map<String, Value>) {
     {
         rates.cache_write = value;
     }
+    if let Some(value) = patch
+        .get("imageOutput")
+        .or_else(|| patch.get("image_output"))
+        .and_then(Value::as_f64)
+    {
+        rates.image_output = Some(value);
+    }
+    if let Some(value) = patch.get("tiers")
+        && !value.is_null()
+    {
+        cost.tiers = serde_json::from_value(value.clone()).map_err(|error| error.to_string())?;
+    }
+    Ok(())
 }
 
 fn merge_headers(target: &mut Option<IndexMap<String, String>>, patch: &IndexMap<String, String>) {
@@ -383,7 +396,7 @@ fn apply_model_fields(
             serde_json::from_value(Value::Object(merged)).map_err(|error| error.to_string())?;
     }
     if let Some(patch) = &fields.cost {
-        merge_cost(&mut model.cost, patch);
+        merge_cost(&mut model.cost, patch)?;
     }
     if let Some(patch) = &fields.compat {
         let compat = model.compat.get_or_insert_with(Map::new);
@@ -454,7 +467,7 @@ fn build_model(
     let name = fields.name.clone().unwrap_or_else(|| model.id.clone());
     model.name = name;
     if let Some(cost) = &fields.cost {
-        merge_cost(&mut model.cost, cost);
+        merge_cost(&mut model.cost, cost)?;
     }
     if let Some(headers) = &fields.headers {
         merge_headers(&mut model.headers, &expand_headers(headers, env));
@@ -937,6 +950,7 @@ mod tests {
                         rates: ModelCostRates {
                             input: 1.0,
                             output: 2.0,
+                            image_output: None,
                             cache_read: 0.1,
                             cache_write: 3.0,
                         },
@@ -1109,6 +1123,85 @@ mod tests {
             Some(&Value::Bool(false))
         );
         assert_eq!(compat.get("supportsStrictMode"), Some(&Value::Bool(true)));
+        Ok(())
+    }
+
+    #[test]
+    fn model_override_preserves_and_merges_cost_tiers_and_image_output() -> Result<(), String> {
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let base_tier = pi_rs_ai::ModelCostTier {
+            input_tokens_above: 200_000.0,
+            rates: ModelCostRates {
+                input: 4.0,
+                output: 8.0,
+                image_output: Some(60.0),
+                cache_read: 0.4,
+                cache_write: 6.0,
+            },
+        };
+        let models = Models::default();
+        models.set_provider(Provider::new("openrouter", "OpenRouter").with_models(vec![
+            pi_rs_ai::AnyModel::Chat(Model {
+                base: BaseModel {
+                    id: "image-test".into(),
+                    name: "Image Test".into(),
+                    api: Api::OpenAiCompletions,
+                    provider: "openrouter".into(),
+                    base_url: "https://openrouter.ai/api/v1".into(),
+                    input: vec![ModelInputModality::Text],
+                    input_limits: None,
+                    cost: ModelCost {
+                        rates: ModelCostRates {
+                            input: 1.0,
+                            output: 3.0,
+                            image_output: Some(60.0),
+                            cache_read: 0.1,
+                            cache_write: 1.5,
+                        },
+                        tiers: vec![base_tier],
+                    },
+                    headers: None,
+                },
+                kind: None,
+                reasoning: false,
+                thinking_level_map: None,
+                prompt_cache: None,
+                context_window: 100_000,
+                max_tokens: 8_192,
+                sampling_params: None,
+                sampling_params_by_thinking_level: None,
+                compat: None,
+            }),
+        ]));
+
+        // Partial cost override must preserve existing imageOutput and tiers.
+        let path = write_config(
+            dir.path(),
+            r#"{"providers":{"openrouter":{"modelOverrides":{"image-test":{"cost":{"input":2.5}}}}}}"#,
+        );
+        let mut registry = ModelRegistry::new(models, Some(path));
+        let model = registry
+            .get("openrouter", "image-test")
+            .ok_or("missing model")?;
+        assert_eq!(model.cost.rates.input, 2.5);
+        assert_eq!(model.cost.rates.output, 3.0);
+        assert_eq!(model.cost.rates.image_output, Some(60.0));
+        assert_eq!(model.cost.tiers, vec![base_tier]);
+
+        // Explicit imageOutput and tiers override both fields.
+        write_config(
+            dir.path(),
+            r#"{"providers":{"openrouter":{"modelOverrides":{"image-test":{"cost":{"imageOutput":75.0,"tiers":[{"inputTokensAbove":128000,"input":5.0,"output":10.0,"imageOutput":90.0,"cacheRead":0.5,"cacheWrite":7.5}]}}}}}}"#,
+        );
+        registry.refresh()?;
+        let updated = registry
+            .get("openrouter", "image-test")
+            .ok_or("missing updated model")?;
+        assert_eq!(updated.cost.rates.image_output, Some(75.0));
+        assert_eq!(updated.cost.tiers.len(), 1);
+        assert_eq!(updated.cost.tiers[0].input_tokens_above, 128_000.0);
+        assert_eq!(updated.cost.tiers[0].rates.image_output, Some(90.0));
+        assert_eq!(updated.cost.tiers[0].rates.input, 5.0);
         Ok(())
     }
 

@@ -55,7 +55,10 @@ wire_id!(Api {
     MistralConversations => "mistral-conversations",
     PiMessages => "pi-messages",
 });
-wire_id!(ImageApi { OpenRouterImages => "openrouter-images" });
+wire_id!(ImageApi {
+    OpenRouterImages => "openrouter-images",
+    PiImage => "pi-image",
+});
 wire_id!(ClassifierApi {
     TypeSafeSystemOne => "typesafe-system-one",
     CloudflareWorkersAiSystemOne => "cloudflare-workers-ai-system-one",
@@ -141,6 +144,8 @@ pub struct ModelPromptCache {
 pub struct ModelCostRates {
     pub input: f64,
     pub output: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_output: Option<f64>,
     pub cache_read: f64,
     pub cache_write: f64,
 }

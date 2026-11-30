@@ -6,7 +6,7 @@ use crate::classifier::{
 };
 use crate::error::{Error, Result};
 use crate::http::endpoint;
-use crate::model::{ClassifierApi, ClassifierModel, ModelInputModality};
+use crate::model::{ClassifierApi, ClassifierModel, ModelCost, ModelInputModality};
 use crate::request::ProviderHeaders;
 use crate::types::{
     ClassifierAnswer, ClassifierContext, ClassifierQuestion, ClassifierResult, Cost, Usage,
@@ -51,17 +51,29 @@ fn required_unit_interval(value: &Value, field: &str) -> Result<f64> {
     Ok(num)
 }
 
-fn parse_usage(value: &Value, model: &ClassifierModel) -> Option<Usage> {
+pub(crate) fn parse_pi_usage(value: &Value, model_cost: &ModelCost) -> Option<Usage> {
     let obj = value.as_object()?;
-    if !obj.get("input").is_some_and(Value::is_number)
-        && !obj.get("output").is_some_and(Value::is_number)
-    {
+    let has_tokens = obj.get("input").is_some_and(Value::is_number)
+        || obj.get("output").is_some_and(Value::is_number);
+    let raw_cost = obj.get("cost").and_then(Value::as_object);
+    let has_provider_cost = raw_cost.is_some_and(|cost| {
+        cost.get("total")
+            .and_then(Value::as_f64)
+            .is_some_and(f64::is_finite)
+    });
+    if !has_tokens && !has_provider_cost {
         return None;
     }
     let input = finite_non_negative(&value["input"]);
     let output = finite_non_negative(&value["output"]);
     let cache_read = finite_non_negative(&value["cacheRead"]);
     let cache_write = finite_non_negative(&value["cacheWrite"]);
+    let reasoning = value["reasoning"]
+        .as_f64()
+        .filter(|n| n.is_finite() && *n >= 0.0);
+    let image_output = value["imageOutput"]
+        .as_f64()
+        .filter(|n| n.is_finite() && *n >= 0.0);
     let total_tokens = value["totalTokens"]
         .as_f64()
         .filter(|n| n.is_finite() && *n >= 0.0)
@@ -71,25 +83,22 @@ fn parse_usage(value: &Value, model: &ClassifierModel) -> Option<Usage> {
         output,
         cache_read,
         cache_write,
+        reasoning,
+        image_output,
         total_tokens,
         ..Usage::default()
     };
-    let cost = &value["cost"];
-    if cost.is_object()
-        && cost["total"]
-            .as_f64()
-            .is_some_and(|n| n.is_finite() && n >= 0.0)
-    {
+    if let Some(cost) = raw_cost.filter(|_| has_provider_cost) {
         usage.cost = Cost {
-            input: finite_non_negative(&cost["input"]),
-            output: finite_non_negative(&cost["output"]),
-            cache_read: finite_non_negative(&cost["cacheRead"]),
-            cache_write: finite_non_negative(&cost["cacheWrite"]),
-            total: finite_non_negative(&cost["total"]),
-            total_from_provider: cost["totalFromProvider"].as_bool(),
+            input: finite_non_negative(cost.get("input").unwrap_or(&Value::Null)),
+            output: finite_non_negative(cost.get("output").unwrap_or(&Value::Null)),
+            cache_read: finite_non_negative(cost.get("cacheRead").unwrap_or(&Value::Null)),
+            cache_write: finite_non_negative(cost.get("cacheWrite").unwrap_or(&Value::Null)),
+            total: finite_non_negative(cost.get("total").unwrap_or(&Value::Null)),
+            total_from_provider: cost.get("totalFromProvider").and_then(Value::as_bool),
         };
     } else {
-        usage.calculate_cost(&model.cost);
+        usage.calculate_cost(model_cost);
     }
     Some(usage)
 }
@@ -248,7 +257,7 @@ async fn run(
         .as_str()
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
-    if let Some(usage) = parse_usage(&body["usage"], model) {
+    if let Some(usage) = parse_pi_usage(&body["usage"], &model.cost) {
         output.usage = Some(usage);
     }
     output.answers = parse_answers(&body["answers"], &context.questions)?;

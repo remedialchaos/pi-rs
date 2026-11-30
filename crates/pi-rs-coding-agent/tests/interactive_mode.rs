@@ -482,6 +482,84 @@ async fn regular_screen_selects_models_and_persists_theme_through_reloads() -> T
     Ok(())
 }
 
+#[tokio::test]
+async fn interactive_error_shows_bug_report_hint_once_per_session() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let agent_dir = dir.path().join("agent");
+    std::fs::create_dir_all(&agent_dir)?;
+    std::fs::write(
+        agent_dir.join("settings.json"),
+        r#"{"fullscreenExitOutput":"transcript"}"#,
+    )?;
+
+    let faux = faux_provider(FauxOptions::default());
+    let mut err_one = faux_assistant_message(Vec::new());
+    err_one.stop_reason = StopReason::Error;
+    err_one.error_message = Some("Unexpected provider protocol error one".to_owned());
+
+    let mut err_two = faux_assistant_message(Vec::new());
+    err_two.stop_reason = StopReason::Error;
+    err_two.error_message = Some("Unexpected provider protocol error two".to_owned());
+
+    faux.set_responses([err_one.into(), err_two.into()]);
+    let runtime = runtime(dir.path(), &agent_dir, &faux).await?;
+    let terminal = VirtualTerminal::default();
+    let options = InteractiveOptions {
+        agent_dir,
+        tui_mode: Some(TuiMode::Fullscreen),
+        offline: true,
+        ..Default::default()
+    };
+    let server = run_with_terminal(runtime, options, terminal.clone());
+    let hint = "If this looks like a pi bug, use /bug to send a report to the developers.";
+    let client = async {
+        terminal.wait_for(0, "/ for commands").await?;
+        let first_start = terminal.offset();
+        terminal.submit("first failing turn");
+        terminal
+            .wait_for(first_start, "Unexpected provider protocol error one")
+            .await?;
+        terminal.wait_for(first_start, hint).await?;
+
+        let second_start = terminal.offset();
+        terminal.submit("second failing turn");
+        terminal
+            .wait_for(second_start, "Unexpected provider protocol error two")
+            .await?;
+
+        let exit_start = terminal.offset();
+        terminal.submit("/quit");
+        Ok::<_, Box<dyn std::error::Error>>(exit_start)
+    };
+    let (code, exit_start) = timeout(Duration::from_secs(18), async {
+        tokio::try_join!(
+            async { server.await.map_err(Box::<dyn std::error::Error>::from) },
+            client
+        )
+    })
+    .await??;
+    assert_eq!(code, 0);
+    let raw_exit = terminal.with(|data| data.frames[exit_start..].join(""));
+    let after_alt = raw_exit
+        .rsplit_once("\x1b[?1049l")
+        .map_or(raw_exit.as_str(), |(_, tail)| tail);
+    let exit_transcript = strip_terminal_sequences(after_alt);
+    assert!(
+        exit_transcript.contains("Unexpected provider protocol error one"),
+        "{exit_transcript}"
+    );
+    assert!(
+        exit_transcript.contains("Unexpected provider protocol error two"),
+        "{exit_transcript}"
+    );
+    assert_eq!(
+        exit_transcript.matches(hint).count(),
+        1,
+        "expected /bug hint exactly once in transcript:\n{exit_transcript}"
+    );
+    Ok(())
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn executable_starts_and_quits_on_a_real_pty() -> TestResult {

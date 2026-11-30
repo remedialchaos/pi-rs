@@ -16,7 +16,7 @@ use crate::model::{CacheRetention, Model};
 use crate::request::{
     ProviderHeaders, ProviderResponse, StreamOptions, merge_headers, provider_env_value,
 };
-use crate::sse::SseReader;
+use crate::sse::{SseReader, stream_idle_timeout};
 use crate::streaming_json::ToolCallArgumentsStream;
 use crate::types::{
     AssistantContent, AssistantMessage, AssistantMessageEvent as Event, JsonObject, PartialMessage,
@@ -232,7 +232,10 @@ async fn run(
     }
     let partial = live(AssistantMessage::pending(model));
     let mut arguments = HashMap::<usize, ToolCallArgumentsStream>::new();
-    let mut frames = SseReader::new(response.bytes_stream());
+    let mut frames = SseReader::with_idle_timeout(
+        response.bytes_stream(),
+        stream_idle_timeout(opts.request.timeout_ms),
+    );
     while let Some(frame) = frames.next(&opts.request.signal).await? {
         if matches!(frame.data.trim(), "" | "[DONE]") {
             continue;

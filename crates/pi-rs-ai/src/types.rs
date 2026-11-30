@@ -248,6 +248,8 @@ pub struct Usage {
     pub cache_write_1h: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image_output: Option<f64>,
     pub total_tokens: f64,
     pub cost: Cost,
 }
@@ -264,8 +266,18 @@ impl Usage {
             }
         }
         let long = self.cache_write_1h.unwrap_or(0.0);
+        let image_rate = rates.image_output.or(model_cost.rates.image_output);
+        let image_tokens = match image_rate {
+            Some(_) => self
+                .image_output
+                .unwrap_or(self.output)
+                .clamp(0.0, self.output.max(0.0)),
+            None => 0.0,
+        };
         let input = (rates.input / 1e6) * self.input;
-        let output = (rates.output / 1e6) * self.output;
+        let output = (rates.output * (self.output - image_tokens).max(0.0)
+            + image_rate.unwrap_or(0.0) * image_tokens)
+            / 1e6;
         let cache_read = (rates.cache_read / 1e6) * self.cache_read;
         let cache_write =
             (rates.cache_write * (self.cache_write - long) + rates.input * 2.0 * long) / 1e6;

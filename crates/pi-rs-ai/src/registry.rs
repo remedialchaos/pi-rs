@@ -896,6 +896,9 @@ impl Models {
                 ImageApi::OpenRouterImages => {
                     Ok(crate::openrouter_images::generate_images(&model, context, &opts).await)
                 }
+                ImageApi::PiImage => {
+                    Ok(crate::pi_image::generate_images(&model, context, &opts).await)
+                }
                 _ => Err(unsupported(p, "image generation")),
             }
         }

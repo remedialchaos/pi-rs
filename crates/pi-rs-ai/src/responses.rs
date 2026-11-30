@@ -16,7 +16,7 @@ use crate::openai_completions::{api_key, copilot_headers, retention};
 use crate::openrouter_images::image_data_url;
 use crate::request::{ProviderHeaders, StreamOptions, provider_env_value};
 use crate::simple_options::{build_base_options, resolve_sampling_params};
-use crate::sse::SseReader;
+use crate::sse::{SseReader, stream_idle_timeout};
 use crate::transcript::{
     TranscriptToolSupport, get_declared_tools, input_text, render_system_message_update,
     resolve_transcript, resolve_transcript_tools, system_message_text,
@@ -825,7 +825,10 @@ pub(crate) async fn consume_sse(
     grammar: &HashMap<String, String>,
 ) -> Result<StopReason> {
     state.start();
-    let mut reader = SseReader::new(response.bytes_stream());
+    let mut reader = SseReader::with_idle_timeout(
+        response.bytes_stream(),
+        stream_idle_timeout(opts.request.timeout_ms),
+    );
     let mut decoder = ResponsesEvents::default();
     while let Some(event) = reader.next(&opts.request.signal).await? {
         if event.data.trim() == "[DONE]" {

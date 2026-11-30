@@ -996,3 +996,129 @@ async fn bedrock_kimi_drops_replayed_reasoning_and_sends_mapped_off() -> TestRes
     assert_eq!(assistant["content"].as_array().map(Vec::len), Some(1));
     Ok(())
 }
+
+#[tokio::test]
+async fn ant_ling_deprecated_thinking_format_matches_deepseek() -> TestResult {
+    let base = pi_rs_ai::catalog::Catalog::embedded()?
+        .get_model("ant-ling", "Ling-3.1-flash")
+        .ok_or("missing ant-ling/Ling-3.1-flash")?
+        .clone();
+    let mut legacy = base.clone();
+    if let Some(compat) = legacy.compat.as_mut() {
+        compat.insert("thinkingFormat".into(), json!("ant-ling"));
+    }
+    assert_eq!(
+        pi_rs_ai::openai_compat::detect_compat(&legacy).thinking_format,
+        "deepseek"
+    );
+    let reply = || {
+        sse(
+            &[json!({"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]})],
+            "\n",
+        )
+    };
+    for reasoning in [None, Some(ThinkingLevel::High)] {
+        let server = Server::start(vec![reply(), reply()]).await?;
+        let mut deepseek_model = base.clone();
+        deepseek_model.base_url = server.url.clone();
+        let mut legacy_model = legacy.clone();
+        legacy_model.base_url = server.url.clone();
+        let mut opts = stream_options()?;
+        opts.reasoning = reasoning;
+        openai_completions::stream_simple(
+            deepseek_model,
+            normalize_context(context()?),
+            opts.clone(),
+        )?
+        .result()
+        .await?;
+        openai_completions::stream_simple(legacy_model, normalize_context(context()?), opts)?
+            .result()
+            .await?;
+        let reqs = server.drain()?;
+        let expected = reqs[0].json()?;
+        let actual = reqs[1].json()?;
+        assert_eq!(actual, expected);
+        assert!(actual.get("reasoning").is_none());
+        let expected_type = if reasoning.is_some() {
+            "enabled"
+        } else {
+            "disabled"
+        };
+        assert_eq!(actual["thinking"]["type"], expected_type);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn sse_providers_enforce_custom_idle_timeout_ms() -> TestResult {
+    use axum::{Router, body::Body, routing::any};
+    use futures_util::stream;
+    use tokio::net::TcpListener;
+
+    let app = Router::new().fallback(any(|| async {
+        // Send one SSE comment chunk immediately so headers arrive fast, then stall.
+        let stalled =
+            stream::once(async { Ok::<_, std::io::Error>(axum::body::Bytes::from(": ping\n\n")) })
+                .chain(stream::pending());
+        (
+            [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+            Body::from_stream(stalled),
+        )
+    }));
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let base = format!("http://{}", listener.local_addr()?);
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let mut opts = stream_options()?;
+    opts.request.timeout_ms = Some(60);
+    opts.request.max_retries = Some(0);
+
+    let cases: Vec<(&str, Api, &str)> = vec![
+        ("openai", Api::OpenAiCompletions, "gpt-4o"),
+        ("openai", Api::OpenAiResponses, "gpt-5"),
+        ("mistral", Api::MistralConversations, "mistral-large-latest"),
+        ("radius", Api::PiMessages, "balanced"),
+        ("google", Api::GoogleGenerativeAi, "gemini-2.5-flash"),
+        ("anthropic", Api::AnthropicMessages, "claude-sonnet-5"),
+    ];
+
+    for (provider, api, id) in cases {
+        let m = model(api.clone(), provider, id, &base)?;
+        let ctx = normalize_context(context()?);
+        let out = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            match api {
+                Api::OpenAiCompletions => {
+                    openai_completions::stream(m, ctx, opts.clone())
+                        .result()
+                        .await
+                }
+                Api::OpenAiResponses => responses::stream(m, ctx, opts.clone()).result().await,
+                Api::MistralConversations => mistral::stream(m, ctx, opts.clone()).result().await,
+                Api::PiMessages => pi_messages::stream(m, ctx, opts.clone()).result().await,
+                Api::GoogleGenerativeAi => google::stream(m, ctx, opts.clone()).result().await,
+                Api::AnthropicMessages => anthropic::stream(m, ctx, opts.clone()).result().await,
+                _ => unreachable!(),
+            }
+        })
+        .await
+        .map_err(|_| format!("provider {api} did not enforce custom SSE idle timeout"))??;
+        assert_eq!(
+            out.stop_reason,
+            StopReason::Error,
+            "expected idle timeout error for {api}: {out:?}"
+        );
+        assert!(
+            out.error_message
+                .as_deref()
+                .is_some_and(|msg| msg.contains("timed out")),
+            "expected timeout message for {api}: {:?}",
+            out.error_message
+        );
+    }
+
+    handle.abort();
+    Ok(())
+}

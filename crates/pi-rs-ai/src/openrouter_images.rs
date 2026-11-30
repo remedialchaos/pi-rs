@@ -1,13 +1,13 @@
 use reqwest::Method;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use crate::error::{Error, Result};
 use crate::http::{HttpRequest, abortable, endpoint, payload, request_headers, send};
 use crate::model::{ImageModel, ModelInputModality};
+use crate::openai_completions::apply_openrouter_cost;
 use crate::request::{ProviderHeaders, ProviderRequestOptions};
 use crate::types::{
-    AssistantImages, Cost, ImageContent, ImagesContext, InputContent, StopReason, Usage,
-    unix_millis,
+    AssistantImages, ImageContent, ImagesContext, InputContent, StopReason, Usage, unix_millis,
 };
 
 #[derive(Clone, Default)]
@@ -15,6 +15,8 @@ pub struct ImagesOptions {
     pub request: ProviderRequestOptions<ImageModel>,
     pub aspect_ratio: Option<String>,
     pub size: Option<String>,
+    pub session_id: Option<String>,
+    pub metadata: Option<Map<String, Value>>,
 }
 
 impl From<ProviderRequestOptions<ImageModel>> for ImagesOptions {
@@ -118,40 +120,90 @@ async fn generate(
     if let Some(usage) = value.get("usage").filter(|usage| !usage.is_null()) {
         output.usage = Some(image_usage(usage, model));
     }
-    let Some(choices) = value["choices"].as_array() else {
-        return Err(Error::Protocol(
-            "OpenRouter Images API returned an unexpected response".into(),
-        ));
+    let Some(choice) = value
+        .get("choices")
+        .and_then(Value::as_array)
+        .and_then(|choices| choices.first())
+    else {
+        output.stop_reason = StopReason::Error;
+        output.error_message = Some(
+            format_openrouter_error(&value["error"])
+                .unwrap_or_else(|| "Provider returned no choices".to_owned()),
+        );
+        return Ok(());
     };
-    if let Some(choice) = choices.first() {
-        let message = &choice["message"];
-        if let Some(text) = message["content"].as_str().filter(|s| !s.is_empty()) {
-            output.output.push(InputContent::Text(text.into()));
-        }
-        for image in message["images"].as_array().into_iter().flatten() {
-            let url = image["image_url"]
-                .as_str()
-                .or_else(|| image["image_url"]["url"].as_str());
-            let Some((mime, data)) = url
-                .and_then(|u| u.strip_prefix("data:"))
-                .and_then(|u| u.split_once(";base64,"))
-            else {
-                continue;
-            };
-            if !mime.is_empty()
-                && !mime.contains(';')
-                && !data.is_empty()
-                && !data.contains(['\r', '\n'])
-            {
-                output.output.push(InputContent::Image(ImageContent {
-                    kind: Default::default(),
-                    data: data.to_owned(),
-                    mime_type: mime.to_owned(),
-                }));
+    if let Some(error) = format_openrouter_error(&choice["error"])
+        .or_else(|| format_openrouter_error(&value["error"]))
+    {
+        output.stop_reason = StopReason::Error;
+        output.error_message = Some(error);
+        return Ok(());
+    }
+    if let Some(finish_reason) = choice
+        .get("finish_reason")
+        .and_then(Value::as_str)
+        .filter(|reason| !reason.is_empty() && *reason != "stop" && *reason != "end")
+    {
+        output.stop_reason = StopReason::Error;
+        let native_reason = choice
+            .get("native_finish_reason")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|reason| !reason.is_empty());
+        output.error_message = Some(match native_reason {
+            Some(native) if native != finish_reason => {
+                format!("Provider finish_reason: {finish_reason} (native_finish_reason: {native})")
             }
+            _ => format!("Provider finish_reason: {finish_reason}"),
+        });
+        return Ok(());
+    }
+    let message = &choice["message"];
+    if let Some(text) = message["content"].as_str().filter(|s| !s.is_empty()) {
+        output.output.push(InputContent::Text(text.into()));
+    }
+    for image in message["images"].as_array().into_iter().flatten() {
+        let url = image["image_url"]
+            .as_str()
+            .or_else(|| image["image_url"]["url"].as_str());
+        let Some((mime, data)) = url
+            .and_then(|u| u.strip_prefix("data:"))
+            .and_then(|u| u.split_once(";base64,"))
+        else {
+            continue;
+        };
+        if !mime.is_empty()
+            && !mime.contains(';')
+            && !data.is_empty()
+            && !data.contains(['\r', '\n'])
+        {
+            output.output.push(InputContent::Image(ImageContent {
+                kind: Default::default(),
+                data: data.to_owned(),
+                mime_type: mime.to_owned(),
+            }));
         }
     }
     Ok(())
+}
+
+fn format_openrouter_error(error: &Value) -> Option<String> {
+    let obj = error.as_object()?;
+    if let Some(message) = obj
+        .get("message")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|message| !message.is_empty())
+    {
+        return Some(message.to_owned());
+    }
+    let code = obj.get("code")?;
+    let formatted = match code {
+        Value::String(text) => text.trim().to_owned(),
+        Value::Number(number) => number.to_string(),
+        _ => return None,
+    };
+    (!formatted.is_empty()).then(|| format!("Provider error ({formatted})"))
 }
 
 fn image_usage(raw: &Value, model: &ImageModel) -> Usage {
@@ -166,25 +218,24 @@ fn image_usage(raw: &Value, model: &ImageModel) -> Usage {
     };
     let input = (prompt - read - write).max(0.0);
     let output = raw["completion_tokens"].as_f64().unwrap_or(0.0);
-    let r = &model.cost.rates;
-    let mut cost = Cost {
-        input: r.input / 1e6 * input,
-        output: r.output / 1e6 * output,
-        cache_read: r.cache_read / 1e6 * read,
-        cache_write: r.cache_write / 1e6 * write,
-        total: 0.0,
-        total_from_provider: Some(false),
-    };
-    cost.total = cost.input + cost.output + cost.cache_read + cost.cache_write;
-    Usage {
+    let completion_details = &raw["completion_tokens_details"];
+    let reasoning = completion_details["reasoning_tokens"]
+        .as_f64()
+        .unwrap_or(0.0);
+    let image_output = completion_details["image_tokens"].as_f64();
+    let mut usage = Usage {
         input,
         output,
         cache_read: read,
         cache_write: write,
+        reasoning: Some(reasoning),
+        image_output,
         total_tokens: input + output + read + write,
-        cost,
         ..Usage::default()
-    }
+    };
+    usage.calculate_cost(&model.cost);
+    apply_openrouter_cost(&mut usage, raw);
+    usage
 }
 
 pub(crate) fn image_data_url(image: &ImageContent) -> String {

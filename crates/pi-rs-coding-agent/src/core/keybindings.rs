@@ -102,10 +102,26 @@ pub struct PlatformDefaults {
 impl PlatformDefaults {
     /// Port of `useWindowsKeybindings` (WT_SESSION is deliberately ignored).
     pub fn detect(platform: &str, env: &HashMap<String, String>) -> Self {
+        let is_wsl = crate::utils::wsl::is_wsl_for_platform(platform, |key| env.get(key).cloned());
+        Self::from_parts(platform, is_wsl)
+    }
+
+    /// Deterministic variant of [`Self::detect`] with injected `/proc/version` content for tests.
+    pub fn detect_with_proc_version(
+        platform: &str,
+        env: &HashMap<String, String>,
+        proc_version: Option<&str>,
+    ) -> Self {
+        let is_wsl = crate::utils::wsl::is_wsl_from(
+            platform,
+            |key| env.get(key).cloned(),
+            || proc_version.map(str::to_owned),
+        );
+        Self::from_parts(platform, is_wsl)
+    }
+
+    fn from_parts(platform: &str, is_wsl: bool) -> Self {
         let is_win32 = platform == "win32";
-        let is_wsl = platform == "linux"
-            && (env.get("WSL_DISTRO_NAME").is_some_and(|v| !v.is_empty())
-                || env.get("WSL_INTEROP").is_some_and(|v| !v.is_empty()));
         Self {
             platform: if is_win32 {
                 "win32"
@@ -134,8 +150,7 @@ impl PlatformDefaults {
         } else {
             "other"
         };
-        let env: HashMap<String, String> = std::env::vars().collect();
-        Self::detect(platform, &env)
+        Self::from_parts(platform, crate::utils::wsl::is_wsl())
     }
 }
 
@@ -1573,6 +1588,43 @@ mod tests {
             "linux",
             &env_map(&[("WSL_INTEROP", "/run/WSL/123_interop")])
         ));
+        assert!(use_windows_keybindings(
+            "linux",
+            &env_map(&[("WSLENV", "WT_SESSION/u")])
+        ));
+    }
+
+    #[test]
+    fn wsl_detected_from_proc_version_without_env_vars() {
+        let wsl = PlatformDefaults::detect_with_proc_version(
+            "linux",
+            &HashMap::new(),
+            Some("Linux version 6.6.87.2-microsoft-standard-WSL2 #1 SMP"),
+        );
+        assert!(wsl.is_wsl);
+        assert!(wsl.windows_keybindings);
+        let bindings = build_keybindings(&wsl);
+        assert_eq!(
+            bindings["app.clipboard.pasteImage"].default_keys,
+            many(&["alt+v", "ctrl+v"])
+        );
+        assert_eq!(bindings["app.message.followUp"].default_keys, one("ctrl+q"));
+
+        let plain_linux = PlatformDefaults::detect_with_proc_version(
+            "linux",
+            &HashMap::new(),
+            Some("Linux version 6.8.0-45-generic #45-Ubuntu"),
+        );
+        assert!(!plain_linux.is_wsl);
+        assert!(!plain_linux.windows_keybindings);
+
+        let mac = PlatformDefaults::detect_with_proc_version(
+            "darwin",
+            &env_map(&[("WSL_DISTRO_NAME", "Ubuntu")]),
+            Some("Linux version 6.6.87.2-microsoft-standard-WSL2 #1 SMP"),
+        );
+        assert!(!mac.is_wsl);
+        assert!(!mac.windows_keybindings);
     }
 
     #[test]

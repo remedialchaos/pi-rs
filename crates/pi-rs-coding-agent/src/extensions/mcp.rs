@@ -8,10 +8,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use futures_util::future::BoxFuture;
 use indexmap::IndexMap;
-use pi_rs_mcp::{McpClient, create_mcp_tool_name, mcp_namespace, mcp_server_summary};
+use pi_rs_mcp::{
+    AbortController, AbortSignal, ClientState, McpClient, McpListenOptions, McpProtocolMode,
+    STATELESS_PROTOCOL_VERSION, SubscriptionFilter, create_mcp_tool_name, mcp_namespace,
+    mcp_server_summary,
+};
 use serde_json::Value;
 
 use crate::core::extensions::types::{
@@ -24,6 +29,10 @@ pub const MCP_SERVERS_SECTION: &str = "mcp_servers";
 pub const MAX_SERVER_DESCRIPTION_CHARS: usize = 250;
 pub const MAX_SERVERS_SECTION_CHARS: usize = 4096;
 pub const DEFAULT_STARTUP_WAIT_MS: u64 = 10_000;
+/// Delays before reopening the tool-change subscription of a server on MCP `2026-07-28` after it
+/// ended, by the number of ends in a row. A subscription open longer than the last delay resets
+/// the count; after the last delay, tool changes are not followed until the next connection.
+pub const LISTEN_RETRY_DELAYS_MS: [u64; 3] = [1_000, 5_000, 30_000];
 
 pub const LIST_MCP_RESOURCES_TOOL: &str = "list_mcp_resources";
 pub const LIST_MCP_RESOURCE_TEMPLATES_TOOL: &str = "list_mcp_resource_templates";
@@ -82,6 +91,7 @@ pub struct McpServerConfig {
     pub exposure: McpExposure,
     pub tool_exposure: BTreeMap<String, McpExposure>,
     pub enabled: bool,
+    pub protocol: Option<McpProtocolMode>,
 }
 
 impl McpServerConfig {
@@ -93,7 +103,13 @@ impl McpServerConfig {
             exposure: McpExposure::Codemode,
             tool_exposure: BTreeMap::new(),
             enabled: true,
+            protocol: None,
         }
+    }
+
+    pub fn with_protocol(mut self, protocol: McpProtocolMode) -> Self {
+        self.protocol = Some(protocol);
+        self
     }
 
     pub fn with_description(mut self, description: impl Into<String>) -> Self {
@@ -347,11 +363,21 @@ pub struct McpReconnectOutcome {
     pub generation: u64,
 }
 
-#[derive(Clone)]
 struct ConnectedMcpServer {
     client: McpClient,
+    config: Value,
     tool_names: Vec<String>,
     generation: u64,
+    shutdown: AbortController,
+    tools_changed: pi_rs_mcp::Subscription,
+}
+
+impl ConnectedMcpServer {
+    fn stop(self) -> McpClient {
+        self.shutdown.abort(None);
+        self.tools_changed.unsubscribe();
+        self.client
+    }
 }
 
 #[derive(Clone)]
@@ -372,6 +398,7 @@ struct McpConnectionManagerInner {
     connector: McpConnector,
     reconnect_lock: tokio::sync::Mutex<()>,
     state: Mutex<McpManagerState>,
+    listen_retry_delays_ms: &'static [u64],
 }
 
 #[derive(Clone)]
@@ -395,11 +422,19 @@ impl McpConnectionManager {
     }
 
     pub fn with_connector(connector: McpConnector) -> Self {
+        Self::with_connector_and_listen_delays(connector, &LISTEN_RETRY_DELAYS_MS)
+    }
+
+    fn with_connector_and_listen_delays(
+        connector: McpConnector,
+        listen_retry_delays_ms: &'static [u64],
+    ) -> Self {
         Self {
             inner: Arc::new(McpConnectionManagerInner {
                 connector,
                 reconnect_lock: tokio::sync::Mutex::new(()),
                 state: Mutex::new(McpManagerState::default()),
+                listen_retry_delays_ms,
             }),
         }
     }
@@ -442,7 +477,7 @@ impl McpConnectionManager {
             remove_server_locked(&mut state, server_name)
         };
         if let Some(old) = removed {
-            old.client.close().await;
+            old.stop().close().await;
             true
         } else {
             false
@@ -508,7 +543,7 @@ impl McpConnectionManager {
                 remove_server_locked(&mut state, &name)
             };
             if let Some(old) = removed {
-                old.client.close().await;
+                old.stop().close().await;
             }
         }
         let mut outcomes = Vec::new();
@@ -541,7 +576,7 @@ impl McpConnectionManager {
         };
         let next_generation = removed.as_ref().map_or(1, |old| old.generation + 1);
         if let Some(old) = removed {
-            old.client.close().await;
+            old.stop().close().await;
         }
         if config["enabled"] == false {
             return Err(format!("MCP server \"{server_name}\" is disabled."));
@@ -570,58 +605,125 @@ impl McpConnectionManager {
         tools: Vec<pi_rs_mcp::Tool>,
         generation: u64,
     ) -> Result<usize, String> {
-        let prepared = tools
-            .into_iter()
-            .map(|tool| {
-                let schema = pi_rs_mcp::normalize_mcp_input_schema(&tool.input_schema)
-                    .map_err(|error| error.to_string())?;
-                Ok((tool, schema))
-            })
-            .collect::<Result<Vec<_>, String>>()?;
+        let prepared = prepare_tools(tools)?;
+        let shutdown = AbortController::new();
+        let manager_for_notify = self.clone();
+        let server_for_notify = server_name.to_owned();
+        let client_for_notify = client.clone();
+        let tools_changed = client.on_notification(
+            "notifications/tools/list_changed",
+            Arc::new(move |_| {
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    let manager = manager_for_notify.clone();
+                    let server = server_for_notify.clone();
+                    let client = client_for_notify.clone();
+                    handle.spawn(async move {
+                        manager.refresh_tools(&server, generation, &client).await;
+                    });
+                }
+            }),
+        );
 
+        let watch_stateless = client.protocol_version().as_deref()
+            == Some(STATELESS_PROTOCOL_VERSION)
+            && client
+                .server_capabilities()
+                .and_then(|caps| caps.tools)
+                .and_then(|tools| tools.list_changed)
+                == Some(true);
+        let watch_client = watch_stateless.then(|| client.clone());
+        let watch_signal = watch_stateless.then(|| shutdown.signal());
+
+        let (tool_count, previous) = {
+            let mut state = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let previous = remove_server_locked(&mut state, server_name);
+            let registered_names =
+                register_server_tools_locked(&mut state, server_name, config, &client, prepared);
+            let tool_count = registered_names.len();
+            state.servers.insert(
+                server_name.to_owned(),
+                ConnectedMcpServer {
+                    client,
+                    config: config.clone(),
+                    tool_names: registered_names,
+                    generation,
+                    shutdown,
+                    tools_changed,
+                },
+            );
+            (tool_count, previous)
+        };
+        if let Some(old) = previous {
+            let client = old.stop();
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    client.close().await;
+                });
+            }
+        }
+        if let (Some(watch_client), Some(watch_signal)) = (watch_client, watch_signal)
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            let manager = self.clone();
+            let server = server_name.to_owned();
+            let retry_delays_ms = self.inner.listen_retry_delays_ms;
+            handle.spawn(async move {
+                watch_tool_changes(
+                    manager,
+                    server,
+                    generation,
+                    watch_client,
+                    watch_signal,
+                    retry_delays_ms,
+                )
+                .await;
+            });
+        }
+        Ok(tool_count)
+    }
+
+    fn is_current_server(&self, server_name: &str, generation: u64) -> bool {
+        self.inner
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .servers
+            .get(server_name)
+            .is_some_and(|server| server.generation == generation)
+    }
+
+    async fn refresh_tools(&self, server_name: &str, generation: u64, client: &McpClient) {
+        let Ok(tools) = client.list_tools(&Default::default()).await else {
+            return;
+        };
+        let Ok(prepared) = prepare_tools(tools) else {
+            return;
+        };
         let mut state = self
             .inner
             .state
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        let mut registered_names = Vec::with_capacity(prepared.len());
-        for (tool, schema) in prepared {
-            let local =
-                create_mcp_tool_name(server_name, &tool.name, |key| state.tools.contains_key(key));
-            let mut definition = ToolDefinition::new(local.clone(), schema);
-            definition.description = tool.description().unwrap_or_default().to_owned();
-            definition.label = tool.title().unwrap_or(&tool.name).to_owned();
-            definition.exposure = match config["toolExposure"]
-                .get(&tool.name)
-                .or_else(|| config.get("exposure"))
-                .and_then(Value::as_str)
-            {
-                Some("direct") => RuntimeToolExposure::Direct,
-                Some("deferred") => RuntimeToolExposure::Deferred,
-                Some("hidden") => RuntimeToolExposure::Hidden,
-                _ => RuntimeToolExposure::Codemode,
-            };
-            state.tools.insert(
-                local.clone(),
-                RegisteredMcpTool {
-                    server: server_name.to_owned(),
-                    client: client.clone(),
-                    remote_name: tool.name,
-                    definition,
-                },
-            );
-            registered_names.push(local);
+        let Some((config, old_names)) = state
+            .servers
+            .get(server_name)
+            .filter(|server| server.generation == generation)
+            .map(|server| (server.config.clone(), server.tool_names.clone()))
+        else {
+            return;
+        };
+        for tool_name in &old_names {
+            state.tools.shift_remove(tool_name);
         }
-        let tool_count = registered_names.len();
-        state.servers.insert(
-            server_name.to_owned(),
-            ConnectedMcpServer {
-                client,
-                tool_names: registered_names,
-                generation,
-            },
-        );
-        Ok(tool_count)
+        let registered_names =
+            register_server_tools_locked(&mut state, server_name, &config, client, prepared);
+        if let Some(server) = state.servers.get_mut(server_name) {
+            server.tool_names = registered_names;
+        }
     }
 
     pub fn close_all(&self) {
@@ -635,7 +737,7 @@ impl McpConnectionManager {
             state
                 .servers
                 .drain(..)
-                .map(|(_, server)| server.client)
+                .map(|(_, server)| server.stop())
                 .collect()
         };
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
@@ -1162,6 +1264,125 @@ pub fn update_mcp_server_config_entry(
     std::fs::write(&target_path, formatted).map_err(|e| e.to_string())
 }
 
+fn prepare_tools(tools: Vec<pi_rs_mcp::Tool>) -> Result<Vec<(pi_rs_mcp::Tool, Value)>, String> {
+    tools
+        .into_iter()
+        .map(|tool| {
+            let schema = pi_rs_mcp::normalize_mcp_input_schema(&tool.input_schema)
+                .map_err(|error| error.to_string())?;
+            Ok((tool, schema))
+        })
+        .collect()
+}
+
+fn register_server_tools_locked(
+    state: &mut McpManagerState,
+    server_name: &str,
+    config: &Value,
+    client: &McpClient,
+    prepared: Vec<(pi_rs_mcp::Tool, Value)>,
+) -> Vec<String> {
+    let mut registered_names = Vec::with_capacity(prepared.len());
+    for (tool, schema) in prepared {
+        let local =
+            create_mcp_tool_name(server_name, &tool.name, |key| state.tools.contains_key(key));
+        let mut definition = ToolDefinition::new(local.clone(), schema);
+        definition.description = tool.description().unwrap_or_default().to_owned();
+        definition.label = tool.title().unwrap_or(&tool.name).to_owned();
+        definition.exposure = match config["toolExposure"]
+            .get(&tool.name)
+            .or_else(|| config.get("exposure"))
+            .and_then(Value::as_str)
+        {
+            Some("direct") => RuntimeToolExposure::Direct,
+            Some("deferred") => RuntimeToolExposure::Deferred,
+            Some("hidden") => RuntimeToolExposure::Hidden,
+            _ => RuntimeToolExposure::Codemode,
+        };
+        state.tools.insert(
+            local.clone(),
+            RegisteredMcpTool {
+                server: server_name.to_owned(),
+                client: client.clone(),
+                remote_name: tool.name,
+                definition,
+            },
+        );
+        registered_names.push(local);
+    }
+    registered_names
+}
+
+/// Servers on MCP `2026-07-28` send tool list changes only on a `subscriptions/listen` stream.
+/// Keep one open while `client` is the active generation for `server_name`, reopen it when it
+/// ends, and refresh the tools after reopening: changes in between were missed.
+async fn watch_tool_changes(
+    manager: McpConnectionManager,
+    server_name: String,
+    generation: u64,
+    client: McpClient,
+    shutdown: AbortSignal,
+    retry_delays_ms: &'static [u64],
+) {
+    let is_current = || {
+        !shutdown.aborted()
+            && client.connection_state() == ClientState::Connected
+            && manager.is_current_server(&server_name, generation)
+    };
+    let last_delay = Duration::from_millis(retry_delays_ms.last().copied().unwrap_or(0));
+    let mut ends: usize = 0;
+    let mut opened: usize = 0;
+    while is_current() {
+        let opened_at = Instant::now();
+        let options = McpListenOptions {
+            signal: Some(shutdown.clone()),
+        };
+        match client
+            .listen(
+                SubscriptionFilter {
+                    tools_list_changed: Some(true),
+                    ..Default::default()
+                },
+                &options,
+            )
+            .await
+        {
+            Ok(subscription) => {
+                if subscription.notifications.tools_list_changed != Some(true) {
+                    subscription.close();
+                    return;
+                }
+                if opened > 0 {
+                    manager
+                        .refresh_tools(&server_name, generation, &client)
+                        .await;
+                }
+                let _ = subscription.closed().await;
+            }
+            Err(_) => {
+                // A failed subscription is reopened below, like one that ended.
+            }
+        }
+        opened += 1;
+        ends = if opened_at.elapsed() > last_delay {
+            1
+        } else {
+            ends + 1
+        };
+        let Some(&delay_ms) = retry_delays_ms.get(ends - 1) else {
+            return;
+        };
+        if !is_current() {
+            return;
+        }
+        tokio::select! {
+            biased;
+            _ = shutdown.clone().wait_aborted() => return,
+            () = tokio::time::sleep(Duration::from_millis(delay_ms)) => {}
+        }
+    }
+}
+
 fn remove_server_locked(
     state: &mut McpManagerState,
     server_name: &str,
@@ -1681,6 +1902,246 @@ mod tests {
             .servers_section(&agent_dir, &cwd, true)
             .ok_or("expected servers section")?;
         assert!(section.contains("- mcp__docs (tool_search)"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stateless_server_follows_tool_changes_and_resubscribes_via_subscriptions_listen()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use pi_rs_mcp::{
+            JsonRpcMessage, McpClientOptions, McpTransport, McpTransportSendOptions,
+            create_in_memory_transport_pair, parse_json_rpc_message,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = tempfile::tempdir()?;
+        let agent_dir = dir.path().join("agent");
+        let cwd = dir.path().join("proj");
+        std::fs::create_dir_all(&agent_dir)?;
+        std::fs::create_dir_all(&cwd)?;
+        std::fs::write(
+            agent_dir.join("mcp.json"),
+            r#"{"mcpServers":{"stateless":{"command":"unused","protocol":"2026-07-28","exposure":"direct"}}}"#,
+        )?;
+
+        let pair = create_in_memory_transport_pair();
+        let server_transport = pair.server.clone();
+        type RecordedRequests = Arc<Mutex<Vec<(String, Option<Value>)>>>;
+        let requests: RecordedRequests = Arc::new(Mutex::new(Vec::new()));
+        let current_tools: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(vec!["alpha".to_owned()]));
+        let listen_ids: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let list_count = Arc::new(AtomicUsize::new(0));
+
+        {
+            let server = server_transport.clone();
+            let requests = requests.clone();
+            let current_tools = current_tools.clone();
+            let listen_ids = listen_ids.clone();
+            let list_count = list_count.clone();
+            pair.server.on_message(Arc::new(move |message| {
+                let JsonRpcMessage::Request(request) = message else {
+                    return;
+                };
+                requests
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push((request.method.clone(), request.params.clone()));
+                let server = server.clone();
+                let id = request.id.to_json();
+                let method = request.method.clone();
+                let current_tools = current_tools.clone();
+                let listen_ids = listen_ids.clone();
+                let list_count = list_count.clone();
+                tokio::spawn(async move {
+                    let reply = if method == "server/discover" {
+                        serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "supportedVersions": ["2026-07-28"],
+                                "capabilities": { "tools": { "listChanged": true } },
+                            },
+                        })
+                    } else if method == "tools/list" {
+                        list_count.fetch_add(1, Ordering::SeqCst);
+                        let tools: Vec<Value> = current_tools
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .iter()
+                            .map(|name| {
+                                serde_json::json!({
+                                    "name": name,
+                                    "inputSchema": { "type": "object" },
+                                })
+                            })
+                            .collect();
+                        serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "tools": tools },
+                        })
+                    } else if method == "subscriptions/listen" {
+                        listen_ids
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push(id.clone());
+                        serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "method": "notifications/subscriptions/acknowledged",
+                            "params": {
+                                "_meta": { "io.modelcontextprotocol/subscriptionId": id },
+                                "notifications": { "toolsListChanged": true },
+                            },
+                        })
+                    } else {
+                        serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": {} })
+                    };
+                    if let Ok(msg) = parse_json_rpc_message(&reply) {
+                        let _ = server.send(&msg, &McpTransportSendOptions::default()).await;
+                    }
+                });
+            }));
+        }
+        let _ = pair.server.start().await;
+
+        let client_transport = Arc::new(Mutex::new(Some(pair.client)));
+        static FAST_LISTEN_DELAYS: [u64; 2] = [20, 40];
+        let manager = McpConnectionManager::with_connector_and_listen_delays(
+            Arc::new(move |_agent_dir, _name, config, _cwd| {
+                let transport = client_transport
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take();
+                Box::pin(async move {
+                    let transport =
+                        transport.ok_or_else(|| "transport already taken".to_owned())?;
+                    let protocol = pi_rs_mcp::protocol_mode_from_value(config.get("protocol"));
+                    let client = McpClient::new(McpClientOptions {
+                        name: "pi".to_owned(),
+                        version: crate::config::VERSION.to_owned(),
+                        protocol,
+                        ..Default::default()
+                    });
+                    client
+                        .connect(transport)
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    let tools = client
+                        .list_tools(&Default::default())
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    Ok((client, tools))
+                })
+            }),
+            &FAST_LISTEN_DELAYS,
+        );
+
+        manager.connect_all(&agent_dir, &cwd, true).await?;
+        assert_eq!(
+            manager
+                .tool_definitions()
+                .iter()
+                .map(|t| t.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["mcp__stateless__alpha"]
+        );
+
+        // Wait for initial subscriptions/listen to open.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while listen_ids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+        {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for subscriptions/listen"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        {
+            let recorded = requests.lock().unwrap_or_else(|e| e.into_inner());
+            let listen = recorded
+                .iter()
+                .find(|(method, _)| method == "subscriptions/listen")
+                .ok_or("missing subscriptions/listen")?;
+            assert_eq!(
+                listen
+                    .1
+                    .as_ref()
+                    .and_then(|p| p.pointer("/notifications/toolsListChanged")),
+                Some(&Value::Bool(true))
+            );
+        }
+
+        // Send notifications/tools/list_changed and verify tools refresh automatically.
+        *current_tools.lock().unwrap_or_else(|e| e.into_inner()) = vec!["beta".to_owned()];
+        let notify = parse_json_rpc_message(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/tools/list_changed",
+            "params": {},
+        }))
+        .map_err(|error| error.to_string())?;
+        server_transport
+            .send(&notify, &McpTransportSendOptions::default())
+            .await
+            .map_err(|error| error.to_string())?;
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while manager
+            .tool_definitions()
+            .iter()
+            .map(|t| t.name.as_str())
+            .collect::<Vec<_>>()
+            != vec!["mcp__stateless__beta"]
+        {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for tool refresh"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(list_count.load(Ordering::SeqCst), 2);
+
+        // End the first subscription stream; verify resubscription loop reopens and refreshes tools.
+        *current_tools.lock().unwrap_or_else(|e| e.into_inner()) = vec!["gamma".to_owned()];
+        let first_listen_id = listen_ids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .first()
+            .cloned()
+            .ok_or("missing first listen id")?;
+        let end_stream = parse_json_rpc_message(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": first_listen_id,
+            "result": {},
+        }))
+        .map_err(|error| error.to_string())?;
+        server_transport
+            .send(&end_stream, &McpTransportSendOptions::default())
+            .await
+            .map_err(|error| error.to_string())?;
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while manager
+            .tool_definitions()
+            .iter()
+            .map(|t| t.name.as_str())
+            .collect::<Vec<_>>()
+            != vec!["mcp__stateless__gamma"]
+        {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for resubscription refresh"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            listen_ids.lock().unwrap_or_else(|e| e.into_inner()).len() >= 2,
+            "expected subscriptions/listen to reopen"
+        );
+
+        manager.disconnect_server("stateless").await;
         Ok(())
     }
 }

@@ -18,6 +18,10 @@ use crate::utils::text::strip_bom;
 
 const GLOBAL_CONFIG_NAME: &str = "mcp.json";
 const DEFAULT_LOGIN_TIMEOUT_SECONDS: u64 = 300;
+const DEFAULT_REQUEST_TIMEOUT_MS: u64 = 60_000;
+/// Bounds `server/discover` of a stdio server started again after it rejected `initialize`. It
+/// already answered once; a legacy server that ignores the request must not hold up the error.
+pub(crate) const RESTART_CONNECT_TIMEOUT_MS: u64 = 10_000;
 
 const HELP: &str = r#"Usage:
   pi mcp add <server> [options] -- <command> [args...]
@@ -745,102 +749,208 @@ async fn discover_with_challenge(
     cwd: &Path,
     on_challenge: Arc<dyn Fn(&pi_rs_mcp::oauth::OAuthChallenge) + Send + Sync>,
 ) -> Result<(pi_rs_mcp::McpClient, Vec<pi_rs_mcp::Tool>), String> {
-    let transport: Arc<dyn pi_rs_mcp::McpTransport> =
-        match validate_mcp_server_config(name, server, &McpServerConfigOptions::default()) {
-            McpServerConfigResult::Stdio(server) => {
-                let transport = pi_rs_mcp::StdioTransport::new(pi_rs_mcp::StdioTransportOptions {
-                    command: server
-                        .get("command")
-                        .and_then(Value::as_str)
-                        .ok_or("Missing command")?
-                        .to_owned(),
-                    args: server
-                        .get("args")
-                        .and_then(Value::as_array)
-                        .into_iter()
-                        .flatten()
-                        .filter_map(Value::as_str)
-                        .map(str::to_owned)
-                        .collect(),
-                    cwd: server
-                        .get("cwd")
-                        .and_then(Value::as_str)
-                        .map(|path| cwd.join(path).to_string_lossy().into_owned()),
-                    env: string_map(server.get("env")),
-                    ..Default::default()
-                });
-                transport as Arc<dyn pi_rs_mcp::McpTransport>
+    let validated = validate_mcp_server_config(name, server, &McpServerConfigOptions::default());
+    let (is_http, config) = match validated {
+        McpServerConfigResult::Stdio(config) => (false, config),
+        McpServerConfigResult::Http(config) => (true, config),
+        McpServerConfigResult::Invalid(message) => return Err(message),
+    };
+    let agent_dir = agent_dir.to_path_buf();
+    let name_owned = name.to_owned();
+    let cwd_owned = cwd.to_path_buf();
+    let config_for_transport = config.clone();
+    discover_with_transport_factory(&config, is_http, cwd, move || {
+        let agent_dir = agent_dir.clone();
+        let name = name_owned.clone();
+        let cwd = cwd_owned.clone();
+        let config = config_for_transport.clone();
+        let on_challenge = on_challenge.clone();
+        async move {
+            if is_http {
+                build_http_transport(&agent_dir, &name, &config, on_challenge).await
+            } else {
+                build_stdio_transport(&config, &cwd)
             }
-            McpServerConfigResult::Http(server) => {
-                let url = server["url"].as_str().ok_or("Missing URL")?;
-                let mut headers = string_map(server.get("headers")).unwrap_or_default();
-                for value in headers.values_mut() {
-                    *value =
-                        crate::core::model_registry::expand_or_literal(value, &IndexMap::new());
-                }
-                let mut auth_provider: Option<Arc<dyn pi_rs_mcp::AuthProvider>> = None;
-                if let Some(provider) = server["auth"]["provider"].as_str() {
-                    let runtime = super::auth_command::Runtime::new(agent_dir, true, false)?;
-                    if let Some(auth) = runtime
-                        .get_auth(provider, None, &Default::default())
-                        .await
-                        .map_err(|e| e.to_string())?
-                        && let Some(key) = auth.auth.api_key
-                    {
-                        headers.insert("Authorization".to_owned(), format!("Bearer {key}"));
-                    }
-                } else if !headers
-                    .keys()
-                    .any(|key| key.eq_ignore_ascii_case("authorization"))
-                {
-                    use pi_rs_mcp::oauth::{McpAuthProviderOptions, create_mcp_auth_provider};
-                    let settings = crate::core::mcp_oauth::settings(name, &server["oauth"])?;
-                    auth_provider = Some(create_mcp_auth_provider(McpAuthProviderOptions {
-                        server_url: url.to_owned(),
-                        store: Arc::new(crate::core::mcp_oauth::Store::new(agent_dir, name, url)?),
-                        client_name: "pi".to_owned(),
-                        client_metadata_documents: None,
-                        settings: Arc::new(move || settings.clone()),
-                        on_challenge,
-                        redirect_url: None,
-                    }));
-                }
-                let transport = pi_rs_mcp::StreamableHttpTransport::new(
-                    pi_rs_mcp::StreamableHttpTransportOptions {
-                        url: server
-                            .get("url")
-                            .and_then(Value::as_str)
-                            .ok_or("Missing URL")?
-                            .to_owned(),
-                        headers: Some(headers),
-                        auth_provider,
-                        open_get_stream: Some(false),
-                        ..Default::default()
-                    },
-                )
-                .map_err(|error| error.to_string())?;
-                transport as Arc<dyn pi_rs_mcp::McpTransport>
-            }
-            McpServerConfigResult::Invalid(message) => return Err(message),
-        };
-    let client = pi_rs_mcp::McpClient::new(pi_rs_mcp::McpClientOptions {
-        name: "pi".to_owned(),
-        version: VERSION.to_owned(),
+        }
+    })
+    .await
+}
+
+fn build_stdio_transport(
+    server: &Value,
+    cwd: &Path,
+) -> Result<Arc<dyn pi_rs_mcp::McpTransport>, String> {
+    let transport = pi_rs_mcp::StdioTransport::new(pi_rs_mcp::StdioTransportOptions {
+        command: server
+            .get("command")
+            .and_then(Value::as_str)
+            .ok_or("Missing command")?
+            .to_owned(),
+        args: server
+            .get("args")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect(),
+        cwd: server
+            .get("cwd")
+            .and_then(Value::as_str)
+            .map(|path| cwd.join(path).to_string_lossy().into_owned()),
+        env: string_map(server.get("env")),
         ..Default::default()
     });
-    let result = async {
-        let initialized = client.connect(transport).await?;
-        if initialized.capabilities.tools.is_none() {
-            return Ok::<_, pi_rs_mcp::McpClientError>(Vec::new());
-        }
-        client.list_tools(&Default::default()).await
+    Ok(transport as Arc<dyn pi_rs_mcp::McpTransport>)
+}
+
+async fn build_http_transport(
+    agent_dir: &Path,
+    name: &str,
+    server: &Value,
+    on_challenge: Arc<dyn Fn(&pi_rs_mcp::oauth::OAuthChallenge) + Send + Sync>,
+) -> Result<Arc<dyn pi_rs_mcp::McpTransport>, String> {
+    let url = server["url"].as_str().ok_or("Missing URL")?;
+    let mut headers = string_map(server.get("headers")).unwrap_or_default();
+    for value in headers.values_mut() {
+        *value = crate::core::model_registry::expand_or_literal(value, &IndexMap::new());
     }
-    .await;
-    match result {
-        Ok(tools) => Ok((client, tools)),
-        Err(error) => {
-            client.close().await;
-            Err(error.to_string())
+    let mut auth_provider: Option<Arc<dyn pi_rs_mcp::AuthProvider>> = None;
+    if let Some(provider) = server["auth"]["provider"].as_str() {
+        let runtime = super::auth_command::Runtime::new(agent_dir, true, false)?;
+        if let Some(auth) = runtime
+            .get_auth(provider, None, &Default::default())
+            .await
+            .map_err(|e| e.to_string())?
+            && let Some(key) = auth.auth.api_key
+        {
+            headers.insert("Authorization".to_owned(), format!("Bearer {key}"));
+        }
+    } else if !headers
+        .keys()
+        .any(|key| key.eq_ignore_ascii_case("authorization"))
+    {
+        use pi_rs_mcp::oauth::{McpAuthProviderOptions, create_mcp_auth_provider};
+        let settings = crate::core::mcp_oauth::settings(name, &server["oauth"])?;
+        auth_provider = Some(create_mcp_auth_provider(McpAuthProviderOptions {
+            server_url: url.to_owned(),
+            store: Arc::new(crate::core::mcp_oauth::Store::new(agent_dir, name, url)?),
+            client_name: "pi".to_owned(),
+            client_metadata_documents: None,
+            settings: Arc::new(move || settings.clone()),
+            on_challenge,
+            redirect_url: None,
+        }));
+    }
+    let transport =
+        pi_rs_mcp::StreamableHttpTransport::new(pi_rs_mcp::StreamableHttpTransportOptions {
+            url: server
+                .get("url")
+                .and_then(Value::as_str)
+                .ok_or("Missing URL")?
+                .to_owned(),
+            headers: Some(headers),
+            auth_provider,
+            open_get_stream: Some(false),
+            ..Default::default()
+        })
+        .map_err(|error| error.to_string())?;
+    Ok(transport as Arc<dyn pi_rs_mcp::McpTransport>)
+}
+
+fn configured_timeout_ms(server: &Value) -> u64 {
+    server
+        .get("timeout")
+        .and_then(Value::as_f64)
+        .filter(|seconds| seconds.is_finite() && *seconds > 0.0)
+        .map(|seconds| (seconds * 1_000.0).round() as u64)
+        .filter(|ms| *ms > 0)
+        .unwrap_or(DEFAULT_REQUEST_TIMEOUT_MS)
+}
+
+fn cwd_roots(cwd: &Path) -> Option<pi_rs_mcp::Roots> {
+    let absolute = if cwd.is_absolute() {
+        cwd.to_path_buf()
+    } else {
+        std::env::current_dir().ok()?.join(cwd)
+    };
+    let uri = url::Url::from_file_path(&absolute).ok()?.to_string();
+    let name = absolute
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map(str::to_owned);
+    Some(pi_rs_mcp::Roots::Fixed(vec![pi_rs_mcp::Root {
+        uri,
+        name,
+        extra: Default::default(),
+    }]))
+}
+
+pub(crate) async fn discover_with_transport_factory<F, Fut>(
+    server: &Value,
+    is_http: bool,
+    cwd: &Path,
+    mut make_transport: F,
+) -> Result<(pi_rs_mcp::McpClient, Vec<pi_rs_mcp::Tool>), String>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<Arc<dyn pi_rs_mcp::McpTransport>, String>>,
+{
+    let configured = pi_rs_mcp::protocol_mode_from_value(server.get("protocol"));
+    let timeout_ms = configured_timeout_ms(server);
+    let roots = cwd_roots(cwd);
+    let mut protocol = configured.unwrap_or(pi_rs_mcp::McpProtocolMode::Auto);
+    let mut rejected: Option<pi_rs_mcp::McpClientError> = None;
+
+    loop {
+        let transport = make_transport().await?;
+        let connect_timeout_ms = rejected
+            .as_ref()
+            .map(|_| RESTART_CONNECT_TIMEOUT_MS.min(timeout_ms));
+        let client = pi_rs_mcp::McpClient::new(pi_rs_mcp::McpClientOptions {
+            name: "pi".to_owned(),
+            version: VERSION.to_owned(),
+            protocol: Some(protocol),
+            request_timeout_ms: Some(timeout_ms),
+            connect_timeout_ms,
+            roots: roots.clone(),
+            ..Default::default()
+        });
+        let result = async {
+            let initialized = client.connect(transport).await?;
+            if initialized.capabilities.tools.is_none() {
+                return Ok::<_, pi_rs_mcp::McpClientError>(Vec::new());
+            }
+            client.list_tools(&Default::default()).await
+        }
+        .await;
+        match result {
+            Ok(tools) => return Ok((client, tools)),
+            Err(error) => {
+                client.close().await;
+                // A stdio server that only speaks the stateless revision may exit after rejecting
+                // `initialize` (rmcp servers do), or refuse `server/discover` on that process;
+                // start it once more with that revision. Not after a timeout: that server ignores
+                // requests it does not know.
+                let restart = configured.is_none()
+                    && rejected.is_none()
+                    && !is_http
+                    && matches!(
+                        &error,
+                        pi_rs_mcp::McpClientError::InitializeRejected(init_err)
+                            if !matches!(
+                                *init_err.discover_error,
+                                pi_rs_mcp::McpClientError::Timeout { .. }
+                            )
+                    );
+                if restart {
+                    rejected = Some(error);
+                    protocol = pi_rs_mcp::McpProtocolMode::Stateless20260728;
+                    continue;
+                }
+                let reported = rejected.unwrap_or(error);
+                return Err(reported.to_string());
+            }
         }
     }
 }
@@ -1482,6 +1592,258 @@ mod tests {
         .ok_or_else(|| error.join("\n"))?;
         assert!(parsed.values.contains_key("local"));
         assert!(error.is_empty());
+        Ok(())
+    }
+
+    #[derive(Clone, Copy)]
+    enum StatelessMode {
+        Stay,
+        Exit,
+        Refuse,
+        Ignore,
+    }
+
+    async fn spawn_stateless_transport(
+        requests: Arc<std::sync::Mutex<Vec<String>>>,
+        mode: StatelessMode,
+    ) -> Arc<dyn pi_rs_mcp::McpTransport> {
+        use pi_rs_mcp::{
+            JsonRpcMessage, McpTransport, McpTransportSendOptions, create_in_memory_transport_pair,
+            parse_json_rpc_message,
+        };
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let pair = create_in_memory_transport_pair();
+        let rejected = Arc::new(AtomicBool::new(false));
+        let server = pair.server.clone();
+        pair.server.on_message(Arc::new(move |message| {
+            let JsonRpcMessage::Request(request) = message else {
+                return;
+            };
+            requests
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(request.method.clone());
+            let server = server.clone();
+            let id = request.id.to_json();
+            let method = request.method.clone();
+            let was_rejected = rejected.load(Ordering::SeqCst);
+            if was_rejected && matches!(mode, StatelessMode::Exit) {
+                tokio::spawn(async move {
+                    let _ = server.close().await;
+                });
+                return;
+            }
+            if was_rejected && matches!(mode, StatelessMode::Ignore) {
+                return;
+            }
+            let payload = if was_rejected && matches!(mode, StatelessMode::Refuse) {
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": {
+                        "code": -32600,
+                        "message": "This connection serves the handshake protocol era",
+                    },
+                })
+            } else if method == "initialize" {
+                rejected.store(true, Ordering::SeqCst);
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": {
+                        "code": -32022,
+                        "message": "Unsupported protocol version",
+                        "data": { "supported": ["2026-07-28"] },
+                    },
+                })
+            } else if method == "server/discover" {
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "supportedVersions": ["2026-07-28"],
+                        "capabilities": { "tools": { "listChanged": false } },
+                    },
+                })
+            } else if method == "tools/list" {
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "tools": [{ "name": "echo", "inputSchema": { "type": "object" } }],
+                    },
+                })
+            } else {
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {},
+                })
+            };
+            tokio::spawn(async move {
+                if let Ok(reply) = parse_json_rpc_message(&payload) {
+                    let _ = server
+                        .send(&reply, &McpTransportSendOptions::default())
+                        .await;
+                }
+            });
+        }));
+        let _ = pair.server.start().await;
+        pair.client as Arc<dyn McpTransport>
+    }
+
+    #[tokio::test]
+    async fn discover_supports_protocol_2026_07_28_and_auto_fallback() -> Result<(), String> {
+        let cwd = std::env::temp_dir();
+
+        // Auto (omitted): initialize -> server/discover -> tools/list.
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let reqs = requests.clone();
+        let (client, tools) = discover_with_transport_factory(
+            &serde_json::json!({ "command": "unused" }),
+            false,
+            &cwd,
+            move || {
+                let reqs = reqs.clone();
+                async move { Ok(spawn_stateless_transport(reqs, StatelessMode::Stay).await) }
+            },
+        )
+        .await?;
+        assert_eq!(client.protocol_version().as_deref(), Some("2026-07-28"));
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].name, "echo");
+        assert_eq!(
+            *requests.lock().unwrap_or_else(|e| e.into_inner()),
+            vec!["initialize", "server/discover", "tools/list"]
+        );
+        client.close().await;
+
+        // Pinned to 2026-07-28: skips initialize completely.
+        let pinned_requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let reqs = pinned_requests.clone();
+        let (pinned, _) = discover_with_transport_factory(
+            &serde_json::json!({ "command": "unused", "protocol": "2026-07-28" }),
+            false,
+            &cwd,
+            move || {
+                let reqs = reqs.clone();
+                async move { Ok(spawn_stateless_transport(reqs, StatelessMode::Stay).await) }
+            },
+        )
+        .await?;
+        assert_eq!(pinned.protocol_version().as_deref(), Some("2026-07-28"));
+        assert_eq!(
+            *pinned_requests.lock().unwrap_or_else(|e| e.into_inner()),
+            vec!["server/discover", "tools/list"]
+        );
+        pinned.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn discover_restarts_stdio_once_on_exit_or_refuse_after_initialize_rejection()
+    -> Result<(), String> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let cwd = std::env::temp_dir();
+        for mode in [StatelessMode::Exit, StatelessMode::Refuse] {
+            let opened = Arc::new(AtomicUsize::new(0));
+            let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let opened_cb = opened.clone();
+            let reqs = requests.clone();
+            let (client, tools) = discover_with_transport_factory(
+                &serde_json::json!({ "command": "unused" }),
+                false,
+                &cwd,
+                move || {
+                    opened_cb.fetch_add(1, Ordering::SeqCst);
+                    let reqs = reqs.clone();
+                    async move { Ok(spawn_stateless_transport(reqs, mode).await) }
+                },
+            )
+            .await?;
+            assert_eq!(client.protocol_version().as_deref(), Some("2026-07-28"));
+            assert_eq!(opened.load(Ordering::SeqCst), 2);
+            assert_eq!(tools.len(), 1);
+            assert_eq!(
+                *requests.lock().unwrap_or_else(|e| e.into_inner()),
+                vec![
+                    "initialize",
+                    "server/discover",
+                    "server/discover",
+                    "tools/list"
+                ]
+            );
+            client.close().await;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn discover_reports_first_failure_when_restart_fails_and_skips_restart_on_timeout()
+    -> Result<(), String> {
+        use pi_rs_mcp::McpTransport;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let cwd = std::env::temp_dir();
+
+        // When the restarted process also fails, report the first rejection/refusal error.
+        let opened = Arc::new(AtomicUsize::new(0));
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let opened_cb = opened.clone();
+        let reqs = requests.clone();
+        let err = discover_with_transport_factory(
+            &serde_json::json!({ "command": "unused", "timeout": 0.05 }),
+            false,
+            &cwd,
+            move || {
+                let attempt = opened_cb.fetch_add(1, Ordering::SeqCst);
+                let reqs = reqs.clone();
+                async move {
+                    if attempt == 0 {
+                        Ok(spawn_stateless_transport(reqs, StatelessMode::Refuse).await)
+                    } else {
+                        // Second process ignores server/discover and times out.
+                        let pair = pi_rs_mcp::create_in_memory_transport_pair();
+                        let _ = pair.server.start().await;
+                        Ok(pair.client as Arc<dyn pi_rs_mcp::McpTransport>)
+                    }
+                }
+            },
+        )
+        .await
+        .err()
+        .ok_or("expected failure when restart also fails")?;
+        assert!(
+            err.contains("This connection serves the handshake protocol era"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(opened.load(Ordering::SeqCst), 2);
+
+        // When server/discover times out after initialize rejection, do NOT restart.
+        let timeout_opened = Arc::new(AtomicUsize::new(0));
+        let timeout_reqs = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let opened_cb = timeout_opened.clone();
+        let reqs = timeout_reqs.clone();
+        let err = discover_with_transport_factory(
+            &serde_json::json!({ "command": "unused", "timeout": 0.05 }),
+            false,
+            &cwd,
+            move || {
+                opened_cb.fetch_add(1, Ordering::SeqCst);
+                let reqs = reqs.clone();
+                async move { Ok(spawn_stateless_transport(reqs, StatelessMode::Ignore).await) }
+            },
+        )
+        .await
+        .err()
+        .ok_or("expected timeout error")?;
+        assert!(
+            err.contains("MCP request timed out after 50ms"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(timeout_opened.load(Ordering::SeqCst), 1);
         Ok(())
     }
 }
