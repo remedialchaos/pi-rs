@@ -293,6 +293,9 @@ pub async fn request_dev_restart(
     origin: &str,
     cookie: &str,
 ) -> Result<String, String> {
+    #[cfg(not(unix))]
+    let _ = (local, data_dir);
+
     #[cfg(unix)]
     if local
         && let Some(dir) = data_dir

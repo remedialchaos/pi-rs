@@ -189,6 +189,7 @@ pub(super) fn facet() -> Result<Facet> {
         host.serve(
             service_contract.clone(),
             move |_, _, object| {
+                #[cfg(unix)]
                 if let Some(service) = srv.upgrade() {
                     let rehydrate_service = service;
                     tokio::spawn(async move {
