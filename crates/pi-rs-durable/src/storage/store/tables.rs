@@ -1,6 +1,7 @@
 use pi_rs_chord::{
     Error, Result,
     contracts::schema,
+    sqlite::BOUND_LIMIT,
     store::{ColumnRecord, ColumnType, JsonColumn, StoreWrite, TableDefinition, TableState},
 };
 use rusqlite::{Connection, OptionalExtension, params_from_iter, types::Value as SqlValue};
@@ -8,6 +9,8 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use crate::storage_types::{ScanOrder, StoredEntry};
+
+use super::QueryConn;
 
 pub(super) struct Tables {
     pub ids: Table,
@@ -167,13 +170,16 @@ impl Table {
         self.put(owner, json!({"id": id, "record_type": kind}))
     }
 
-    pub fn record_type(&self, c: &Connection, id: i64) -> Result<Option<String>> {
-        Ok(c.prepare_cached(&format!(
-            "SELECT record_type FROM \"{}\" WHERE id=?",
-            self.name
-        ))?
-        .query_row([id], |r| r.get(0))
-        .optional()?)
+    pub fn record_type(&self, c: &impl QueryConn, id: i64) -> Result<Option<String>> {
+        let rows = c.query_rows(
+            &format!("SELECT record_type FROM \"{}\" WHERE id=?", self.name),
+            vec![SqlValue::Integer(id)],
+        )?;
+        match rows.into_iter().next().and_then(|mut r| r.pop()) {
+            None | Some(SqlValue::Null) => Ok(None),
+            Some(SqlValue::Text(text)) => Ok(Some(text)),
+            Some(_) => Err(Error::Invalid("Invalid record_type column value".into())),
+        }
     }
 
     pub fn highest_id(&self, c: &Connection) -> Result<Option<i64>> {
@@ -286,9 +292,10 @@ impl Conditions {
             sql.push_str(clause);
         }
         sql.push_str(match order {
-            ScanOrder::Ascending => " ORDER BY id ASC LIMIT ?",
-            ScanOrder::Descending => " ORDER BY id DESC LIMIT ?",
+            ScanOrder::Ascending => " ORDER BY id ASC ",
+            ScanOrder::Descending => " ORDER BY id DESC ",
         });
+        sql.push_str(BOUND_LIMIT);
         sql
     }
 

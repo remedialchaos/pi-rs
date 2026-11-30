@@ -130,3 +130,74 @@ async fn migrations_rollback_bootstrap_reject_gaps_and_keep_independent_historie
     assert_eq!(values, ("kept".into(), 0));
     db.close().await
 }
+
+#[tokio::test]
+async fn bound_limit_limits_rows_without_repreparing_statement() -> Result<()> {
+    use pi_rs_chord::sqlite::BOUND_LIMIT;
+    use rusqlite::StatementStatus;
+
+    let db = SqliteDatabase::open(":memory:", Options::default()).await?;
+    db.exec("CREATE TABLE numbers (n INTEGER PRIMARY KEY)")
+        .await?;
+    for n in 0_i64..10 {
+        db.run("INSERT INTO numbers VALUES (?)", vec![n.into()])
+            .await?;
+    }
+
+    let select_bare = "SELECT n FROM numbers WHERE n >= ? ORDER BY n LIMIT ?";
+    let select_bound = format!("SELECT n FROM numbers WHERE n >= ? ORDER BY n {BOUND_LIMIT}");
+
+    let (rows_2, rows_all, rows_zero_bound, rows_zero_bare, bound_reprepares, bare_reprepares) = db
+        .call(move |c| {
+            let run_limit = |sql: &str, from: i64, limit: i64| -> Result<Vec<i64>> {
+                let mut stmt = c.prepare_cached(sql)?;
+                let mut rows = stmt.query([from, limit])?;
+                let mut out = Vec::new();
+                while let Some(row) = rows.next()? {
+                    out.push(row.get(0)?);
+                }
+                Ok(out)
+            };
+            let rows_2 = run_limit(&select_bound, 4, 2)?;
+            let rows_all = run_limit(&select_bound, 4, -1)?;
+            let rows_zero_bound = run_limit(&select_bound, 4, 0)?;
+            let rows_zero_bare = run_limit(select_bare, 4, 0)?;
+
+            // Warm both statements once, then reset RePrepare counters and run with varying limits.
+            let _ = run_limit(&select_bound, 0, 1)?;
+            let _ = run_limit(select_bare, 0, 1)?;
+            let _ = c
+                .prepare_cached(&select_bound)?
+                .reset_status(StatementStatus::RePrepare);
+            let _ = c
+                .prepare_cached(select_bare)?
+                .reset_status(StatementStatus::RePrepare);
+
+            for limit in [1_i64, 1, 5, -1] {
+                let _ = run_limit(&select_bound, 0, limit)?;
+                let _ = run_limit(select_bare, 0, limit)?;
+            }
+            let bound_reprepares = c
+                .prepare_cached(&select_bound)?
+                .get_status(StatementStatus::RePrepare);
+            let bare_reprepares = c
+                .prepare_cached(select_bare)?
+                .get_status(StatementStatus::RePrepare);
+            Ok((
+                rows_2,
+                rows_all,
+                rows_zero_bound,
+                rows_zero_bare,
+                bound_reprepares,
+                bare_reprepares,
+            ))
+        })
+        .await?;
+
+    assert_eq!(rows_2, vec![4, 5]);
+    assert_eq!(rows_all, vec![4, 5, 6, 7, 8, 9]);
+    assert_eq!(rows_zero_bound, rows_zero_bare);
+    assert_eq!(bound_reprepares, 0);
+    assert_eq!(bare_reprepares, 4);
+    db.close().await
+}

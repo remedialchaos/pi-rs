@@ -896,6 +896,9 @@ impl Job {
             }
         }
     }
+    pub(crate) fn stop_signal(&self) -> Option<crate::context::AbortSignal> {
+        self.0.stop.abort_signal()
+    }
     pub async fn close(&self, reason: &str) -> Result<()> {
         let _line = self.0.line.lock().await;
         {

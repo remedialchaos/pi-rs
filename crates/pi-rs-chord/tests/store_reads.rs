@@ -337,3 +337,232 @@ async fn live_windows_reuse_unchanged_rows_switch_atomically_and_close() -> Resu
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     db.close().await
 }
+
+#[tokio::test]
+async fn shared_reads_separate_cursors_through_bounds_and_paged_flag() -> Result<()> {
+    use pi_rs_chord::{
+        json::JsonValue,
+        store::shared_read::{DecodeRow, ReadOutcome, SharedReads, shared_read_key},
+    };
+
+    let db = SqliteDatabase::open(":memory:", Options::default()).await?;
+    let engine = StoreEngine::open(db.clone()).await?;
+    let table = items()?;
+    let mut writes = table.declaration("app")?;
+    for (id, n) in [("a", 1), ("b", 2), ("c", 3), ("d", 4)] {
+        writes.push(table.put("app", json!({"id": id, "group_id": "g", "n": n}))?);
+    }
+    engine.commit(writes).await?;
+
+    let args_ab = JsonValue::parse(r#"{"a":1,"b":2}"#)?;
+    let args_ba = JsonValue::parse(r#"{"b":2,"a":1}"#)?;
+
+    let first_page = LiveShape::Rows {
+        range: ReadRange {
+            after: None,
+            through: None,
+            limit: 2,
+        },
+        paged: false,
+    };
+    let after_a = LiveShape::Rows {
+        range: ReadRange {
+            after: Some(vec![SqlValue::Text("a".into())]),
+            through: None,
+            limit: 2,
+        },
+        paged: false,
+    };
+    let through_b = LiveShape::Rows {
+        range: ReadRange {
+            after: None,
+            through: Some(vec![SqlValue::Text("b".into())]),
+            limit: 2,
+        },
+        paged: false,
+    };
+    let paged_first = LiveShape::Rows {
+        range: ReadRange {
+            after: None,
+            through: None,
+            limit: 2,
+        },
+        paged: true,
+    };
+    let typed_int = LiveShape::Rows {
+        range: ReadRange {
+            after: Some(vec![SqlValue::Integer(1)]),
+            through: None,
+            limit: 2,
+        },
+        paged: false,
+    };
+    let typed_str = LiveShape::Rows {
+        range: ReadRange {
+            after: Some(vec![SqlValue::Text("1".into())]),
+            through: None,
+            limit: 2,
+        },
+        paged: false,
+    };
+
+    // Identical shape with reordered JSON object keys shares one key.
+    assert_eq!(
+        shared_read_key(&after_a, &args_ab)?,
+        shared_read_key(&after_a, &args_ba)?
+    );
+    // Distinct cursors, through bounds, paged flags, and SQL value types never collide.
+    let distinct = [
+        shared_read_key(&first_page, &args_ab)?,
+        shared_read_key(&after_a, &args_ab)?,
+        shared_read_key(&through_b, &args_ab)?,
+        shared_read_key(&paged_first, &args_ab)?,
+        shared_read_key(&typed_int, &args_ab)?,
+        shared_read_key(&typed_str, &args_ab)?,
+    ];
+    let unique: std::collections::HashSet<&String> = distinct.iter().collect();
+    assert_eq!(unique.len(), distinct.len());
+
+    let shared = SharedReads::new(engine.clone());
+    let make_build = || {
+        let p = plan(Query::new("app", table.clone())?)?;
+        let decode: DecodeRow = Arc::new(|row, _| {
+            let id = match row.get("id") {
+                Some(SqlValue::Text(s)) => s.clone(),
+                _ => String::new(),
+            };
+            Ok(JsonValue::String(id.into()))
+        });
+        Ok::<_, pi_rs_chord::Error>((p, decode))
+    };
+
+    let r_first = shared.get_or_open(&args_ab, first_page, make_build)?;
+    let r_after = shared.get_or_open(&args_ab, after_a, make_build)?;
+    let r_through = shared.get_or_open(&args_ab, through_b, make_build)?;
+    let r_paged = shared.get_or_open(&args_ab, paged_first, make_build)?;
+
+    assert!(!Arc::ptr_eq(&r_first, &r_after));
+    assert!(!Arc::ptr_eq(&r_first, &r_through));
+    assert!(!Arc::ptr_eq(&r_first, &r_paged));
+    assert!(!Arc::ptr_eq(&r_after, &r_paged));
+    assert_eq!(shared.active_count(), 4);
+
+    let capture = |read: &Arc<pi_rs_chord::store::shared_read::SharedRead>| -> Result<(
+        Arc<Mutex<Option<JsonValue>>>,
+        pi_rs_chord::store::shared_read::SharedSubscription,
+    )> {
+        let slot = Arc::new(Mutex::new(None));
+        let out = slot.clone();
+        let sub = read.subscribe(
+            move |outcome, _| {
+                if let ReadOutcome::Value(rev) = outcome {
+                    *out.lock().unwrap_or_else(|e| e.into_inner()) = Some(rev.to_json());
+                }
+            },
+            &Context::background(),
+        )?;
+        Ok((slot, sub))
+    };
+
+    let (v_first, mut s_first) = capture(&r_first)?;
+    let (v_after, mut s_after) = capture(&r_after)?;
+    let (v_through, mut s_through) = capture(&r_through)?;
+    let (v_paged, mut s_paged) = capture(&r_paged)?;
+    s_first.settled().await;
+    s_after.settled().await;
+    s_through.settled().await;
+    s_paged.settled().await;
+
+    let read_val = |slot: &Arc<Mutex<Option<JsonValue>>>| -> Result<serde_json::Value> {
+        slot.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .ok_or(pi_rs_chord::Error::Closed)?
+            .to_serde()
+    };
+    assert_eq!(read_val(&v_first)?, json!(["a", "b"]));
+    assert_eq!(read_val(&v_after)?, json!(["b", "c"]));
+    assert_eq!(read_val(&v_through)?, json!(["a", "b"]));
+    assert_eq!(
+        read_val(&v_paged)?,
+        json!({"rows": ["a", "b"], "more": true})
+    );
+
+    drop(s_first);
+    drop(s_after);
+    drop(s_through);
+    drop(s_paged);
+    assert_eq!(shared.active_count(), 0);
+    db.close().await
+}
+
+#[tokio::test]
+async fn read_plan_query_and_outbox_use_bound_limit_without_repreparing() -> Result<()> {
+    use pi_rs_chord::{sqlite::BOUND_LIMIT, store};
+    use rusqlite::StatementStatus;
+
+    let db = SqliteDatabase::open(":memory:", Options::default()).await?;
+    let engine = StoreEngine::open_with_outbox(db.clone(), true).await?;
+    let table = items()?;
+    engine.commit(table.declaration("app")?).await?;
+    for (id, n) in [("a", 1), ("b", 2), ("c", 3), ("d", 4)] {
+        engine
+            .commit(vec![
+                table.put("app", json!({"id": id, "group_id": "g", "n": n}))?,
+            ])
+            .await?;
+    }
+
+    // ReadPlan::select emits BOUND_LIMIT (LIMIT +?) and never bare LIMIT ?.
+    let rp = plan(Query::new("app", table.clone())?)?;
+    let stmt = rp.select(&ReadRange {
+        limit: 2,
+        ..Default::default()
+    })?;
+    assert!(stmt.sql.contains(BOUND_LIMIT), "sql: {}", stmt.sql);
+    assert!(!stmt.sql.contains("LIMIT ?"), "sql: {}", stmt.sql);
+
+    // Query::statement (via StoreEngine::read) uses BOUND_LIMIT and does not reprepare across limits.
+    for limit in [1, 2, 3, 2] {
+        let page = engine
+            .read(Query::new("app", table.clone())?.with_limit(limit)?)
+            .await?;
+        assert_eq!(page.rows.len(), limit);
+    }
+    let (page_runs, page_reprepares) = db
+        .call(move |c| {
+            let sql = format!(
+                "SELECT \"id\", \"group_id\", \"n\" FROM \"app:items\" ORDER BY \"id\" ASC {BOUND_LIMIT}"
+            );
+            let s = c.prepare_cached(&sql)?;
+            Ok((
+                s.get_status(StatementStatus::Run),
+                s.get_status(StatementStatus::RePrepare),
+            ))
+        })
+        .await?;
+    assert_eq!(page_runs, 4);
+    assert_eq!(page_reprepares, 0);
+
+    // Outbox reads use BOUND_LIMIT and do not reprepare across varying limits.
+    for limit in [1, 2, 5, 1] {
+        let commits = store::read_outbox(&db, 0, limit).await?;
+        assert!(!commits.is_empty());
+    }
+    let (outbox_runs, outbox_reprepares) = db
+        .call(move |c| {
+            let sql = format!(
+                "SELECT seq,format,next_id,writes FROM chord_outbox WHERE seq>? ORDER BY seq {BOUND_LIMIT}"
+            );
+            let s = c.prepare_cached(&sql)?;
+            Ok((
+                s.get_status(StatementStatus::Run),
+                s.get_status(StatementStatus::RePrepare),
+            ))
+        })
+        .await?;
+    assert_eq!(outbox_runs, 4);
+    assert_eq!(outbox_reprepares, 0);
+
+    db.close().await
+}

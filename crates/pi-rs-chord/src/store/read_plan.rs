@@ -4,7 +4,7 @@ use super::{
     expression::{ExistsNode, render_where},
     table::{SAFE, invalid, quote, scalar},
 };
-use crate::Result;
+use crate::{Result, sqlite::BOUND_LIMIT};
 use indexmap::{IndexMap, IndexSet};
 use rusqlite::{Connection, params_from_iter, types::Value as SqlValue};
 use std::{
@@ -677,7 +677,7 @@ impl ReadPlan {
         );
         let sql = self.cached(key, || {
             format!(
-                "SELECT {} FROM {}{filter} ORDER BY {} LIMIT ?",
+                "SELECT {} FROM {}{filter} ORDER BY {} {BOUND_LIMIT}",
                 self.select,
                 self.from,
                 self.query

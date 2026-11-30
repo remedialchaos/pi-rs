@@ -207,7 +207,8 @@ impl Host {
                 .served
                 .clone()
                 .ok_or_else(|| ChordError::new("unavailable", "no provider serves this object"))?;
-            let (context, cancel) = host.0.context.with_cancel();
+            let (attempt_signal, cancel) = AbortSignal::new();
+            let context = host.0.context.with_abort_signal(attempt_signal.clone());
             let mut declaration =
                 ObjectSelf::new(host.clone(), object.clone(), served.clone(), false);
             let mut object_granted = no_grants();
@@ -269,6 +270,21 @@ impl Host {
                 .attempt
                 .take()
                 .ok_or_else(|| Error::Invalid("activation has no document attempt".into()))?;
+            if let Some(host_signal) = host.0.context.abort_signal() {
+                attempt.token().ends_with(host_signal);
+            }
+            struct ClearActivating(Arc<Object>);
+            impl Drop for ClearActivating {
+                fn drop(&mut self) {
+                    lock(&self.0.state).activating_cancel = None;
+                }
+            }
+            lock(&object.state).activating_cancel = Some((
+                attempt_signal.clone(),
+                cancel.clone(),
+                attempt.token().clone(),
+            ));
+            let clear_activating = ClearActivating(object.clone());
             let caller = Caller {
                 principal: object
                     .principal
@@ -345,10 +361,12 @@ impl Host {
                 Ok(jobs)
             }
             .await;
+            drop(clear_activating);
             opening.settle();
             let jobs = match preparation {
                 Ok(jobs) => jobs,
                 Err(error) => {
+                    attempt.token().ends_with(attempt_signal.clone());
                     cancel.cancel("activation failed");
                     object.documents.fence(attempt.token());
                     for dependency in declaration.dependencies {
@@ -365,6 +383,7 @@ impl Host {
                 }
             };
             let (changed, _) = watch::channel(0);
+            let (routine_signal, routine_cancel) = AbortSignal::new();
             let instance = Arc::new(Instance {
                 id: uuid_v7()?,
                 served: served.clone(),
@@ -372,7 +391,10 @@ impl Host {
                 granted: object_granted.clone(),
                 admitted_value: declaration.admitted.clone(),
                 context: context.clone(),
+                attempt_signal,
                 cancel,
+                routine_signal,
+                routine_cancel,
                 cancel_error: Mutex::new(None),
                 calls: AtomicUsize::new(0),
                 changed,
@@ -442,12 +464,15 @@ impl Host {
                 let host = host.clone();
                 let object = object.clone();
                 let instance = instance.clone();
+                let routine_context = instance
+                    .context
+                    .with_abort_signal(instance.routine_signal.clone());
                 tokio::spawn(async move {
                     let mut delay = None;
                     loop {
                         let ctx = Ctx::new(
                             &host,
-                            instance.context.clone(),
+                            routine_context.clone(),
                             Caller {
                                 principal: object
                                     .principal
@@ -462,6 +487,9 @@ impl Host {
                         match result {
                             Ok(Ok(())) | Err(_) => break,
                             Ok(Err(error)) => {
+                                if routine_context.is_aborted() {
+                                    break;
+                                }
                                 (host.0.options.on_error)(HostError {
                                     kind: "routine_failed".into(),
                                     plugin: Some(instance.served.plugin.clone()),
@@ -470,8 +498,7 @@ impl Host {
                                 });
                                 let wait = next_delay(delay);
                                 delay = Some(wait);
-                                if instance
-                                    .context
+                                if routine_context
                                     .await_with(tokio::time::sleep(Duration::from_millis(wait)))
                                     .await
                                     .is_err()
@@ -523,6 +550,10 @@ impl Host {
         };
         if let Some(instance) = previous {
             *lock(&instance.cancel_error) = Some(cancel_reason);
+            instance
+                .doc_attempt
+                .token()
+                .ends_with(instance.attempt_signal.clone());
             instance.cancel.cancel("admission changed");
         }
         object.moved()?;
@@ -538,6 +569,15 @@ impl Host {
         let host = self.clone();
         let reason = reason.to_string();
         Box::pin(async move {
+            instance
+                .doc_attempt
+                .token()
+                .ends_with(instance.routine_signal.clone());
+            instance.routine_cancel.cancel(if reason == "restart" {
+                "reloaded"
+            } else {
+                &reason
+            });
             let mut changes = instance.changed.subscribe();
             let drained = async {
                 loop {
@@ -551,6 +591,15 @@ impl Host {
                 }
             };
             let _ = tokio::time::timeout(bound, drained).await;
+            instance
+                .doc_attempt
+                .token()
+                .ends_with(instance.attempt_signal.clone());
+            for job in &instance.jobs {
+                if let Some(signal) = job.stop_signal() {
+                    instance.doc_attempt.token().ends_with(signal);
+                }
+            }
             instance.cancel.cancel(&reason);
             object.documents.fence(instance.doc_attempt.token());
             for job in &instance.jobs {
@@ -643,7 +692,7 @@ impl Host {
     fn end_object_with(&self, object: Arc<Object>, error: ChordError) -> SyncFuture<()> {
         let host = self.clone();
         let reason = error.message.clone();
-        let instances = {
+        let (instances, activating) = {
             let mut state = lock(&object.state);
             if matches!(state.phase, RefState::Ended { .. }) {
                 return Box::pin(async { Ok(()) });
@@ -651,13 +700,34 @@ impl Host {
             state.generation += 1;
             state.activating = false;
             state.phase = RefState::Ended { error };
-            state
-                .attempt
-                .take()
-                .into_iter()
-                .chain(state.old.take())
-                .collect::<Vec<_>>()
+            (
+                state
+                    .attempt
+                    .take()
+                    .into_iter()
+                    .chain(state.old.take())
+                    .collect::<Vec<_>>(),
+                state.activating_cancel.take(),
+            )
         };
+        if let Some((signal, cancel, token)) = activating {
+            token.ends_with(signal);
+            cancel.cancel(&reason);
+            object.documents.fence(&token);
+        }
+        // Abandon attempts before ending references so linked call contexts see the attempt's
+        // own end as their abort origin rather than a caller's release (ERNDL-1190).
+        for instance in &instances {
+            instance
+                .doc_attempt
+                .token()
+                .ends_with(instance.attempt_signal.clone());
+            instance
+                .doc_attempt
+                .token()
+                .ends_with(instance.routine_signal.clone());
+            instance.cancel.cancel(&reason);
+        }
         {
             let mut state = lock(&host.0.state);
             if state
@@ -893,12 +963,10 @@ impl Held {
             .ok_or_else(|| ChordError::invalid("member", "method is not declared", None))?;
         crate::data::Validator::compile(&schema.args.schema.to_serde()?)?
             .check(&args.to_serde()?, "args")?;
-        let signals = up
-            .context
-            .abort_signal()
-            .into_iter()
-            .chain(instance.context.abort_signal());
-        let context = up.context.with_abort_signal(AbortSignal::any(signals));
+        let context = match instance.context.abort_signal() {
+            Some(signal) => up.context.with_abort_signal(signal),
+            None => up.context.clone(),
+        };
         let mut chain = up.old_chain.clone();
         chain.push(instance.id.clone());
         let ctx = Ctx::new(

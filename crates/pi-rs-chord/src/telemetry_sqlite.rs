@@ -1,7 +1,7 @@
 //! SQLite telemetry v2. Fallible inherent reads preserve storage errors that the current telemetry trait cannot carry.
 use crate::{
     Error, Result,
-    sqlite::{Migration, SqliteDatabase, SqliteFuture, apply_migrations_in},
+    sqlite::{BOUND_LIMIT, Migration, SqliteDatabase, SqliteFuture, apply_migrations_in},
     telemetry_ingest::{TelemetryBatch, series_key, sorted_attributes},
 };
 use pi_rs_telemetry::{
@@ -155,7 +155,7 @@ pub fn find_traces(db: &SqliteDatabase, query: TraceQuery) -> SqliteFuture<Trace
     if query.errors{conditions.push("EXISTS(SELECT 1 FROM telemetry_spans WHERE trace_id=heads.trace_id AND json_extract(status,'$.status')='error')".into());}
     if !query.attributes.is_empty(){conditions.push(format!("EXISTS(SELECT 1 FROM telemetry_spans candidate WHERE candidate.trace_id=heads.trace_id AND {})",attribute_sql(&query.attributes,"candidate.attributes",&mut params)));}
     if let Some(cursor)=query.cursor{let(time,id):(f64,String)=serde_json::from_str(&cursor)?;conditions.push("(started_us<? OR (started_us=? AND trace_id>?))".into());params.extend([SqlValue::Real(time),SqlValue::Real(time),SqlValue::Text(id)]);}
-    params.push(SqlValue::Integer(limit as i64+1));let condition=if conditions.is_empty(){"1".into()}else{conditions.join(" AND ")};let sql=format!("WITH heads AS(SELECT trace_id,min(started_us) started_us FROM telemetry_spans GROUP BY trace_id) SELECT * FROM heads WHERE {condition} ORDER BY started_us DESC,trace_id LIMIT ?");
+    params.push(SqlValue::Integer(limit as i64+1));let condition=if conditions.is_empty(){"1".into()}else{conditions.join(" AND ")};let sql=format!("WITH heads AS(SELECT trace_id,min(started_us) started_us FROM telemetry_spans GROUP BY trace_id) SELECT * FROM heads WHERE {condition} ORDER BY started_us DESC,trace_id {BOUND_LIMIT}");
     let mut statement=db.prepare_cached(&sql)?;let mut heads=statement.query_map(params_from_iter(params),|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?)))?.collect::<std::result::Result<Vec<_>,_>>()?;let more=heads.len()>limit;if more{heads.pop();}
     let cursor=if more{heads.last().map(|(id,time)|crate::json::stringify(&json!([time,id]))).transpose()?}else{None};let mut traces=Vec::new();for(id,_)in heads{if let Some(trace)=trace_in(db,&id)?{traces.push(trace);}}Ok(TracePage{traces,cursor})
 })

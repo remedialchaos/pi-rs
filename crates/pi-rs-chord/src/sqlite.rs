@@ -11,6 +11,10 @@ use std::{
 use tokio::sync::oneshot;
 
 pub use rusqlite::types::Value as SqliteValue;
+/// A statement's limit as a parameter: `LIMIT +?`. SQLite's planner reads the value bound to a
+/// bare `LIMIT ?`, expiring the prepared statement on every bind; the unary plus keeps the limit
+/// opaque to the planner so the statement is prepared once (ERNDL-1297).
+pub const BOUND_LIMIT: &str = "LIMIT +?";
 pub type SqliteFuture<T> = Pin<Box<dyn Future<Output = Result<T>> + Send>>;
 type Operation = Box<dyn FnOnce(&mut Option<Connection>) + Send>;
 

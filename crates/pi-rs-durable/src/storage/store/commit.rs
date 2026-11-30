@@ -18,7 +18,7 @@ use crate::{
 };
 
 use super::{
-    checked_id, documents, number,
+    QueryConn, checked_id, documents, number,
     tables::{Table, Tables, encode_indexed},
     unsigned,
 };
@@ -43,9 +43,9 @@ pub(super) fn mint(c: &Connection) -> Result<Id> {
 }
 
 pub(super) struct StagedSeries {
-    batches: Vec<Batch>,
-    highest: i64,
-    refused: Option<StorageError>,
+    pub(super) batches: Vec<Batch>,
+    pub(super) highest: i64,
+    pub(super) refused: Option<StorageError>,
 }
 
 pub(super) fn stage(tables: &Tables, owner: &str, batches: &[Vec<StorageWrite>]) -> StagedSeries {
@@ -146,7 +146,7 @@ enum Initial {
 }
 
 #[derive(Default)]
-struct Batch {
+pub(super) struct Batch {
     claims: Vec<(i64, Kind)>,
     rows: Vec<(i64, Kind, StoreWrite)>,
     documents: IndexMap<i64, Actions>,
@@ -271,9 +271,9 @@ impl Batch {
         Ok(())
     }
 
-    fn check(
+    pub(super) fn check(
         self,
-        c: &Connection,
+        c: &impl QueryConn,
         tables: &Tables,
         owner: &str,
         seq: i64,
@@ -406,7 +406,7 @@ fn repeated_content(id: DocumentId) -> Error {
 }
 
 fn copy_base(
-    c: &Connection,
+    c: &impl QueryConn,
     owner: &str,
     record: &DocumentCreate,
     source: DocumentCopySource,

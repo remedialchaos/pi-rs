@@ -15,6 +15,10 @@ use std::{
     fs::{self, File},
     io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex, Weak,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 pub const LOG_VERSION: u32 = 2;
 pub const LOG_START: u64 = 0;
@@ -236,13 +240,91 @@ pub fn check_session_id(id: &str) -> Result<&str> {
     }
     Ok(id)
 }
+static NEXT_TMP: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Serialize, Deserialize)]
+struct HeadFile {
+    head: u64,
+}
+
+trait SyncFileOps: Send + Sync {
+    fn flush_file(&self, file: &File, path: &Path) -> std::io::Result<()>;
+    fn rename_file(&self, source: &Path, destination: &Path) -> std::io::Result<()>;
+}
+
+struct RealFileOps;
+
+impl SyncFileOps for RealFileOps {
+    fn flush_file(&self, file: &File, _path: &Path) -> std::io::Result<()> {
+        file.sync_all()
+    }
+    fn rename_file(&self, source: &Path, destination: &Path) -> std::io::Result<()> {
+        fs::rename(source, destination)
+    }
+}
+
+type SessionLocks = Arc<Mutex<HashMap<String, Weak<Mutex<()>>>>>;
+
+struct SessionGuard {
+    locks: SessionLocks,
+    id: String,
+    lock: Arc<Mutex<()>>,
+}
+
+impl SessionGuard {
+    fn acquire(locks: &SessionLocks, id: &str) -> Self {
+        let lock = {
+            let mut map = crate::context::lock(locks);
+            if let Some(existing) = map.get(id).and_then(Weak::upgrade) {
+                existing
+            } else {
+                let created = Arc::new(Mutex::new(()));
+                map.insert(id.to_owned(), Arc::downgrade(&created));
+                created
+            }
+        };
+        Self {
+            locks: locks.clone(),
+            id: id.to_owned(),
+            lock,
+        }
+    }
+}
+
+impl Drop for SessionGuard {
+    fn drop(&mut self) {
+        let mut map = crate::context::lock(&self.locks);
+        if Arc::strong_count(&self.lock) == 1
+            && map
+                .get(&self.id)
+                .is_some_and(|w| w.ptr_eq(&Arc::downgrade(&self.lock)))
+        {
+            map.remove(&self.id);
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct FileSystemSyncRemote {
     root: PathBuf,
+    creating: SessionLocks,
+    ops: Arc<dyn SyncFileOps>,
 }
 impl FileSystemSyncRemote {
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
+        Self {
+            root: root.into(),
+            creating: Arc::new(Mutex::new(HashMap::new())),
+            ops: Arc::new(RealFileOps),
+        }
+    }
+    #[cfg(test)]
+    fn with_ops(root: impl Into<PathBuf>, ops: Arc<dyn SyncFileOps>) -> Self {
+        Self {
+            root: root.into(),
+            creating: Arc::new(Mutex::new(HashMap::new())),
+            ops,
+        }
     }
     fn path(&self, id: &str, directory: &str, name: &str) -> Result<PathBuf> {
         Ok(self
@@ -265,12 +347,14 @@ impl FileSystemSyncRemote {
             .parent()
             .ok_or_else(|| invalid("sync: file has no parent"))?;
         fs::create_dir_all(directory)?;
-        let temporary = directory.join(format!("{name}.tmp"));
+        let seq = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
+        let temporary = directory.join(format!(".{name}.{seq}.tmp"));
         let result = (|| {
             let mut writer = File::create(&temporary)?;
             std::io::copy(&mut body, &mut writer)?;
+            self.ops.flush_file(&writer, &temporary)?;
             drop(writer);
-            fs::rename(&temporary, &path)?;
+            self.ops.rename_file(&temporary, &path)?;
             Ok(())
         })();
         if result.is_err() {
@@ -283,6 +367,20 @@ impl FileSystemSyncRemote {
             .map(|v| serde_json::from_slice(&v).map_err(Error::from))
             .transpose()
     }
+    fn head(&self, id: &str) -> Result<u64> {
+        let mut at = match self.read(id, "", "head.json")? {
+            Some(bytes) => serde_json::from_slice::<HeadFile>(&bytes)?.head,
+            None => LOG_START,
+        };
+        let mut seen = HashSet::new();
+        while let Some(next) = self.slot(id, at)? {
+            if !seen.insert(at) || next.to <= at {
+                return Err(invalid("sync: cyclic or non-increasing history"));
+            }
+            at = next.to;
+        }
+        Ok(at)
+    }
     pub fn put_batch(
         &self,
         id: &str,
@@ -292,13 +390,16 @@ impl FileSystemSyncRemote {
         body: impl Read,
         archive: bool,
     ) -> Result<PutBatchResult> {
+        check_session_id(id)?;
+        let session = SessionGuard::acquire(&self.creating, id);
+        let _lock = crate::context::lock(&session.lock);
         if let Some(existing) = self.slot(id, after)? {
             return Ok(PutBatchResult::Exists {
                 to: existing.to,
                 device: existing.device,
             });
         }
-        let head = remote_head(&self.list(id)?)?;
+        let head = self.head(id)?;
         if after != head {
             return Ok(PutBatchResult::NotHead { head });
         }
@@ -312,6 +413,8 @@ impl FileSystemSyncRemote {
         };
         let bytes = serde_json::to_vec(&slot)?;
         self.write(id, "slots", &format!("{after:016}.json"), bytes.as_slice())?;
+        let head_bytes = serde_json::to_vec(&HeadFile { head: to })?;
+        self.write(id, "", "head.json", head_bytes.as_slice())?;
         Ok(PutBatchResult::Created)
     }
     fn open(&self, id: &str, directory: &str, name: &str) -> Result<Option<File>> {
@@ -397,7 +500,7 @@ impl FileSystemSyncRemote {
         let mut result = Vec::new();
         for name in names {
             if check_session_id(&name).is_ok() && self.root.join(&name).is_dir() {
-                let head = remote_head(&self.list(&name)?)?;
+                let head = self.head(&name)?;
                 let meta = self.get_meta(&name)?;
                 result.push((name, head, meta));
             }
@@ -418,5 +521,54 @@ fn remove_optional(path: &Path) -> Result<()> {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct RecordingOps {
+        events: Mutex<Vec<(String, PathBuf)>>,
+    }
+
+    impl SyncFileOps for RecordingOps {
+        fn flush_file(&self, file: &File, path: &Path) -> std::io::Result<()> {
+            crate::context::lock(&self.events).push(("flush".into(), path.to_path_buf()));
+            file.sync_all()
+        }
+        fn rename_file(&self, source: &Path, destination: &Path) -> std::io::Result<()> {
+            crate::context::lock(&self.events).push(("rename".into(), source.to_path_buf()));
+            fs::rename(source, destination)
+        }
+    }
+
+    #[test]
+    fn filesystem_remote_flushes_every_file_before_rename() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let ops = Arc::new(RecordingOps {
+            events: Mutex::new(Vec::new()),
+        });
+        let remote = FileSystemSyncRemote::with_ops(dir.path(), ops.clone());
+        let result = remote.put_batch("session", 0, 5, "laptop", &[1_u8, 2, 3][..], false)?;
+        assert_eq!(result, PutBatchResult::Created);
+
+        let events = crate::context::lock(&ops.events).clone();
+        let renamed: Vec<(usize, &PathBuf)> = events
+            .iter()
+            .enumerate()
+            .filter(|(_, (op, _))| op == "rename")
+            .map(|(i, (_, path))| (i, path))
+            .collect();
+        // Body, slot, and head.json.
+        assert_eq!(renamed.len(), 3);
+        for (rename_idx, path) in renamed {
+            let flush_idx = events.iter().position(|(op, p)| op == "flush" && p == path);
+            assert!(
+                flush_idx.is_some_and(|idx| idx < rename_idx),
+                "expected flush before rename for {path:?}, events: {events:?}"
+            );
+        }
+        Ok(())
     }
 }

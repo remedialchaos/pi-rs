@@ -21,6 +21,7 @@ struct State<T> {
     error: Option<String>,
     ended: Option<String>,
     shown: Option<std::result::Result<T, String>>,
+    force_deliver: bool,
     listed: bool,
     watches: HashMap<u64, NativeWatch<T>>,
     observers: HashMap<u64, Observer<T>>,
@@ -67,6 +68,7 @@ impl<T: Clone + Send + 'static> NativeSource<T> {
                 error: None,
                 ended: None,
                 shown: None,
+                force_deliver: false,
                 listed: false,
                 watches: HashMap::new(),
                 observers: HashMap::new(),
@@ -279,21 +281,66 @@ impl<T: Clone + Send + 'static> NativeSource<T> {
             Ok(())
         })
     }
+    pub(crate) fn set_forced(&self, value: T, context: &Context) -> Result<()> {
+        if let Some(error) = &lock(&self.0.state).ended {
+            return Err(Error::Invalid(error.clone()));
+        }
+        let batch = lock(&self.0.batch)
+            .clone()
+            .ok_or_else(|| Error::Invalid("released".into()))?;
+        batch.assert_not_computing("writable.set")?;
+        let source = self.clone();
+        let in_batch = batch.clone();
+        batch.within(context, move || {
+            let mut state = lock(&source.0.state);
+            state.value = value;
+            state.error = None;
+            state.force_deliver = true;
+            drop(state);
+            source.changed(&in_batch);
+            Ok(())
+        })
+    }
+    pub(crate) fn fail_reset(
+        &self,
+        value: T,
+        error: impl Into<String>,
+        context: &Context,
+    ) -> Result<()> {
+        let batch = lock(&self.0.batch)
+            .clone()
+            .ok_or_else(|| Error::Invalid("released".into()))?;
+        batch.assert_not_computing("native.fail")?;
+        let source = self.clone();
+        let in_batch = batch.clone();
+        let error = error.into();
+        batch.within(context, move || {
+            let mut state = lock(&source.0.state);
+            state.value = value;
+            state.error = Some(error);
+            state.force_deliver = true;
+            drop(state);
+            source.changed(&in_batch);
+            Ok(())
+        })
+    }
     fn deliver(&self, context: &Context) -> Result<()> {
         let mut state = lock(&self.0.state);
         state.listed = false;
+        let forced = std::mem::take(&mut state.force_deliver);
         let Some(shown) = &state.shown else {
             return Ok(());
         };
         let call = if let Some(error) = &state.error {
-            if shown.is_err() {
+            if !forced && shown.is_err() {
                 return Ok(());
             }
             NativeWatchCall::Failed {
                 error: error.clone(),
             }
         } else {
-            if let Ok(before) = shown
+            if !forced
+                && let Ok(before) = shown
                 && (self.0.same)(before, &state.value)
             {
                 return Ok(());

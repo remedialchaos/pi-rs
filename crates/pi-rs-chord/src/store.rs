@@ -29,7 +29,7 @@ mod writes;
 use crate::{
     Error, Result,
     data::ChordError,
-    sqlite::{Migration, SqliteDatabase, SqliteFuture, apply_migrations_in},
+    sqlite::{BOUND_LIMIT, Migration, SqliteDatabase, SqliteFuture, apply_migrations_in},
 };
 pub use archive::{decode_archive, encode_archive};
 pub use claims::{Claimant, Claims};
@@ -137,9 +137,10 @@ pub fn read_outbox(
             )
             .into());
         }
-        let mut statement = db.prepare_cached(
-            "SELECT seq,format,next_id,writes FROM chord_outbox WHERE seq>? ORDER BY seq LIMIT ?",
-        )?;
+        let sql = format!(
+            "SELECT seq,format,next_id,writes FROM chord_outbox WHERE seq>? ORDER BY seq {BOUND_LIMIT}"
+        );
+        let mut statement = db.prepare_cached(&sql)?;
         let rows = statement.query_map(params![after_seq, limit as i64], |r| {
             Ok((
                 r.get::<_, i64>(0)?,

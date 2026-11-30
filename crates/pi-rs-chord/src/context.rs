@@ -45,6 +45,7 @@ impl<T> ContextKey<T> {
 type AbortListener = Box<dyn FnOnce(String) + Send + 'static>;
 struct AbortState {
     reason: Option<String>,
+    origin: Option<AbortSignal>,
     listeners: HashMap<u64, AbortListener>,
     next: u64,
 }
@@ -67,7 +68,7 @@ impl Drop for AbortSubscription {
     }
 }
 impl AbortSignal {
-    pub(crate) fn same(&self, other: &Self) -> bool {
+    pub fn same(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
     }
     pub fn new() -> (Self, Cancel) {
@@ -75,6 +76,7 @@ impl AbortSignal {
         let signal = Self(Arc::new(AbortInner {
             state: Mutex::new(AbortState {
                 reason: None,
+                origin: None,
                 listeners: HashMap::new(),
                 next: 0,
             }),
@@ -82,6 +84,14 @@ impl AbortSignal {
             parents: Mutex::new(Vec::new()),
         }));
         (signal.clone(), Cancel(signal))
+    }
+    /// The root signal whose abort ended this signal, followed back through any linked signals,
+    /// or `self` if this signal was aborted directly or has not aborted.
+    pub fn origin(&self) -> Self {
+        lock(&self.0.state)
+            .origin
+            .clone()
+            .unwrap_or_else(|| self.clone())
     }
     pub fn aborted(&self) -> bool {
         lock(&self.0.state).reason.is_some()
@@ -118,10 +128,15 @@ impl AbortSignal {
     pub fn any(signals: impl IntoIterator<Item = AbortSignal>) -> Self {
         let (combined, _) = Self::new();
         for signal in signals {
+            if combined.aborted() {
+                break;
+            }
             let weak = Arc::downgrade(&combined.0);
+            let source_weak = Arc::downgrade(&signal.0);
             let subscription = signal.subscribe(move |reason| {
                 if let Some(inner) = weak.upgrade() {
-                    Cancel(AbortSignal(inner)).cancel(reason);
+                    let origin = source_weak.upgrade().map(|src| AbortSignal(src).origin());
+                    Cancel(AbortSignal(inner)).cancel_with_origin(reason, origin);
                 }
             });
             // A subscription keeps its parent signal alive until this combined signal is dropped.
@@ -132,12 +147,16 @@ impl AbortSignal {
 }
 impl Cancel {
     pub fn cancel(&self, reason: impl Into<String>) {
+        self.cancel_with_origin(reason, None);
+    }
+    fn cancel_with_origin(&self, reason: impl Into<String>, origin: Option<AbortSignal>) {
         let mut state = lock(&self.0.0.state);
         if state.reason.is_some() {
             return;
         }
         let reason = reason.into();
         state.reason = Some(reason.clone());
+        state.origin = origin;
         let listeners = std::mem::take(&mut state.listeners);
         self.0.0.changed.send_replace(Some(reason.clone()));
         drop(state);

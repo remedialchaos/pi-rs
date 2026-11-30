@@ -36,6 +36,42 @@ use self::tables::{Conditions, Table, Tables, encode_indexed};
 
 const DEFAULT_OWNER: &str = "durable";
 
+pub(super) trait QueryConn {
+    fn query_rows(
+        &self,
+        sql: &str,
+        params: Vec<rusqlite::types::Value>,
+    ) -> Result<Vec<Vec<rusqlite::types::Value>>>;
+}
+
+impl QueryConn for Connection {
+    fn query_rows(
+        &self,
+        sql: &str,
+        params: Vec<rusqlite::types::Value>,
+    ) -> Result<Vec<Vec<rusqlite::types::Value>>> {
+        let mut statement = self.prepare_cached(sql)?;
+        let columns = statement.column_count();
+        Ok(statement
+            .query_map(rusqlite::params_from_iter(params), |r| {
+                (0..columns)
+                    .map(|i| r.get(i))
+                    .collect::<rusqlite::Result<Vec<_>>>()
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+}
+
+impl QueryConn for Step<'_> {
+    fn query_rows(
+        &self,
+        sql: &str,
+        params: Vec<rusqlite::types::Value>,
+    ) -> Result<Vec<Vec<rusqlite::types::Value>>> {
+        self.read(sql, params)
+    }
+}
+
 struct Owner {
     name: String,
     tables: Tables,
@@ -189,12 +225,79 @@ impl Storage for StoreStorage {
         }
         let owner = Arc::clone(&self.owner);
         let staged = commit::stage(&owner.tables, &owner.name, batches);
-        let (seqs, result) = wait(
-            self.store
-                .database()
-                .transaction(move |c| commit::series(c, &owner.tables, &owner.name, staged)),
-        )
-        .map_err(storage_error)?;
+        let (seqs, result) = if staged.batches.is_empty() {
+            let result = match staged.refused {
+                Some(refused) => CommitResult::Refused { stored: 0, refused },
+                None => CommitResult::Stored { stored: 0 },
+            };
+            (Vec::new(), result)
+        } else if staged.batches.len() == 1 {
+            let commit::StagedSeries {
+                mut batches,
+                highest,
+                refused,
+            } = staged;
+            let batch = batches.remove(0);
+            let check_refused: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+            let check_slot = Arc::clone(&check_refused);
+            let owner_tx = Arc::clone(&owner);
+            let transacted = wait(self.store.transact(move |step| {
+                let writes = match batch.check(step, &owner_tx.tables, &owner_tx.name, step.seq) {
+                    Ok(writes) => writes,
+                    Err(Error::Invalid(message)) => {
+                        *check_slot.lock().unwrap_or_else(|e| e.into_inner()) =
+                            Some(message.clone());
+                        return Err(Error::Invalid(message));
+                    }
+                    Err(error) => return Err(error),
+                };
+                for write in writes {
+                    step.apply(write)?;
+                }
+                unsigned(step.seq)
+            }));
+            match transacted {
+                Ok(seq) => {
+                    if highest > 1 {
+                        wait(
+                            self.store
+                                .database()
+                                .transaction(move |c| commit::raise(c, highest)),
+                        )
+                        .map_err(storage_error)?;
+                    }
+                    let result = match refused {
+                        Some(refused) => CommitResult::Refused { stored: 1, refused },
+                        None => CommitResult::Stored { stored: 1 },
+                    };
+                    (vec![seq], result)
+                }
+                Err(error) => {
+                    let message = check_refused
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take();
+                    if let Some(message) = message {
+                        (
+                            Vec::new(),
+                            CommitResult::Refused {
+                                stored: 0,
+                                refused: StorageError::Request(message),
+                            },
+                        )
+                    } else {
+                        return Err(storage_error(error));
+                    }
+                }
+            }
+        } else {
+            wait(
+                self.store
+                    .database()
+                    .transaction(move |c| commit::series(c, &owner.tables, &owner.name, staged)),
+            )
+            .map_err(storage_error)?
+        };
         drop(opened);
         for (index, seq) in seqs.into_iter().enumerate() {
             receive(index, seq);

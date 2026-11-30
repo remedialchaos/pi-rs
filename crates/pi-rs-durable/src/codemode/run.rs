@@ -29,10 +29,15 @@ use super::{
     output::{OutputFiles, byte_end_for_utf16, format_result},
     sample_of,
 };
-use crate::search::{SearchDocument, rank_documents};
+use crate::{
+    search::{SearchDocument, rank_documents},
+    tools::{DiagnosticSeverity, ToolDiagnostic},
+};
 
 const DISCOVERY_GLOBALS: [&str; 3] = ["searchTools", "describeTool", "describeNamespace"];
 const DEFAULT_SEARCH_LIMIT: usize = 8;
+const MAX_TRUNCATION_EXAMPLES: usize = 5;
+const MAX_TRUNCATION_MESSAGE_CHARS: usize = 2048;
 
 pub(super) async fn execute(
     options: &CodemodeToolOptions,
@@ -153,6 +158,7 @@ pub(super) async fn execute(
         return Err(CodemodeError::Interrupted);
     }
     let generated_images = attempt.generated_images;
+    let diagnostics = attempt.truncation_diagnostics();
     let mut details = attempt.details();
     let files = OutputFiles::new(invocation.env, invocation.documents, context);
     let output = format_result(
@@ -172,6 +178,7 @@ pub(super) async fn execute(
             CodemodeToolResult {
                 output: output.output,
                 is_error: output.is_error,
+                diagnostics,
                 details,
             },
             output.writes,
@@ -278,6 +285,7 @@ async fn decide(
             CodemodeToolResult {
                 output: vec![pi_rs_ai::InputContent::Text(message.into())],
                 is_error: true,
+                diagnostics: Vec::new(),
                 details,
             },
             None,
@@ -357,6 +365,9 @@ struct Attempt<'a> {
     replay_delivered: usize,
     journal_length: u64,
     rows: BTreeMap<u32, CodemodeNestedCall>,
+    /// Only the first few truncated calls in call order, even if they finish (or replay) in another order.
+    truncations: Vec<(u32, String)>,
+    truncated_calls: usize,
     generated_images: usize,
 }
 
@@ -397,6 +408,8 @@ impl<'a> Attempt<'a> {
             last_ack: None,
             replay_delivered: 0,
             rows: BTreeMap::new(),
+            truncations: Vec::new(),
+            truncated_calls: 0,
             generated_images: 0,
         })
     }
@@ -709,6 +722,10 @@ impl<'a> Attempt<'a> {
             .tools
             .iter()
             .any(|tool| tool.name == call.name && tool.structured);
+        // A structured tool's preview may be cut even though its value for scripts is complete.
+        if !structured && !result.diagnostics.is_empty() {
+            self.note_truncation(call, &result.diagnostics);
+        }
         let (outcome, diagnostic) = outcome_of(
             call,
             result.structured_output,
@@ -726,6 +743,63 @@ impl<'a> Attempt<'a> {
             row.error = diagnostic.map(|error| preview(error, 500));
         }
         outcome
+    }
+
+    /// Keep the tool's own truncation and spill notices off the script value and on the outer result.
+    fn note_truncation(&mut self, call: &RunCall, diagnostics: &[ToolDiagnostic]) {
+        let Some(truncated) = diagnostics
+            .iter()
+            .find(|note| note.code.as_deref() == Some("truncated"))
+        else {
+            return;
+        };
+        self.truncated_calls += 1;
+        if self.truncations.len() == MAX_TRUNCATION_EXAMPLES {
+            if call.id > self.truncations[MAX_TRUNCATION_EXAMPLES - 1].0 {
+                return;
+            }
+            self.truncations.pop();
+        }
+        let spill = diagnostics
+            .iter()
+            .find(|note| note.code.as_deref() == Some("full_output"));
+        let js_name = identifier(&call.name).unwrap_or_else(|_| call.name.clone());
+        let mut message = preview(
+            format!("tools.{js_name}: {}", truncated.message),
+            MAX_TRUNCATION_MESSAGE_CHARS,
+        );
+        if let Some(spill) = spill {
+            message.push('\n');
+            message.push_str(&preview(
+                spill.message.clone(),
+                MAX_TRUNCATION_MESSAGE_CHARS,
+            ));
+        }
+        self.truncations.push((call.id, message));
+        self.truncations.sort_by_key(|(id, _)| *id);
+    }
+
+    fn truncation_diagnostics(&mut self) -> Vec<ToolDiagnostic> {
+        let mut diagnostics: Vec<ToolDiagnostic> = self
+            .truncations
+            .drain(..)
+            .map(|(_, message)| {
+                ToolDiagnostic::new(
+                    DiagnosticSeverity::Warn,
+                    Some("nested_output_truncated"),
+                    message,
+                )
+            })
+            .collect();
+        let omitted = self.truncated_calls.saturating_sub(diagnostics.len());
+        if omitted > 0 {
+            diagnostics.push(ToolDiagnostic::new(
+                DiagnosticSeverity::Warn,
+                Some("nested_output_truncated"),
+                format!("Additional nested calls with truncated output: {omitted}."),
+            ));
+        }
+        diagnostics
     }
 
     fn check_end(&self, result: &CodemodeResult) -> Result<(), Stop> {

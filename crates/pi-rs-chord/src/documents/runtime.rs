@@ -4,7 +4,7 @@ use super::{
 };
 use crate::{
     Error, Result,
-    context::{Context, lock},
+    context::{AbortSignal, Context, lock},
     delta::{Change, Op, Prepared, Revision, Segment, Tracker},
     json::{JsonString, JsonValue},
     state::{Batch, Source},
@@ -334,10 +334,41 @@ impl Documents {
         F: FnOnce(Transaction) -> Fut,
         Fut: Future<Output = Result<T>>,
     {
+        struct CancelGuard {
+            docs: Documents,
+            token: SealToken,
+            context: Context,
+            tx: Option<Transaction>,
+            disarmed: bool,
+        }
+        impl Drop for CancelGuard {
+            fn drop(&mut self) {
+                if self.disarmed {
+                    return;
+                }
+                if self.tx.as_ref().is_some_and(|tx| {
+                    matches!(lock(&tx.0.state).phase, Phase::Stepping | Phase::Committed)
+                }) {
+                    return;
+                }
+                if let Some(signal) = self.context.abort_signal().filter(AbortSignal::aborted)
+                    && !self.token.ended_by(&signal.origin())
+                {
+                    self.docs.report_cancelled(&signal);
+                }
+            }
+        }
+
         self.0.batch.assert_outside("tx")?;
         self.admit(token)?;
+        let mut cancel_guard = CancelGuard {
+            docs: self.clone(),
+            token: token.clone(),
+            context: context.clone(),
+            tx: None,
+            disarmed: false,
+        };
         let lease = self.0.line.acquire().await?;
-        self.admit(token)?;
         let tx = Transaction(Arc::new(TxInner {
             owner: Arc::downgrade(&self.0),
             token: token.clone(),
@@ -348,25 +379,74 @@ impl Documents {
                 entries: IndexMap::new(),
                 pending: 0,
                 staged: Vec::new(),
+                cut_message: None,
             }),
         }));
-        lock(&self.0.state).holder = Arc::downgrade(&tx.0);
+        cancel_guard.tx = Some(tx.clone());
         let mut finish = Finish {
             tx: tx.clone(),
             settled: false,
         };
-        let result = match callback(tx.clone()).await {
-            Ok(value) => tx.commit().await.map(|_| value),
+        let mut admitted = false;
+        let result = match self.admit(token) {
             Err(error) => Err(error),
+            Ok(()) => {
+                admitted = true;
+                lock(&self.0.state).holder = Arc::downgrade(&tx.0);
+                match callback(tx.clone()).await {
+                    Ok(value) => tx.commit().await.map(|_| value),
+                    Err(error) => Err(error),
+                }
+            }
         };
-        if result.is_err() {
+        cancel_guard.disarmed = true;
+        if let Err(error) = &result {
             tx.discard();
-            if context.is_aborted() {
-                (self.0.report)("transaction_cancelled".into())
+            if let Some(signal) = context.abort_signal().filter(AbortSignal::aborted)
+                && !self.own_end(error, &tx, admitted, token, &signal)
+            {
+                self.report_cancelled(&signal);
             }
         }
         finish.settle();
         result
+    }
+    fn report_cancelled(&self, signal: &AbortSignal) {
+        let reason = signal.reason().unwrap_or_default();
+        (self.0.report)(if reason.is_empty() {
+            "transaction_cancelled".into()
+        } else {
+            format!("transaction_cancelled: {reason}")
+        });
+    }
+    fn own_end(
+        &self,
+        error: &Error,
+        tx: &Transaction,
+        admitted: bool,
+        token: &SealToken,
+        signal: &AbortSignal,
+    ) -> bool {
+        if !token.ended_by(&signal.origin()) {
+            return false;
+        }
+        if !admitted || tx.cut_with(error) {
+            return true;
+        }
+        let Some(reason) = signal.reason() else {
+            return false;
+        };
+        match error {
+            Error::Invalid(message) => message == &reason,
+            Error::Chord(chord) => {
+                chord.message == reason
+                    && matches!(
+                        chord.code.as_str(),
+                        "aborted" | "released" | "unavailable" | "forbidden"
+                    )
+            }
+            _ => false,
+        }
     }
     fn deadline(&self) -> Option<Instant> {
         let slots = lock(&self.0.state)
@@ -1127,6 +1207,7 @@ struct TxState {
     entries: IndexMap<(String, String), Entry>,
     pending: usize,
     staged: Vec<Arc<dyn Staged>>,
+    cut_message: Option<String>,
 }
 struct TxInner {
     owner: Weak<Inner>,
@@ -1199,6 +1280,37 @@ struct Adoption {
     stored: Option<Stored>,
 }
 impl Transaction {
+    fn cut_error(&self, docs: &Documents) -> Error {
+        let mut state = lock(&self.0.state);
+        let message = state
+            .cut_message
+            .get_or_insert_with(|| {
+                format!(
+                    "{}: the transaction was discarded at the seal",
+                    docs.0.label
+                )
+            })
+            .clone();
+        Error::Chord(Box::new(crate::data::ChordError {
+            code: "released".into(),
+            reason: Some("discarded".into()),
+            message,
+            details: None,
+        }))
+    }
+    fn cut_with(&self, error: &Error) -> bool {
+        let state = lock(&self.0.state);
+        let Some(expected) = state.cut_message.as_deref() else {
+            return false;
+        };
+        matches!(
+            error,
+            Error::Chord(chord)
+                if chord.code == "released"
+                    && chord.reason.as_deref() == Some("discarded")
+                    && chord.message == expected
+        )
+    }
     fn open(&self) -> Result<Documents> {
         let docs = Documents(
             self.0
@@ -1206,7 +1318,11 @@ impl Transaction {
                 .upgrade()
                 .ok_or_else(|| released("owner ended"))?,
         );
-        if lock(&self.0.state).phase != Phase::Open {
+        let phase = lock(&self.0.state).phase;
+        if phase == Phase::Cut {
+            return Err(self.cut_error(&docs));
+        }
+        if phase != Phase::Open {
             return Err(released("transaction settled or fenced"));
         }
         docs.admit(&self.0.token)?;
@@ -1254,8 +1370,9 @@ impl Transaction {
                 return Ok(draft);
             }
             let retired = lock(&tx.0.state).entries.get(&id).is_some_and(|e| e.retire);
-            if !retired {
-                handle.slot.load_held(&id.1, &tx.0.token, true).await?;
+            if !retired && let Err(err) = handle.slot.load_held(&id.1, &tx.0.token, true).await {
+                tx.open()?;
+                return Err(err);
             }
             tx.open()?;
             let tracker = {
@@ -1457,7 +1574,8 @@ impl Transaction {
             {
                 let mut state = lock(&self.0.state);
                 if state.phase != Phase::Committing || self.0.token.sealed() {
-                    return Err(released("commit fenced"));
+                    drop(state);
+                    return Err(self.cut_error(&docs));
                 }
                 state.phase = Phase::Stepping;
             }
@@ -1471,12 +1589,14 @@ impl Transaction {
             .ok_or_else(|| Error::Invalid("persisted document requires a store".into()))?;
         let db = store.database.clone();
         let tx = self.clone();
+        let commit_docs = docs.clone();
         let context = tokio::runtime::Handle::current();
         let work = db.call(move |c| {
             {
                 let mut s = lock(&tx.0.state);
                 if s.phase != Phase::Committing || tx.0.token.sealed() {
-                    return Err(released("commit fenced before store admission"));
+                    drop(s);
+                    return Err(tx.cut_error(&commit_docs));
                 }
                 s.phase = Phase::Stepping;
             }
@@ -1495,7 +1615,7 @@ impl Transaction {
             let result = match outcome {
                 Ok((stored, seq, runs)) => {
                     let _runtime = context.enter();
-                    let adopted = tx.adopt(&docs, adoptions, stored, runs);
+                    let adopted = tx.adopt(&commit_docs, adoptions, stored, runs);
                     store.notify(seq);
                     adopted
                 }
@@ -1516,7 +1636,7 @@ impl Transaction {
             result
         });
         tokio::pin!(work);
-        tokio::select! {biased;result=&mut work=>result,_=self.0.token.signal.cancelled()=>{let phase=lock(&self.0.state).phase;if matches!(phase,Phase::Stepping|Phase::Committed){work.await}else{Err(released("commit fenced"))}}}
+        tokio::select! {biased;result=&mut work=>result,_=self.0.token.signal.cancelled()=>{let phase=lock(&self.0.state).phase;if matches!(phase,Phase::Stepping|Phase::Committed){work.await}else{Err(self.cut_error(&docs))}}}
     }
     fn adopt(
         &self,

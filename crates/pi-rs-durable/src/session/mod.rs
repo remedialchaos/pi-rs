@@ -189,6 +189,19 @@ impl Session {
     pub(crate) fn harness_report(&self, kind: ReportKind, text: &str) {
         self.0.report(kind, text);
     }
+    pub(crate) fn harness_report_in(
+        &self,
+        kind: ReportKind,
+        text: &str,
+        context: Option<&Context>,
+    ) {
+        self.0.report_in(kind, text, context);
+    }
+    #[cfg(test)]
+    pub(crate) fn observer_counts(&self) -> (usize, usize) {
+        let observers = lock(&self.0.observers);
+        (observers.follows.len(), observers.close.len())
+    }
     pub(crate) fn timers(&self) -> &Timers {
         &self.0.timers
     }

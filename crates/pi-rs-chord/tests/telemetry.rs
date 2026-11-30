@@ -243,3 +243,53 @@ fn page_ingest_refuses_foreign_ids_stamps_principal_and_enforces_per_minute_budg
         1
     );
 }
+
+#[tokio::test]
+async fn find_traces_uses_bound_limit_without_repreparing() -> Result<()> {
+    use pi_rs_chord::sqlite::BOUND_LIMIT;
+    use rusqlite::StatementStatus;
+
+    let db = SqliteDatabase::open(":memory:", Options::default()).await?;
+    sql::migrate(&db).await?;
+    sql::write_batch(
+        &db,
+        TelemetryBatch {
+            spans: vec![
+                span("s1", "t1", 10.0),
+                span("s2", "t2", 20.0),
+                span("s3", "t3", 30.0),
+            ],
+            metrics: vec![],
+        },
+        0.0,
+    )
+    .await?;
+
+    for limit in [1, 2, 3, 1] {
+        let page = sql::find_traces(
+            &db,
+            TraceQuery {
+                limit: Some(limit),
+                ..Default::default()
+            },
+        )
+        .await?;
+        assert_eq!(page.traces.len(), limit);
+    }
+
+    let (runs, reprepares) = db
+        .call(move |c| {
+            let expected = format!(
+                "WITH heads AS(SELECT trace_id,min(started_us) started_us FROM telemetry_spans GROUP BY trace_id) SELECT * FROM heads WHERE 1 ORDER BY started_us DESC,trace_id {BOUND_LIMIT}"
+            );
+            let s = c.prepare_cached(&expected)?;
+            Ok((
+                s.get_status(StatementStatus::Run),
+                s.get_status(StatementStatus::RePrepare),
+            ))
+        })
+        .await?;
+    assert_eq!(runs, 4);
+    assert_eq!(reprepares, 0);
+    db.close().await
+}

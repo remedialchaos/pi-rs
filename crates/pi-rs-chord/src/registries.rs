@@ -146,6 +146,7 @@ struct State<C, V> {
     good: Option<V>,
     good_owners: BTreeSet<Contributor>,
     failure: Option<String>,
+    availability_changed: bool,
     composing: bool,
     closed: bool,
     episodes: BTreeSet<String>,
@@ -186,6 +187,7 @@ where
                 good: None,
                 good_owners: BTreeSet::new(),
                 failure: None,
+                availability_changed: false,
                 composing: false,
                 closed: false,
                 episodes: BTreeSet::new(),
@@ -263,6 +265,10 @@ where
             ));
         }
         self.change(context, move |state| {
+            if state.provider.is_none() {
+                state.failure = None;
+                state.availability_changed = true;
+            }
             state.provider = Some(provider);
             for c in state.contributions.values_mut() {
                 c.adapted = None;
@@ -274,6 +280,8 @@ where
             state.provider = None;
             state.good = None;
             state.good_owners.clear();
+            state.failure = None;
+            state.availability_changed = true;
         })
     }
     pub fn contribute(
@@ -325,10 +333,19 @@ where
         }
         let record = self.clone();
         self.change(context, move |state| {
-            record
+            let previous_version = record
                 .0
                 .version
-                .store(version, std::sync::atomic::Ordering::Release);
+                .swap(version, std::sync::atomic::Ordering::AcqRel);
+            let had_provider = state.provider.is_some();
+            if previous_version != version {
+                state.good = None;
+                state.good_owners.clear();
+            }
+            if previous_version != version || !had_provider {
+                state.failure = None;
+                state.availability_changed = true;
+            }
             state.provider = Some(provider);
             state.contributions.retain(|owner, entry| {
                 entry.adapted = None;
@@ -409,6 +426,7 @@ where
     }
     fn recompose(&self, context: &Context) -> Result<()> {
         let mut state = lock(&self.0.state);
+        let availability_changed = std::mem::take(&mut state.availability_changed);
         state.mapped.clear();
         if !state
             .good_owners
@@ -427,7 +445,9 @@ where
                 .into_iter()
                 .collect::<Vec<_>>();
             drop(state);
-            self.0.value.fail("unavailable/undeclared", context)?;
+            self.0
+                .value
+                .fail_reset(None, "unavailable/undeclared", context)?;
             if !plugins.is_empty() {
                 (self.0.report)(RegistryError::Undeclared {
                     registry: self.0.token.name.clone(),
@@ -560,9 +580,14 @@ where
                 Err(error)
             }
         };
+        let has_good = state.good.is_some();
         drop(state);
         match publish {
+            Ok(value) if availability_changed => self.0.value.set_forced(Some(value), context)?,
             Ok(value) => self.0.value.set(Some(value), context)?,
+            Err(error) if availability_changed || !has_good => {
+                self.0.value.fail_reset(None, error, context)?
+            }
             Err(error) => self.0.value.fail(error, context)?,
         }
         for report in reports {

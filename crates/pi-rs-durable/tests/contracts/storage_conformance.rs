@@ -191,3 +191,285 @@ async fn chord_store_claims_and_allocator_are_shared_but_records_are_scoped()
     assert!(store.meta().await?.last_seq > 0);
     Ok(())
 }
+
+#[tokio::test]
+async fn chord_store_commit_publishes_to_live_query_and_changes_watcher()
+-> Result<(), Box<dyn std::error::Error>> {
+    use indexmap::IndexMap;
+    use pi_rs_chord::{
+        context::Context,
+        contracts::schema,
+        sqlite::{Options, SqliteDatabase},
+        store::{
+            Bindings, ColumnRecord, ColumnType, JsonColumn, LiveShape, Projection, Query, ReadPlan,
+            ReadRange, StoreEngine, TableDefinition,
+        },
+    };
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    let db = SqliteDatabase::open(":memory:", Options::default()).await?;
+    let store = StoreEngine::open(db).await?;
+    let storage = StoreStorage::from_store(store.clone(), "durable")?;
+
+    let record_col = JsonColumn::new(schema::unknown(), 1, None)?.record();
+    let conversations_def = TableDefinition::new(
+        "conversations",
+        1,
+        IndexMap::from([
+            ("id".into(), ColumnRecord::new(ColumnType::Int)),
+            (
+                "owner_conversation_id".into(),
+                ColumnRecord::new(ColumnType::Int),
+            ),
+            ("owner_task_id".into(), ColumnRecord::new(ColumnType::Int)),
+            ("record".into(), record_col),
+        ]),
+        vec!["id".into()],
+        IndexMap::from([
+            (
+                "by_owner_conversation".into(),
+                vec!["owner_conversation_id".into()],
+            ),
+            ("by_owner_task".into(), vec!["owner_task_id".into()]),
+        ]),
+    )?;
+    let plan = ReadPlan::new(
+        Query::new("durable", conversations_def)?,
+        None,
+        Projection::default(),
+        false,
+        Bindings::default(),
+    )?;
+    let live = store.live_query(LiveShape::Rows {
+        range: ReadRange {
+            limit: 10,
+            ..Default::default()
+        },
+        paged: false,
+    })?;
+    live.read(&store, plan, Context::background()).await?;
+    assert_eq!(live.value()?.to_json().to_serde()?, json!([]));
+
+    let notifications = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&notifications);
+    let _sub = live.source().subscribe(
+        move |_, _| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        },
+        |_| {},
+    );
+    let mut changes = store.changes();
+
+    let mut seqs = Vec::new();
+    let result = storage.commit(
+        &[vec![write(
+            json!({"type":"conversation","value":{"id":1}}),
+        )?]],
+        &mut |_, seq| seqs.push(seq),
+    )?;
+    assert!(matches!(result, CommitResult::Stored { stored: 1 }));
+    assert_eq!(seqs.len(), 1);
+    assert_eq!(notifications.load(Ordering::SeqCst), 1);
+    assert_eq!(*changes.borrow_and_update(), seqs[0] as i64);
+    let rows = live.value()?.to_json().to_serde()?;
+    assert_eq!(rows.as_array().map(Vec::len), Some(1));
+    assert_eq!(rows[0]["id"], json!(1));
+
+    // A refused commit must not trigger a spurious live-query notification.
+    let refused = storage.commit(
+        &[vec![write(
+            json!({"type":"conversation","value":{"id":1}}),
+        )?]],
+        &mut |_, _| {},
+    )?;
+    assert!(matches!(refused, CommitResult::Refused { stored: 0, .. }));
+    assert_eq!(notifications.load(Ordering::SeqCst), 1);
+
+    storage.close()?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn chord_store_scans_including_ascending_entries_do_not_reprepare_across_limits()
+-> Result<(), Box<dyn std::error::Error>> {
+    use pi_rs_chord::{
+        sqlite::{BOUND_LIMIT, Options, SqliteDatabase},
+        store::StoreEngine,
+    };
+    use pi_rs_durable::storage_types::*;
+    use rusqlite::StatementStatus;
+
+    let db = SqliteDatabase::open(":memory:", Options::default()).await?;
+    let store = StoreEngine::open(db).await?;
+    let storage = StoreStorage::from_store(store.clone(), "harness")?;
+
+    let writes = vec![
+        write(json!({"type":"conversation","value":{"id":1}}))?,
+        write(json!({"type":"entry","value":{"id":2,"conversationId":1,"kind":"note","head":2}}))?,
+        write(json!({
+            "type":"task",
+            "value":{
+                "id":3,"conversationId":1,"kind":"work","version":1,
+                "input":null,"background":false,"abortRequested":false,
+                "state":{"status":"pending","checkpoint":null}
+            }
+        }))?,
+        write(json!({
+            "type":"submission",
+            "value":{
+                "id":4,"conversationId":1,"requestId":"req-1",
+                "status":"queued","type":"input"
+            }
+        }))?,
+        write(json!({
+            "type":"document.create",
+            "record":{"id":5,"kind":"doc","scope":{"kind":"session"}},
+            "content":{"kind":"base","version":1,"value":{}}
+        }))?,
+    ];
+    storage.commit(&[writes], &mut |_, _| {})?;
+
+    let run_all = |limit: usize| -> StorageResult<()> {
+        assert_eq!(
+            storage
+                .scan_conversations(&ConversationQuery::default(), limit, None)?
+                .items
+                .len(),
+            1
+        );
+        assert_eq!(
+            storage
+                .scan_entries(
+                    &EntryQuery {
+                        conversation_id: 1,
+                        ..Default::default()
+                    },
+                    limit,
+                    None,
+                )?
+                .items
+                .len(),
+            1
+        );
+        assert_eq!(
+            storage
+                .scan_entries(
+                    &EntryQuery {
+                        conversation_id: 1,
+                        order: Some(ScanOrder::Ascending),
+                        ..Default::default()
+                    },
+                    limit,
+                    None,
+                )?
+                .items
+                .len(),
+            1
+        );
+        assert_eq!(
+            storage
+                .scan_tasks(
+                    &TaskQuery {
+                        status: Some(TaskStatus::Pending),
+                        ..Default::default()
+                    },
+                    limit,
+                    None,
+                )?
+                .items
+                .len(),
+            1
+        );
+        assert_eq!(
+            storage
+                .scan_submissions(&SubmissionQuery::default(), limit, None)?
+                .items
+                .len(),
+            1
+        );
+        assert_eq!(
+            storage
+                .scan_documents(
+                    &DocumentQuery {
+                        scope: DocumentScope::Session,
+                        kind: None,
+                        at: DocumentPoint::Current,
+                    },
+                    limit,
+                    None,
+                )?
+                .items
+                .len(),
+            1
+        );
+        assert!(storage.find_latest_head_marker(1, None)?.is_some());
+        Ok(())
+    };
+
+    let statements = vec![
+        format!(
+            "SELECT record, \"record$v\" FROM \"harness:conversations\" ORDER BY id ASC {BOUND_LIMIT}"
+        ),
+        format!(
+            "SELECT record, \"record$v\" FROM \"harness:entries\" WHERE conversation_id=? ORDER BY id DESC {BOUND_LIMIT}"
+        ),
+        format!(
+            "SELECT record, \"record$v\" FROM \"harness:entries\" WHERE conversation_id=? ORDER BY id ASC {BOUND_LIMIT}"
+        ),
+        format!(
+            "SELECT record, \"record$v\" FROM \"harness:tasks\" WHERE status=? ORDER BY id ASC {BOUND_LIMIT}"
+        ),
+        format!(
+            "SELECT record, \"record$v\" FROM \"harness:submissions\" ORDER BY id ASC {BOUND_LIMIT}"
+        ),
+        format!(
+            "SELECT meta,retired_at FROM chord_documents WHERE owner=? AND namespace=? AND id>? AND meta IS NOT NULL AND retired_at IS NULL ORDER BY id ASC {BOUND_LIMIT}"
+        ),
+        format!(
+            "SELECT id FROM \"harness:entry_heads\" WHERE conversation_id=? ORDER BY id DESC {BOUND_LIMIT}"
+        ),
+    ];
+
+    run_all(1)?;
+    let reset = statements.clone();
+    store
+        .database()
+        .call(move |c| {
+            for sql in &reset {
+                let stmt = c.prepare_cached(sql)?;
+                let _ = stmt.reset_status(StatementStatus::Run);
+                let _ = stmt.reset_status(StatementStatus::RePrepare);
+            }
+            Ok(())
+        })
+        .await?;
+
+    run_all(5)?;
+    let check = statements;
+    let counts = store
+        .database()
+        .call(move |c| {
+            let mut out = Vec::with_capacity(check.len());
+            for sql in &check {
+                let stmt = c.prepare_cached(sql)?;
+                out.push((
+                    sql.clone(),
+                    stmt.get_status(StatementStatus::Run),
+                    stmt.get_status(StatementStatus::RePrepare),
+                ));
+            }
+            Ok(out)
+        })
+        .await?;
+    for (sql, runs, reprepares) in counts {
+        assert!(runs > 0, "expected cached statement to run: {sql}");
+        assert_eq!(reprepares, 0, "unexpected reprepare for statement: {sql}");
+    }
+
+    storage.close()?;
+    Ok(())
+}

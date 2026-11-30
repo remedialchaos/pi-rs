@@ -269,3 +269,31 @@ async fn acquired_abort_terminates_and_releases_source_callbacks()
     assert_eq!(watch.closed().await, WatchEnd::Aborted);
     Ok(())
 }
+
+#[test]
+fn abort_signal_tracks_origin_through_linked_signals() {
+    let (own, _) = AbortSignal::new();
+    assert!(own.origin().same(&own));
+
+    let (caller, cancel_caller) = AbortSignal::new();
+    let (attempt, cancel_attempt) = AbortSignal::new();
+    let linked = AbortSignal::any([caller.clone(), attempt.clone()]);
+    cancel_caller.cancel("cancelled");
+    cancel_attempt.cancel("ended");
+    assert!(linked.origin().same(&caller));
+    assert_eq!(linked.reason().as_deref(), Some("cancelled"));
+
+    // Follows links of links, including a source aborted before the link was created.
+    let (pre_aborted, cancel_pre) = AbortSignal::new();
+    let (reference, cancel_ref) = AbortSignal::new();
+    let (other, _) = AbortSignal::new();
+    cancel_pre.cancel("ended");
+    let call = AbortSignal::any([other, reference.clone()]);
+    let handler = AbortSignal::any([call.clone(), pre_aborted.clone()]);
+    assert!(handler.origin().same(&pre_aborted));
+
+    cancel_ref.cancel("released");
+    let (extra, _) = AbortSignal::new();
+    let nested = AbortSignal::any([call, extra]);
+    assert!(nested.origin().same(&reference));
+}

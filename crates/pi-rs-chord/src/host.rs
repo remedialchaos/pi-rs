@@ -424,6 +424,11 @@ struct ObjectState {
     phase: RefState,
     attempt: Option<Arc<Instance>>,
     old: Option<Arc<Instance>>,
+    activating_cancel: Option<(
+        crate::context::AbortSignal,
+        Cancel,
+        crate::documents::SealToken,
+    )>,
     kept_contributions: Option<KeptContributions>,
     generation: u64,
     activating: bool,
@@ -448,7 +453,10 @@ struct Instance {
     granted: Arc<BTreeSet<String>>,
     admitted_value: Option<JsonValue>,
     context: Context,
+    attempt_signal: crate::context::AbortSignal,
     cancel: Cancel,
+    routine_signal: crate::context::AbortSignal,
+    routine_cancel: Cancel,
     cancel_error: Mutex<Option<ChordError>>,
     calls: AtomicUsize,
     changed: watch::Sender<usize>,
@@ -680,6 +688,8 @@ impl Host {
                 .entry(key.clone())
                 .or_insert_with(|| {
                     let (changed, _) = watch::channel(0);
+                    let on_error = self.0.options.on_error.clone();
+                    let object_key = key.clone();
                     Arc::new(Object {
                         admission: Mutex::new(None),
                         job_store: Mutex::new(None),
@@ -702,7 +712,24 @@ impl Host {
                                 .map(|s| {
                                     crate::documents::DocumentStore::from_engine(s, contract.name())
                                 }),
-                            |_| {},
+                            move |message| {
+                                if let Some(reason) = message.strip_prefix("transaction_cancelled:")
+                                {
+                                    on_error(HostError {
+                                        kind: "transaction_cancelled".into(),
+                                        plugin: None,
+                                        object: Some(object_key.clone()),
+                                        error: reason.trim().to_string(),
+                                    });
+                                } else if message == "transaction_cancelled" {
+                                    on_error(HostError {
+                                        kind: "transaction_cancelled".into(),
+                                        plugin: None,
+                                        object: Some(object_key.clone()),
+                                        error: "transaction_cancelled".into(),
+                                    });
+                                }
+                            },
                         ),
                         state: Mutex::new(ObjectState {
                             allowed: served.as_ref().is_none_or(|s| {
@@ -713,6 +740,7 @@ impl Host {
                             phase: RefState::Loading,
                             attempt: None,
                             old: None,
+                            activating_cancel: None,
                             kept_contributions: None,
                             generation: 0,
                             activating: false,

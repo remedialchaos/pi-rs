@@ -130,3 +130,64 @@ fn keyed_entries_keep_first_owner_and_report_conflicts() {
     assert_eq!(entries["x"].value, 1);
     assert_eq!(context.conflicts[0].plugins, vec!["a", "b"]);
 }
+
+#[test]
+fn unserve_reserve_and_version_switch_notify_readers_and_projections() -> pi_rs_chord::Result<()> {
+    use pi_rs_chord::{delta::Revision, json::JsonValue, watch::NativeWatchCall};
+
+    let batch = Batch::new(|_| {});
+    let ctx = Context::background();
+    let record = RegistryRecord::new(define_registry::<i64, i64>("test/avail", 1)?, batch, |_| {});
+    let seen = Arc::new(std::sync::Mutex::new(
+        Vec::<NativeWatchCall<Option<i64>>>::new(),
+    ));
+    let log = seen.clone();
+    let _obs = record.source().observe(
+        &ctx,
+        move |call, _| {
+            log.lock().unwrap_or_else(|e| e.into_inner()).push(call);
+            Ok(())
+        },
+        |_| {},
+    )?;
+    let projected = record.source().project(
+        |value| {
+            Ok(Revision::from_json(match value {
+                Some(n) => JsonValue::Number((n * 2) as f64),
+                None => JsonValue::Null,
+            })?)
+        },
+        |_| {},
+    )?;
+
+    record.serve(provider(), &ctx)?;
+    record.contribute(Contributor::facet("a"), 1, 10, &ctx)?;
+    assert_eq!(projected.value()?.to_json(), JsonValue::Number(20.0));
+
+    // Remove provider, mutate contribution while unserved, then serve again with same or new value.
+    record.unserve(&ctx)?;
+    assert!(projected.value().is_err());
+    assert_eq!(record.last_good(), None);
+    assert_eq!(record.source().value(), None);
+
+    // Serve again with identical value (10) — readers and projections must still be notified.
+    record.serve(provider(), &ctx)?;
+    assert_eq!(projected.value()?.to_json(), JsonValue::Number(20.0));
+    let events = seen.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    assert!(matches!(
+        events.as_slice(),
+        [
+            NativeWatchCall::Value { value: Some(0) },
+            NativeWatchCall::Value { value: Some(10) },
+            NativeWatchCall::Failed { .. },
+            NativeWatchCall::Value { value: Some(10) },
+        ]
+    ));
+
+    // Remove again, change contribution to 15 while unserved, serve again -> sees 30.
+    record.unserve(&ctx)?;
+    record.contribute(Contributor::facet("a"), 1, 15, &ctx)?;
+    record.serve(provider(), &ctx)?;
+    assert_eq!(projected.value()?.to_json(), JsonValue::Number(30.0));
+    Ok(())
+}

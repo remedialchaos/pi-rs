@@ -127,6 +127,8 @@ pub struct CodemodeToolDetails {
 pub struct CodemodeToolResult {
     pub output: Vec<InputContent>,
     pub is_error: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub diagnostics: Vec<crate::tools::ToolDiagnostic>,
     pub details: CodemodeToolDetails,
 }
 
@@ -143,6 +145,8 @@ pub struct CodemodeNestedResult {
     /// The nested tool's diagnostics of severity `error`, in presentation order.
     #[serde(default)]
     pub errors: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub diagnostics: Vec<crate::tools::ToolDiagnostic>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub usage: Option<Usage>,
     #[serde(skip_serializing_if = "Option::is_none")]

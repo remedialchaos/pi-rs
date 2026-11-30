@@ -279,3 +279,122 @@ async fn open_with_outbox_toggles_recording_and_drops_pending_commits_when_disab
     );
     store.database().close().await
 }
+
+#[tokio::test]
+async fn filesystem_remote_serializes_concurrent_slot_creations() -> Result<()> {
+    use pi_rs_chord::sync::{AsyncRemote, BatchInfo, Body};
+
+    struct GatedReader {
+        started: Option<tokio::sync::oneshot::Sender<()>>,
+        bytes: Vec<u8>,
+        done: bool,
+    }
+    impl Read for GatedReader {
+        fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+            if let Some(tx) = self.started.take() {
+                let _ = tx.send(());
+                std::thread::sleep(std::time::Duration::from_millis(40));
+            }
+            if self.done {
+                return Ok(0);
+            }
+            self.done = true;
+            let n = out.len().min(self.bytes.len());
+            out[..n].copy_from_slice(&self.bytes[..n]);
+            Ok(n)
+        }
+    }
+
+    let dir = tempfile::tempdir()?;
+    let remote = FileSystemSyncRemote::new(dir.path());
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let first_fut = AsyncRemote::put_batch(
+        &remote,
+        "session".into(),
+        BatchInfo {
+            after: 0,
+            to: 5,
+            device: "laptop".into(),
+            archive: None,
+            folded: None,
+        },
+        Body::from_reader(GatedReader {
+            started: Some(started_tx),
+            bytes: vec![1, 2, 3],
+            done: false,
+        }),
+    );
+    let first_task = tokio::spawn(first_fut);
+    started_rx.await.map_err(|_| pi_rs_chord::Error::Closed)?;
+    let second = AsyncRemote::put_batch(
+        &remote,
+        "session".into(),
+        BatchInfo {
+            after: 0,
+            to: 7,
+            device: "desktop".into(),
+            archive: None,
+            folded: None,
+        },
+        Body::from_bytes(vec![4, 5, 6]),
+    )
+    .await?;
+    let first = first_task.await.map_err(|_| pi_rs_chord::Error::Closed)??;
+    assert_eq!(first, PutBatchResult::Created);
+    assert_eq!(
+        second,
+        PutBatchResult::Exists {
+            to: 5,
+            device: "laptop".into(),
+        }
+    );
+
+    let listing = remote.list("session")?;
+    assert_eq!(listing.batches.len(), 1);
+    assert_eq!(listing.batches[0].after, 0);
+    assert_eq!(listing.batches[0].to, 5);
+    assert_eq!(listing.batches[0].device, "laptop");
+    Ok(())
+}
+
+#[test]
+fn filesystem_remote_maintains_and_falls_back_from_head_file() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let remote = FileSystemSyncRemote::new(dir.path());
+    assert_eq!(
+        remote.put_batch("session", 0, 5, "laptop", &[1_u8, 2, 3][..], false)?,
+        PutBatchResult::Created
+    );
+    assert_eq!(
+        remote.put_batch("session", 5, 9, "laptop", &[4_u8, 5, 6][..], false)?,
+        PutBatchResult::Created
+    );
+    assert_eq!(
+        remote.put_batch("session", 3, 12, "laptop", &[7_u8][..], false)?,
+        PutBatchResult::NotHead { head: 9 }
+    );
+
+    let head_path = dir.path().join("session/head.json");
+    let head_json: serde_json::Value = serde_json::from_slice(&std::fs::read(&head_path)?)?;
+    assert_eq!(head_json, json!({"head": 9}));
+
+    // Simulated crash between writing slot 5->9 and updating head.json: head.json lags at 5.
+    std::fs::write(&head_path, br#"{"head":5}"#)?;
+    assert_eq!(
+        remote.put_batch("session", 3, 12, "laptop", &[7_u8][..], false)?,
+        PutBatchResult::NotHead { head: 9 }
+    );
+
+    // Legacy directory without head.json falls back to walking slots.
+    std::fs::remove_file(&head_path)?;
+    let sessions = remote.sessions()?;
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].1, 9);
+    assert_eq!(
+        remote.put_batch("session", 9, 12, "laptop", &[8_u8][..], false)?,
+        PutBatchResult::Created
+    );
+    let updated_head: serde_json::Value = serde_json::from_slice(&std::fs::read(&head_path)?)?;
+    assert_eq!(updated_head, json!({"head": 12}));
+    Ok(())
+}

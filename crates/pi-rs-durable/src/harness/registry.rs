@@ -1,4 +1,5 @@
 use super::Invocation;
+pub use crate::codemode::ToolNamespace;
 use crate::{
     session::{Error, Result},
     tasks::Task,
@@ -54,6 +55,7 @@ pub struct Extension {
     pub hooks: Vec<super::HookRegistration<super::HookHandlers>>,
     pub wraps: Vec<super::Wrap>,
     pub name: String,
+    pub namespace: Option<ToolNamespace>,
     pub tasks: Vec<Arc<Task<Invocation>>>,
     pub tools: Vec<ToolRegistration>,
     pub sections: Vec<PromptSection>,

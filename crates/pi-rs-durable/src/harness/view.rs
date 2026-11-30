@@ -344,18 +344,16 @@ impl super::Harness {
         ctx: &Context,
     ) -> Result<Observation<ConversationView>> {
         let conversation = self.handle(id);
+        let session = self.session.clone();
         let observation = conversation
             .attach_view(&window, ctx, |value, incarnations| {
                 ctx.check()?;
-                let subscription = conversation.listen_view(
-                    value.clone(),
-                    incarnations,
-                    &window,
-                    host_observer(observer),
-                )?;
+                let (observer, bind) = host_observer(observer, session);
+                let subscription =
+                    conversation.listen_view(value.clone(), incarnations, &window, observer)?;
                 Ok(Observation {
                     value,
-                    subscription,
+                    subscription: bind(subscription),
                 })
             })
             .await?;
@@ -364,13 +362,70 @@ impl super::Harness {
     }
 }
 
+struct GuardState<T> {
+    observer: Option<Arc<Observer<T>>>,
+    subscription: Option<Subscription>,
+    detached: bool,
+}
+
+pub(super) struct GuardHandle<T> {
+    state: std::sync::Mutex<GuardState<T>>,
+    session: crate::session::Session,
+}
+
+impl<T: 'static> GuardHandle<T> {
+    fn release(&self) -> Option<Arc<Observer<T>>> {
+        let (observer, subscription) = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.detached = true;
+            (guard.observer.take(), guard.subscription.take())
+        };
+        drop(subscription);
+        observer
+    }
+
+    pub(super) fn bind(self: Arc<Self>, subscription: Subscription) -> Subscription {
+        let drop_now = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.detached {
+                Some(subscription)
+            } else {
+                guard.subscription = Some(subscription);
+                None
+            }
+        };
+        drop(drop_now);
+        Subscription::new(move || {
+            let _ = self.release();
+        })
+    }
+}
+
 /// Adapters reopen a closed session. App watches instead finish normally.
-pub(super) fn host_observer<T: 'static>(observer: Observer<T>) -> Observer<T> {
-    let current = Arc::new(std::sync::Mutex::new(Some(Arc::new(observer))));
-    let advancing = current.clone();
-    Observer::new(
+/// When a host observer errors or panics, report it to the session reporter, detach its
+/// underlying subscriptions immediately, and deliver `WatchEnd::ListenerError`.
+pub(super) fn host_observer<T: Send + Sync + 'static>(
+    observer: Observer<T>,
+    session: crate::session::Session,
+) -> (Observer<T>, impl FnOnce(Subscription) -> Subscription) {
+    let guard = Arc::new(GuardHandle {
+        state: std::sync::Mutex::new(GuardState {
+            observer: Some(Arc::new(observer)),
+            subscription: None,
+            detached: false,
+        }),
+        session,
+    });
+    let advancing = Arc::clone(&guard);
+    let ending = Arc::clone(&guard);
+    let wrapped = Observer::new(
         move |value, ctx| {
-            let target = advancing.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let target = advancing
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .observer
+                .clone();
             if let Some(target) = target {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     (target.advance)(value, ctx)
@@ -378,25 +433,216 @@ pub(super) fn host_observer<T: 'static>(observer: Observer<T>) -> Observer<T> {
                 let error = match result {
                     Ok(Ok(())) => return Ok(()),
                     Ok(Err(error)) => error.to_string(),
-                    Err(_) => "observer panicked".to_owned(),
+                    Err(payload) => crate::session::panic_message(&*payload),
                 };
-                let failed = advancing.lock().unwrap_or_else(|e| e.into_inner()).take();
-                if let Some(failed) = failed {
-                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        (failed.end)(WatchEnd::ListenerError(error))
-                    }));
+                advancing.session.harness_report_in(
+                    crate::session::ReportKind::Listener,
+                    &error,
+                    Some(ctx),
+                );
+                if let Some(failed) = advancing.release()
+                    && let Err(payload) =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            (failed.end)(WatchEnd::ListenerError(error))
+                        }))
+                {
+                    advancing.session.harness_report(
+                        crate::session::ReportKind::Listener,
+                        &crate::session::panic_message(&*payload),
+                    );
                 }
             }
             Ok(())
         },
         move |end| {
-            let target = current.lock().unwrap_or_else(|e| e.into_inner()).take();
-            if let Some(target) = target {
-                (target.end)(match end {
+            if let Some(target) = ending.release() {
+                let end = match end {
                     WatchEnd::Ended => WatchEnd::Failed("session closed".into()),
                     other => other,
-                });
+                };
+                if let Err(payload) =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (target.end)(end)))
+                {
+                    ending.session.harness_report(
+                        crate::session::ReportKind::Listener,
+                        &crate::session::panic_message(&*payload),
+                    );
+                }
             }
         },
-    )
+    );
+    (wrapped, move |subscription| guard.bind(subscription))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        EntryDraft, Harness,
+        session::{ReportKind, SessionOptions},
+        storage::memory::MemoryStorage,
+        tasks::TaskDefinition,
+    };
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    #[tokio::test]
+    async fn host_observer_detaches_and_reports_errors_for_conversation_and_task_graph()
+    -> Result<()> {
+        let ctx = Context::background();
+        let reported: Arc<Mutex<Vec<(ReportKind, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&reported);
+        let options = SessionOptions {
+            report: Some(Arc::new(move |kind, msg| {
+                sink.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push((kind, msg.to_owned()));
+            })),
+            ..SessionOptions::default()
+        };
+        let harness = Harness::open(Arc::new(MemoryStorage::new()), options, &ctx).await?;
+        let root = harness.root(&ctx).await?;
+        let base_counts = harness.session.observer_counts();
+
+        // 1. Conversation observer returning Err detaches follow_commits + subscribe_close and reports.
+        let conv_calls = Arc::new(AtomicUsize::new(0));
+        let conv_ends = Arc::new(Mutex::new(Vec::new()));
+        let calls_ref = Arc::clone(&conv_calls);
+        let ends_ref = Arc::clone(&conv_ends);
+        let _conv_obs = harness
+            .observe_conversation(
+                root.id,
+                ConversationWindow::default(),
+                Observer::new(
+                    move |_, _| {
+                        calls_ref.fetch_add(1, Ordering::SeqCst);
+                        Err("conv boom".into())
+                    },
+                    move |end| {
+                        ends_ref.lock().unwrap_or_else(|e| e.into_inner()).push(end);
+                    },
+                ),
+                &ctx,
+            )
+            .await?;
+        assert_eq!(
+            harness.session.observer_counts(),
+            (base_counts.0 + 1, base_counts.1 + 1)
+        );
+        root.commit(
+            async |tx| {
+                tx.append_entry(
+                    root.id,
+                    EntryDraft {
+                        kind: "note".into(),
+                        ..Default::default()
+                    },
+                )
+                .await?;
+                Ok(())
+            },
+            &ctx,
+            Default::default(),
+        )
+        .await?;
+        assert_eq!(conv_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            *conv_ends.lock().unwrap_or_else(|e| e.into_inner()),
+            vec![WatchEnd::ListenerError("conv boom".into())]
+        );
+        // Subscriptions must be detached immediately while _conv_obs is still held!
+        assert_eq!(harness.session.observer_counts(), base_counts);
+        // Subsequent commit does not invoke the failed observer again.
+        root.commit(
+            async |tx| {
+                tx.append_entry(
+                    root.id,
+                    EntryDraft {
+                        kind: "note".into(),
+                        ..Default::default()
+                    },
+                )
+                .await?;
+                Ok(())
+            },
+            &ctx,
+            Default::default(),
+        )
+        .await?;
+        assert_eq!(conv_calls.load(Ordering::SeqCst), 1);
+
+        // 2. Task graph observer panicking detaches follow_commits + subscribe_close and reports.
+        let graph_calls = Arc::new(AtomicUsize::new(0));
+        let graph_ends = Arc::new(Mutex::new(Vec::new()));
+        let gcalls = Arc::clone(&graph_calls);
+        let gends = Arc::clone(&graph_ends);
+        let _graph_obs = harness
+            .observe_task_graph(
+                Observer::new(
+                    move |_, _| {
+                        gcalls.fetch_add(1, Ordering::SeqCst);
+                        panic!("graph kaboom");
+                    },
+                    move |end| {
+                        gends.lock().unwrap_or_else(|e| e.into_inner()).push(end);
+                    },
+                ),
+                &ctx,
+            )
+            .await?;
+        assert_eq!(
+            harness.session.observer_counts(),
+            (base_counts.0 + 1, base_counts.1 + 1)
+        );
+        let handler: crate::tasks::PhaseHandler<()> =
+            Arc::new(|_, _, _| Box::pin(async { Ok(()) }));
+        let dummy = crate::define_task(TaskDefinition::<()> {
+            name: "test.dummy".into(),
+            version: 1,
+            initial: Arc::new(|_| Ok(serde_json::json!({"phase":"work"}))),
+            phases: [("work".into(), handler.clone())].into_iter().collect(),
+            abort: handler,
+            migrate: None,
+            hooks: (),
+        });
+        harness
+            .session
+            .commit(
+                async |tx| {
+                    let mut task_options =
+                        crate::session::TaskOptions::new(crate::TaskOwnership::Conversation);
+                    task_options.conversation_id = Some(root.id);
+                    tx.create_task(&dummy, serde_json::json!({}), task_options)
+                        .await?;
+                    Ok(())
+                },
+                &ctx,
+            )
+            .await?;
+        assert_eq!(graph_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            *graph_ends.lock().unwrap_or_else(|e| e.into_inner()),
+            vec![WatchEnd::ListenerError("graph kaboom".into())]
+        );
+        // Subscriptions must be detached immediately while _graph_obs is still held!
+        assert_eq!(harness.session.observer_counts(), base_counts);
+
+        harness.close(&ctx).await?;
+        // Closing must not send a second end event to already-failed observers.
+        assert_eq!(conv_ends.lock().unwrap_or_else(|e| e.into_inner()).len(), 1);
+        assert_eq!(
+            graph_ends.lock().unwrap_or_else(|e| e.into_inner()).len(),
+            1
+        );
+        assert_eq!(
+            *reported.lock().unwrap_or_else(|e| e.into_inner()),
+            vec![
+                (ReportKind::Listener, "conv boom".into()),
+                (ReportKind::Listener, "graph kaboom".into()),
+            ]
+        );
+        Ok(())
+    }
 }

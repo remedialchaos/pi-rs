@@ -386,11 +386,11 @@ impl Harness {
         observer: Observer<WatchCall<Arc<TaskGraph>>>,
         ctx: &Context,
     ) -> Result<Observation<Arc<TaskGraph>>> {
+        let (observer, bind) = super::view::host_observer(observer, self.session.clone());
         let (value, subscription) = self
-            .attach_graph_listener(ctx, |value| {
-                Ok((value, super::view::host_observer(observer)))
-            })
+            .attach_graph_listener(ctx, |value| Ok((value, observer)))
             .await?;
+        let subscription = bind(subscription);
         ctx.check()?;
         Ok(Observation {
             value,

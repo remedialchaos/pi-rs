@@ -30,10 +30,39 @@ pub enum ReadOutcome {
 
 pub type OutcomeCallback = Arc<dyn Fn(&ReadOutcome, &Context) + Send + Sync>;
 
+fn canonical_sql_value(value: &rusqlite::types::Value) -> serde_json::Value {
+    match value {
+        rusqlite::types::Value::Null => serde_json::json!(["n"]),
+        rusqlite::types::Value::Integer(n) => serde_json::json!(["i", n.to_string()]),
+        rusqlite::types::Value::Real(n) => {
+            let bits = if *n == 0.0 {
+                0.0_f64.to_bits()
+            } else {
+                n.to_bits()
+            };
+            serde_json::json!(["r", bits.to_string()])
+        }
+        rusqlite::types::Value::Text(s) => serde_json::json!(["t", s]),
+        rusqlite::types::Value::Blob(b) => serde_json::json!(["b", b]),
+    }
+}
+
 pub fn shared_read_key(shape: &LiveShape, args: &JsonValue) -> Result<String> {
     let canonical = canonical_json_only(args)?;
     Ok(match shape {
-        LiveShape::Rows { range, .. } => format!("rows {} {canonical}", range.limit),
+        LiveShape::Rows { range, paged } => {
+            let bounds = serde_json::to_string(&serde_json::json!([
+                range
+                    .after
+                    .as_deref()
+                    .map(|values| values.iter().map(canonical_sql_value).collect::<Vec<_>>()),
+                range
+                    .through
+                    .as_deref()
+                    .map(|values| values.iter().map(canonical_sql_value).collect::<Vec<_>>()),
+            ]))?;
+            format!("rows {} {paged} {bounds} {canonical}", range.limit)
+        }
         LiveShape::Count => format!("count {canonical}"),
     })
 }

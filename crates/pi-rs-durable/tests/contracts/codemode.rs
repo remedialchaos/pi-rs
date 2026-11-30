@@ -319,7 +319,7 @@ fn tools() -> Host {
 
 async fn execute(
     tool: &CodemodeTool,
-    host: &Host,
+    host: &dyn CodemodeTools,
     documents: &Documents,
     models: Option<&Models>,
     env: Option<&dyn ExecutionEnv>,
@@ -1052,5 +1052,582 @@ async fn resume_checks_version_deadline_and_fingerprint_before_any_new_effect() 
         assert!(text(&result).contains(message), "{result:?}");
     }
     assert!(host.calls.lock().await.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn nested_schema_less_truncation_warns_with_spill_outside_script_value_and_across_replay()
+-> TestResult {
+    use pi_rs_ai::{
+        faux::{faux_assistant_message, faux_provider, faux_text, faux_tool_call},
+        types::Tool,
+    };
+    use pi_rs_chord::output::{OutputLimits, Retain};
+    use pi_rs_durable::{
+        EntryQuery, Extension, Harness, HarnessOptions, HarnessRegistry, ScanOrder,
+        SubmissionStatus, ToolRegistration, create_registry,
+        storage::memory::MemoryStorage,
+        tools::{DiagnosticSeverity, ToolDiagnostic, ToolResult},
+    };
+
+    // 1. Direct CodemodeTool replay check: warning survives replay and never alters script return value.
+    #[derive(Default)]
+    struct TruncatingHost {
+        release_hold: AtomicBool,
+        hold_started: Arc<Notify>,
+        big_runs: AtomicUsize,
+        big_result: Mutex<Option<CodemodeNestedResult>>,
+    }
+    #[async_trait]
+    impl CodemodeTools for TruncatingHost {
+        async fn available_tools(&self, _: &Context) -> Result<CodemodeCatalog, CodemodeError> {
+            Ok(CodemodeCatalog {
+                callable: vec![
+                    spec("big", "Returns truncated text.", false),
+                    spec("hold", "Blocks until released.", false),
+                ],
+                extensions: Vec::new(),
+            })
+        }
+        async fn previous_nested_call(
+            &self,
+            key: &str,
+            _: &Context,
+        ) -> Result<Option<CodemodeNestedInput>, CodemodeError> {
+            if key == "c1" && self.big_result.lock().await.is_some() {
+                return Ok(Some(CodemodeNestedInput {
+                    name: "big".into(),
+                    arguments: json!({}),
+                }));
+            }
+            Ok(None)
+        }
+        async fn execute_nested(
+            &self,
+            request: CodemodeNestedRequest<'_>,
+            context: &Context,
+        ) -> Result<CodemodeNestedResult, CodemodeError> {
+            match request.name {
+                "big" => {
+                    let mut saved = self.big_result.lock().await;
+                    if let Some(existing) = saved.clone() {
+                        return Ok(existing);
+                    }
+                    self.big_runs.fetch_add(1, Ordering::SeqCst);
+                    let res = CodemodeNestedResult {
+                        structured_output: Some(json!("one\n")),
+                        diagnostics: vec![
+                            ToolDiagnostic::new(
+                                DiagnosticSeverity::Info,
+                                Some("full_output"),
+                                "Full output: /tmp/big.txt",
+                            ),
+                            ToolDiagnostic::new(
+                                DiagnosticSeverity::Warn,
+                                Some("truncated"),
+                                "Output truncated to its beginning: 1 lines, 3 bytes dropped",
+                            ),
+                        ],
+                        ..Default::default()
+                    };
+                    *saved = Some(res.clone());
+                    Ok(res)
+                }
+                "hold" => {
+                    if !self.release_hold.load(Ordering::SeqCst) {
+                        self.hold_started.notify_one();
+                        if let Some(signal) = context.abort_signal() {
+                            let _ = signal.cancelled().await;
+                        }
+                        return Err(CodemodeError::Interrupted);
+                    }
+                    Ok(CodemodeNestedResult {
+                        structured_output: Some(json!("ok")),
+                        ..Default::default()
+                    })
+                }
+                other => Err(CodemodeError::Dispatch(format!("unexpected {other}"))),
+            }
+        }
+    }
+
+    let tool = create_codemode_tool(CodemodeToolOptions::default());
+    let host = TruncatingHost::default();
+    let documents = Documents::default();
+    let code = "const value = await tools.big({}); await tools.hold({}); return value.length;";
+    let (attempt_ctx, cancel) = Context::background().with_cancel();
+    let hold_started = Arc::clone(&host.hold_started);
+    tokio::spawn(async move {
+        hold_started.notified().await;
+        cancel.cancel("restart");
+    });
+    let interrupted = execute(&tool, &host, &documents, None, None, code, &attempt_ctx).await;
+    assert!(interrupted.is_err());
+    assert_eq!(host.big_runs.load(Ordering::SeqCst), 1);
+
+    host.release_hold.store(true, Ordering::SeqCst);
+    let resumed = execute(
+        &tool,
+        &host,
+        &documents,
+        None,
+        None,
+        code,
+        &Context::background(),
+    )
+    .await?;
+    assert_eq!(host.big_runs.load(Ordering::SeqCst), 1);
+    assert!(!resumed.is_error);
+    assert!(
+        text(&resumed).ends_with("\nOutput:\n4"),
+        "got: {}",
+        text(&resumed)
+    );
+    assert_eq!(
+        resumed.diagnostics,
+        vec![ToolDiagnostic::new(
+            DiagnosticSeverity::Warn,
+            Some("nested_output_truncated"),
+            "tools.big: Output truncated to its beginning: 1 lines, 3 bytes dropped\nFull output: /tmp/big.txt",
+        )]
+    );
+
+    // 2. End-to-end through Harness: codemode tool result renders <harness> warning outside script value.
+    let ctx = Context::background();
+    let registry = create_registry();
+    registry.install(create_codemode_harness_extension(
+        CodemodeToolOptions::default(),
+    ))?;
+    registry.install(Extension {
+        name: "big-ext".into(),
+        tools: vec![ToolRegistration {
+            declaration: Tool {
+                name: "big".into(),
+                description: "Big text output.".into(),
+                parameters: json!({"type":"object","properties":{}}),
+                constrained_sampling: None,
+            },
+            sequential: false,
+            prepare_arguments: None,
+            cancel: None,
+            structured_output_schema: None,
+            output_limits: Some(OutputLimits {
+                max_bytes: 1024,
+                max_lines: 1,
+                retain: Retain::Head,
+            }),
+            replay_safe: true,
+            callers: Some(vec!["tools".into()]),
+            deferred: false,
+            execute: Arc::new(|_, _, _| {
+                Box::pin(async move {
+                    Ok(ToolResult {
+                        output: Some(vec![pi_rs_ai::InputContent::Text("one\ntwo".into())]),
+                        diagnostics: Some(vec![ToolDiagnostic::new(
+                            DiagnosticSeverity::Info,
+                            Some("full_output"),
+                            "Full output: /tmp/big.txt",
+                        )]),
+                        ..Default::default()
+                    }
+                    .into())
+                })
+            }),
+        }],
+        ..Default::default()
+    })?;
+    let faux = faux_provider(Default::default());
+    let mut first = faux_assistant_message(vec![faux_tool_call(
+        "codemode",
+        serde_json::from_value(
+            json!({"code": "const value = await tools.big({}); return value.length;"}),
+        )?,
+        Some("call-trunc".into()),
+    )]);
+    first.stop_reason = pi_rs_ai::StopReason::ToolUse;
+    faux.set_responses([
+        first.into(),
+        faux_assistant_message(vec![faux_text("ok")]).into(),
+    ]);
+    let models = pi_rs_ai::registry::Models::default();
+    models.set_provider(faux.provider.clone());
+    let model = &faux.models[0];
+    let harness = Harness::open_with(
+        Arc::new(MemoryStorage::new()),
+        HarnessOptions {
+            models: models.into(),
+            registry: Arc::new(HarnessRegistry::Local(registry)),
+            ..Default::default()
+        },
+        &ctx,
+    )
+    .await?;
+    let root = harness.root(&ctx).await?;
+    root.configure(
+        &[
+            (
+                "model".into(),
+                json!({"provider": model.provider, "modelId": model.id}),
+            ),
+            (
+                "extensions".into(),
+                json!([{"name": "codemode"}, {"name": "big-ext"}]),
+            ),
+        ]
+        .into_iter()
+        .collect(),
+        &ctx,
+    )
+    .await?;
+    let sub = root
+        .submit(
+            serde_json::from_value(json!({"type": "input", "content": "run"}))?,
+            &ctx,
+        )
+        .await?;
+    assert_eq!(sub.wait(&ctx).await?.status, SubmissionStatus::Done);
+    let entries = root
+        .entries(
+            EntryQuery {
+                conversation_id: root.id,
+                order: Some(ScanOrder::Ascending),
+                ..Default::default()
+            },
+            32,
+            None,
+            &ctx,
+        )
+        .await?
+        .items;
+    let tool_entry = entries
+        .iter()
+        .find(|e| e.kind == "pi.tool-result")
+        .ok_or("missing tool result")?;
+    let rendered = tool_entry
+        .model
+        .as_ref()
+        .and_then(|msgs| msgs.first())
+        .and_then(|m| m["content"].as_array())
+        .ok_or("missing content")?
+        .iter()
+        .filter_map(|item| item["text"].as_str())
+        .collect::<String>();
+    assert!(
+        rendered.ends_with(
+            "\nOutput:\n4<harness>\n[warn] tools.big: Output truncated to its beginning: 1 lines, 3 bytes dropped\nFull output: /tmp/big.txt\n</harness>"
+        ),
+        "unexpected rendered output: {rendered:?}"
+    );
+    harness.close(&ctx).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn extension_namespace_wires_through_harness_codemode_prompt_and_discovery() -> TestResult {
+    use pi_rs_ai::{
+        faux::{faux_assistant_message, faux_provider, faux_text, faux_tool_call},
+        types::Tool,
+    };
+    use pi_rs_durable::{
+        EntryQuery, Extension, Harness, HarnessOptions, HarnessRegistry, ScanOrder,
+        SubmissionStatus, ToolNamespace, ToolRegistration, create_registry,
+        storage::memory::MemoryStorage, tools::ToolResult,
+    };
+
+    let ctx = Context::background();
+    let registry = create_registry();
+    registry.install(create_codemode_harness_extension(
+        CodemodeToolOptions::default(),
+    ))?;
+    registry.install(Extension {
+        name: "crm-ext".into(),
+        namespace: Some(ToolNamespace {
+            name: "crm".into(),
+            description: "Customer records.".into(),
+            instructions: Some("Pass customer IDs.".into()),
+        }),
+        tools: vec![ToolRegistration {
+            declaration: Tool {
+                name: "lookup_customer".into(),
+                description: "Look up a customer record by ID.".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {"id": {"type": "string"}},
+                    "required": ["id"]
+                }),
+                constrained_sampling: None,
+            },
+            sequential: false,
+            prepare_arguments: None,
+            cancel: None,
+            structured_output_schema: None,
+            output_limits: None,
+            replay_safe: true,
+            callers: Some(vec!["tools".into()]),
+            deferred: false,
+            execute: Arc::new(|args, _, _| {
+                Box::pin(async move {
+                    Ok(ToolResult {
+                        output: Some(vec![InputContent::Text(
+                            format!("customer:{}", args["id"].as_str().unwrap_or("")).into(),
+                        )]),
+                        ..Default::default()
+                    }
+                    .into())
+                })
+            }),
+        }],
+        ..Default::default()
+    })?;
+
+    let faux = faux_provider(Default::default());
+    let mut first = faux_assistant_message(vec![faux_tool_call(
+        "codemode",
+        serde_json::from_value(json!({
+            "code": r#"
+                const ns = await describeNamespace("crm");
+                const found = await searchTools("customer", { namespace: "crm" });
+                const missed = await searchTools("customer", { namespace: "other" });
+                return { ns, found: found.map(t => t.name), missed };
+            "#
+        }))?,
+        Some("call-1".into()),
+    )]);
+    first.stop_reason = StopReason::ToolUse;
+    faux.set_responses([
+        first.into(),
+        faux_assistant_message(vec![faux_text("done")]).into(),
+    ]);
+    let models = Models::default();
+    models.set_provider(faux.provider.clone());
+    let model = &faux.models[0];
+
+    let harness = Harness::open_with(
+        Arc::new(MemoryStorage::new()),
+        HarnessOptions {
+            models: models.into(),
+            registry: Arc::new(HarnessRegistry::Local(registry)),
+            ..Default::default()
+        },
+        &ctx,
+    )
+    .await?;
+    let root = harness.root(&ctx).await?;
+    root.configure(
+        &[
+            (
+                "model".into(),
+                json!({"provider": model.provider, "modelId": model.id}),
+            ),
+            (
+                "extensions".into(),
+                json!([{"name": "codemode"}, {"name": "crm-ext"}]),
+            ),
+        ]
+        .into_iter()
+        .collect(),
+        &ctx,
+    )
+    .await?;
+    let submitted = root
+        .submit(
+            serde_json::from_value(json!({"type": "input", "content": "inspect crm"}))?,
+            &ctx,
+        )
+        .await?;
+    let settled = submitted.wait(&ctx).await?;
+    assert_eq!(settled.status, SubmissionStatus::Done);
+
+    let entries = root
+        .entries(
+            EntryQuery {
+                conversation_id: root.id,
+                order: Some(ScanOrder::Ascending),
+                ..Default::default()
+            },
+            32,
+            None,
+            &ctx,
+        )
+        .await?
+        .items;
+    let system = entries
+        .iter()
+        .find(|e| e.kind == "pi.system")
+        .ok_or("missing system entry")?;
+    let section = system
+        .model
+        .as_ref()
+        .and_then(|msgs| msgs.first())
+        .and_then(|m| m["sections"]["codemode"].as_str())
+        .ok_or("missing codemode prompt section")?;
+    assert!(
+        section.contains("## crm\nCustomer records."),
+        "expected namespace header in codemode section, got:\n{section}"
+    );
+
+    let tool_result = entries
+        .iter()
+        .find(|e| e.kind == "pi.tool-result")
+        .ok_or("missing tool result entry")?;
+    let result_text: String = tool_result
+        .model
+        .as_ref()
+        .and_then(|msgs| msgs.first())
+        .and_then(|m| m["content"].as_array())
+        .ok_or("missing tool result content")?
+        .iter()
+        .filter_map(|item| item["text"].as_str())
+        .collect();
+    let payload = result_text
+        .split_once("\nOutput:\n")
+        .map_or(result_text.as_str(), |(_, body)| body);
+    let parsed: Value = serde_json::from_str(payload)?;
+    assert_eq!(
+        parsed,
+        json!({
+            "ns": {
+                "name": "crm",
+                "description": "Customer records.",
+                "instructions": "Pass customer IDs.",
+                "tools": ["lookup_customer"]
+            },
+            "found": ["lookup_customer"],
+            "missed": []
+        })
+    );
+    harness.close(&ctx).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn structured_tool_truncation_does_not_emit_nested_warning() -> TestResult {
+    use pi_rs_durable::tools::{DiagnosticSeverity, ToolDiagnostic};
+
+    struct StructuredHost;
+    #[async_trait]
+    impl CodemodeTools for StructuredHost {
+        async fn available_tools(&self, _: &Context) -> Result<CodemodeCatalog, CodemodeError> {
+            Ok(CodemodeCatalog {
+                callable: vec![spec("big", "Structured output.", true)],
+                extensions: Vec::new(),
+            })
+        }
+        async fn previous_nested_call(
+            &self,
+            _: &str,
+            _: &Context,
+        ) -> Result<Option<CodemodeNestedInput>, CodemodeError> {
+            Ok(None)
+        }
+        async fn execute_nested(
+            &self,
+            _: CodemodeNestedRequest<'_>,
+            _: &Context,
+        ) -> Result<CodemodeNestedResult, CodemodeError> {
+            Ok(CodemodeNestedResult {
+                structured_output: Some(json!("whole value")),
+                diagnostics: vec![ToolDiagnostic::new(
+                    DiagnosticSeverity::Warn,
+                    Some("truncated"),
+                    "Output truncated to its beginning: 1 lines, 3 bytes dropped",
+                )],
+                ..Default::default()
+            })
+        }
+    }
+
+    let tool = create_codemode_tool(CodemodeToolOptions::default());
+    let documents = Documents::default();
+    let result = execute(
+        &tool,
+        &StructuredHost,
+        &documents,
+        None,
+        None,
+        "return await tools.big({});",
+        &Context::background(),
+    )
+    .await?;
+    assert!(!result.is_error);
+    assert!(text(&result).ends_with("Output:\nwhole value"));
+    assert!(result.diagnostics.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn nested_truncation_warnings_bound_fan_out_examples_and_message_length() -> TestResult {
+    use pi_rs_durable::tools::{DiagnosticSeverity, ToolDiagnostic};
+
+    struct FanOutHost;
+    #[async_trait]
+    impl CodemodeTools for FanOutHost {
+        async fn available_tools(&self, _: &Context) -> Result<CodemodeCatalog, CodemodeError> {
+            Ok(CodemodeCatalog {
+                callable: vec![spec("big-tool", "Truncated fan-out tool.", false)],
+                extensions: Vec::new(),
+            })
+        }
+        async fn previous_nested_call(
+            &self,
+            _: &str,
+            _: &Context,
+        ) -> Result<Option<CodemodeNestedInput>, CodemodeError> {
+            Ok(None)
+        }
+        async fn execute_nested(
+            &self,
+            request: CodemodeNestedRequest<'_>,
+            _: &Context,
+        ) -> Result<CodemodeNestedResult, CodemodeError> {
+            let idx = request.arguments["i"].as_u64().unwrap_or(0);
+            let long_detail = "x".repeat(3000);
+            Ok(CodemodeNestedResult {
+                structured_output: Some(json!("one\n")),
+                diagnostics: vec![ToolDiagnostic::new(
+                    DiagnosticSeverity::Warn,
+                    Some("truncated"),
+                    format!("call-{idx}: {long_detail}"),
+                )],
+                ..Default::default()
+            })
+        }
+    }
+
+    let tool = create_codemode_tool(CodemodeToolOptions::default());
+    let documents = Documents::default();
+    let result = execute(
+        &tool,
+        &FanOutHost,
+        &documents,
+        None,
+        None,
+        "await Promise.all(Array.from({length: 12}, (_, i) => tools.big_tool({ i })));",
+        &Context::background(),
+    )
+    .await?;
+    assert!(!result.is_error);
+    assert_eq!(result.diagnostics.len(), 6);
+    for (idx, diag) in result.diagnostics[..5].iter().enumerate() {
+        assert_eq!(diag.severity, DiagnosticSeverity::Warn);
+        assert_eq!(diag.code.as_deref(), Some("nested_output_truncated"));
+        assert!(
+            diag.message
+                .starts_with(&format!("tools.big_tool: call-{idx}: ")),
+            "expected call-order example {idx}, got: {}",
+            &diag.message[..diag.message.len().min(60)]
+        );
+        assert!(diag.message.ends_with("..."));
+        assert_eq!(diag.message.encode_utf16().count(), 2048);
+        assert!(!diag.message.contains("Full output:"));
+    }
+    assert_eq!(
+        result.diagnostics[5],
+        ToolDiagnostic::new(
+            DiagnosticSeverity::Warn,
+            Some("nested_output_truncated"),
+            "Additional nested calls with truncated output: 7.",
+        )
+    );
     Ok(())
 }

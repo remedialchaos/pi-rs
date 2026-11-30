@@ -144,6 +144,7 @@ impl StagedReload {
                 state.generation += 1;
                 state.activating = false;
                 state.served = target.clone();
+                let activating = state.activating_cancel.take();
                 if target.is_some() {
                     state.old = state.attempt.take();
                     state.phase = RefState::Loading;
@@ -153,6 +154,15 @@ impl StagedReload {
                     };
                 }
                 drop(state);
+                if let Some((signal, cancel, token)) = activating {
+                    token.ends_with(signal);
+                    cancel.cancel(if target.is_some() {
+                        "replaced by a reload"
+                    } else {
+                        "type no longer served"
+                    });
+                    object.documents.fence(&token);
+                }
                 object.moved()?;
             }
             Ok(())

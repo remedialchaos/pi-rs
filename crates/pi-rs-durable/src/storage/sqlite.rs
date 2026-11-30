@@ -4,7 +4,7 @@ use super::memory::{
 };
 use super::scan::{MAX_SAFE_INTEGER, ScanStart, document_scan_start, paginate, scan_start};
 use super::*;
-use pi_rs_chord::sqlite::{apply_migrations_in, validate_sqlite_schema_prefix};
+use pi_rs_chord::sqlite::{BOUND_LIMIT, apply_migrations_in, validate_sqlite_schema_prefix};
 use rusqlite::types::Value as Cell;
 use rusqlite::{
     Connection, OptionalExtension, Params, TransactionBehavior, params, params_from_iter,
@@ -207,7 +207,7 @@ impl Db<'_> {
         let mut rows = Vec::new();
         self.rows(
             &format!(
-                "SELECT record FROM {p}{table} WHERE {clauses} ORDER BY id {direction} LIMIT ?"
+                "SELECT record FROM {p}{table} WHERE {clauses} ORDER BY id {direction} {BOUND_LIMIT}"
             ),
             params_from_iter(filters.params),
             &mut rows,
@@ -677,7 +677,7 @@ impl Storage for SqliteStorage {
             if let Some(after)=start.after { match start.order { ScanOrder::Ascending => min=min.max(after+1), ScanOrder::Descending => max=max.min(after-1) } }
             let p=db.p;
             let direction=direction(start.order);
-            let sql=format!("SELECT record FROM {p}entries WHERE conversation_id=? AND id>=? AND id<=? ORDER BY id {direction} LIMIT ?");
+            let sql=format!("SELECT record FROM {p}entries WHERE conversation_id=? AND id>=? AND id<=? ORDER BY id {direction} {BOUND_LIMIT}");
             let mut output=Vec::new();
             let capacity=limit.saturating_add(1);
             let mut segments=Vec::new();
@@ -812,4 +812,183 @@ fn sql_int(value: u64) -> StorageResult<i64> {
 fn nonnegative(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<u64> {
     let value = row.get::<_, i64>(column)?;
     u64::try_from(value).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(column, value))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::StatementStatus;
+    use serde_json::json;
+
+    #[test]
+    fn sqlite_scans_including_ascending_entries_do_not_reprepare_across_limits() -> StorageResult<()>
+    {
+        let storage = SqliteStorage::in_memory()?;
+        let writes = vec![
+            StorageWrite::Conversation {
+                value: ConversationRecord {
+                    id: 1,
+                    parent: None,
+                    owner: None,
+                },
+            },
+            StorageWrite::Entry {
+                value: EntryRecord {
+                    id: 2,
+                    conversation_id: 1,
+                    kind: "note".into(),
+                    model: None,
+                    data: None,
+                    head: Some(2),
+                    edits: None,
+                    by_task_id: None,
+                },
+            },
+            StorageWrite::Task {
+                value: serde_json::from_value(json!({
+                    "id": 3, "conversationId": 1, "kind": "work", "version": 1,
+                    "input": null, "background": false, "abortRequested": false,
+                    "state": {"status": "pending", "checkpoint": null}
+                }))?,
+            },
+            StorageWrite::Submission {
+                value: serde_json::from_value(json!({
+                    "id": 4, "conversationId": 1, "requestId": "req-1",
+                    "status": "queued", "type": "input"
+                }))?,
+            },
+            StorageWrite::DocumentCreate {
+                record: DocumentCreate {
+                    id: 5,
+                    kind: "doc".into(),
+                    scope: DocumentScope::Session,
+                    key: None,
+                    history: None,
+                    fork: None,
+                },
+                content: DocumentContent::Base {
+                    version: 1,
+                    value: JsonObject::new(),
+                },
+            },
+        ];
+        storage.commit(&[writes], &mut |_, _| {})?;
+
+        let run_all = |limit: usize| -> StorageResult<()> {
+            assert_eq!(
+                storage
+                    .scan_conversations(&ConversationQuery::default(), limit, None)?
+                    .items
+                    .len(),
+                1
+            );
+            assert_eq!(
+                storage
+                    .scan_entries(
+                        &EntryQuery {
+                            conversation_id: 1,
+                            ..Default::default()
+                        },
+                        limit,
+                        None,
+                    )?
+                    .items
+                    .len(),
+                1
+            );
+            assert_eq!(
+                storage
+                    .scan_entries(
+                        &EntryQuery {
+                            conversation_id: 1,
+                            order: Some(ScanOrder::Ascending),
+                            ..Default::default()
+                        },
+                        limit,
+                        None,
+                    )?
+                    .items
+                    .len(),
+                1
+            );
+            assert_eq!(
+                storage
+                    .scan_tasks(
+                        &TaskQuery {
+                            status: Some(TaskStatus::Pending),
+                            ..Default::default()
+                        },
+                        limit,
+                        None,
+                    )?
+                    .items
+                    .len(),
+                1
+            );
+            assert_eq!(
+                storage
+                    .scan_submissions(&SubmissionQuery::default(), limit, None)?
+                    .items
+                    .len(),
+                1
+            );
+            assert_eq!(
+                storage
+                    .scan_documents(
+                        &DocumentQuery {
+                            scope: DocumentScope::Session,
+                            kind: None,
+                            at: DocumentPoint::Current,
+                        },
+                        limit,
+                        None,
+                    )?
+                    .items
+                    .len(),
+                1
+            );
+            Ok(())
+        };
+
+        let statements = [
+            format!("SELECT record FROM conversations WHERE id > ? ORDER BY id ASC {BOUND_LIMIT}"),
+            format!(
+                "SELECT record FROM entries WHERE conversation_id=? AND id>=? AND id<=? ORDER BY id DESC {BOUND_LIMIT}"
+            ),
+            format!(
+                "SELECT record FROM entries WHERE conversation_id=? AND id>=? AND id<=? ORDER BY id ASC {BOUND_LIMIT}"
+            ),
+            format!(
+                "SELECT record FROM tasks WHERE status = ? AND id > ? ORDER BY id ASC {BOUND_LIMIT}"
+            ),
+            format!("SELECT record FROM submissions WHERE id > ? ORDER BY id ASC {BOUND_LIMIT}"),
+            format!(
+                "SELECT record FROM documents WHERE scope_kind = ? AND owner_id = ? AND retired_at IS NULL AND id > ? ORDER BY id ASC {BOUND_LIMIT}"
+            ),
+        ];
+
+        // Warm statement cache at limit=1, then reset counters before running at limit=5.
+        run_all(1)?;
+        storage.read(|db| {
+            for sql in &statements {
+                let stmt = db.connection.prepare_cached(sql)?;
+                let _ = stmt.reset_status(StatementStatus::Run);
+                let _ = stmt.reset_status(StatementStatus::RePrepare);
+            }
+            Ok(())
+        })?;
+
+        run_all(5)?;
+        storage.read(|db| {
+            for sql in &statements {
+                let stmt = db.connection.prepare_cached(sql)?;
+                let runs = stmt.get_status(StatementStatus::Run);
+                let reprepares = stmt.get_status(StatementStatus::RePrepare);
+                assert!(runs > 0, "expected cached statement to run: {sql}");
+                assert_eq!(reprepares, 0, "unexpected reprepare for statement: {sql}");
+            }
+            Ok(())
+        })?;
+        Ok(())
+    }
 }

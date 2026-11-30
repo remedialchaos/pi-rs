@@ -32,6 +32,9 @@ pub fn add_usage(total: &mut Usage, usage: &Usage) {
     if let Some(value) = usage.cache_write_1h {
         *total.cache_write_1h.get_or_insert(0.) += value;
     }
+    if let Some(value) = usage.image_output {
+        *total.image_output.get_or_insert(0.) += value;
+    }
     total.cost.input += usage.cost.input;
     total.cost.output += usage.cost.output;
     total.cost.cache_read += usage.cost.cache_read;
@@ -86,4 +89,45 @@ pub async fn record_usage(
         serde_json::Value::Object(entries).into(),
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::add_usage;
+    use pi_rs_ai::types::Usage;
+
+    #[test]
+    fn add_usage_accumulates_image_output_without_synthesizing_zero() {
+        let mut total = Usage::default();
+        add_usage(&mut total, &Usage::default());
+        assert_eq!(total.image_output, None);
+
+        let first = Usage {
+            output: 200.0,
+            image_output: Some(128.0),
+            total_tokens: 200.0,
+            ..Usage::default()
+        };
+        add_usage(&mut total, &first);
+        assert_eq!(total.image_output, Some(128.0));
+
+        let second = Usage {
+            output: 100.0,
+            image_output: Some(64.0),
+            total_tokens: 100.0,
+            ..Usage::default()
+        };
+        add_usage(&mut total, &second);
+        assert_eq!(total.image_output, Some(192.0));
+
+        let omitted = Usage {
+            output: 50.0,
+            image_output: None,
+            total_tokens: 50.0,
+            ..Usage::default()
+        };
+        add_usage(&mut total, &omitted);
+        assert_eq!(total.image_output, Some(192.0));
+        assert_eq!(total.output, 350.0);
+    }
 }

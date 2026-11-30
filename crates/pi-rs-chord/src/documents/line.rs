@@ -89,11 +89,16 @@ impl Drop for Lease {
 pub struct SealToken {
     pub(super) signal: AbortSignal,
     cancel: Cancel,
+    ends: Arc<Mutex<Vec<AbortSignal>>>,
 }
 impl Default for SealToken {
     fn default() -> Self {
         let (signal, cancel) = AbortSignal::new();
-        Self { signal, cancel }
+        Self {
+            signal,
+            cancel,
+            ends: Arc::new(Mutex::new(Vec::new())),
+        }
     }
 }
 impl SealToken {
@@ -102,6 +107,18 @@ impl SealToken {
     }
     pub fn seal(&self) {
         self.cancel.cancel("released: sealed")
+    }
+    /// Remembers that its owner aborts `signal` to end its own work; called before the abort.
+    pub fn ends_with(&self, signal: AbortSignal) {
+        let mut ends = lock(&self.ends);
+        if !ends.iter().any(|existing| existing.same(&signal)) {
+            ends.push(signal);
+        }
+    }
+    /// Whether `origin` (an abort's root source, `signal.origin()`) is a signal its owner aborted
+    /// to end its own work.
+    pub fn ended_by(&self, origin: &AbortSignal) -> bool {
+        lock(&self.ends).iter().any(|signal| signal.same(origin))
     }
     pub(super) fn same(&self, other: &Self) -> bool {
         self.signal.same(&other.signal)

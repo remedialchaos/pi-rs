@@ -443,6 +443,7 @@ fn model_result(
             structured_output: Some(serde_json::to_value(result)?),
             is_error: !ok,
             errors: Vec::new(),
+            diagnostics: Vec::new(),
             usage,
             duration_ms: None,
         },

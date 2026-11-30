@@ -1,6 +1,6 @@
 //! Immutable queries, keyset pages and wire-compatible cursors.
 use super::{TableDefinition, expression::*, table::*};
-use crate::Result;
+use crate::{Result, sqlite::BOUND_LIMIT};
 use rusqlite::{Connection, params_from_iter, types::Value as SqlValue};
 use serde_json::{Value, json};
 #[derive(Clone, Debug)]
@@ -161,7 +161,7 @@ impl Query {
         let mut sql = format!("SELECT {select} FROM {}{filter}", quote(&self.table));
         if !count {
             sql.push_str(&format!(
-                " ORDER BY {} LIMIT ?",
+                " ORDER BY {} {BOUND_LIMIT}",
                 order
                     .iter()
                     .map(|n| format!(

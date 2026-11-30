@@ -954,3 +954,104 @@ async fn held_key_tracks_the_same_key_after_provider_reload() -> Result<()> {
     assert!(source.value().is_err());
     host.close(&ctx).await
 }
+
+#[tokio::test]
+async fn registry_version_change_clears_stale_last_good_and_notifies_readers() -> Result<()> {
+    use pi_rs_chord::{
+        registries::{RegistryProvider, define_registry},
+        watch::NativeWatchCall,
+    };
+
+    let host = create_host(HostOptions::default())?;
+    let ctx = Context::background();
+    let v1 = define_registry::<JsonValue, JsonValue>("app.switch", 1)?;
+    let v2 = define_registry::<JsonValue, JsonValue>("app.switch", 2)?;
+
+    let first_token = v1.clone();
+    let first = PluginFacet::new(
+        "provider",
+        define_facet(move |h| {
+            h.serve_registry(
+                first_token.clone(),
+                RegistryProvider::new(|_, _| Ok(JsonValue::Number(42.0))),
+            )
+        }),
+    );
+    let failed_token = v2.clone();
+    let failed = PluginFacet::new(
+        "provider",
+        define_facet(move |h| {
+            h.serve_registry(
+                failed_token.clone(),
+                RegistryProvider::new(|_, _| {
+                    Err(pi_rs_chord::Error::Invalid("no version-2 value yet".into()))
+                }),
+            )
+        }),
+    );
+    let healthy_token = v2.clone();
+    let healthy = PluginFacet::new(
+        "provider",
+        define_facet(move |h| {
+            h.serve_registry(
+                healthy_token.clone(),
+                RegistryProvider::new(|_, _| Ok(JsonValue::String("ready".into()))),
+            )
+        }),
+    );
+
+    let record = host.registry(v1.clone());
+    let seen = Arc::new(std::sync::Mutex::new(Vec::<
+        NativeWatchCall<Option<JsonValue>>,
+    >::new()));
+    let log = seen.clone();
+    let _obs = record.source().observe(
+        &ctx,
+        move |call, _| {
+            log.lock().unwrap_or_else(|e| e.into_inner()).push(call);
+            Ok(())
+        },
+        |_| {},
+    )?;
+
+    host.load(vec![first], &ctx).await?;
+    assert_eq!(record.value(1)?, JsonValue::Number(42.0));
+    assert_eq!(record.last_good(), Some(JsonValue::Number(42.0)));
+
+    // Version switch whose first compose fails must NOT retain v1's last_good value.
+    host.reload(vec![failed], &ctx).await?;
+    assert_eq!(record.last_good(), None);
+    assert_eq!(record.source().value(), None);
+    let err = record
+        .value(2)
+        .err()
+        .ok_or_else(|| pi_rs_chord::Error::Invalid("expected version-2 compose failure".into()))?;
+    assert!(
+        err.to_string().contains("no version-2 value yet"),
+        "unexpected error: {err}"
+    );
+
+    // Recovering on v2 delivers the new value.
+    host.reload(vec![healthy], &ctx).await?;
+    assert_eq!(record.value(2)?, JsonValue::String("ready".into()));
+    assert_eq!(record.last_good(), Some(JsonValue::String("ready".into())));
+
+    // Switching back to v1 with an identical value still notifies observers of the version switch.
+    let same_val_v1 = v1.clone();
+    let back_to_v1 = PluginFacet::new(
+        "provider",
+        define_facet(move |h| {
+            h.serve_registry(
+                same_val_v1.clone(),
+                RegistryProvider::new(|_, _| Ok(JsonValue::String("ready".into()))),
+            )
+        }),
+    );
+    let before = seen.lock().unwrap_or_else(|e| e.into_inner()).len();
+    host.reload(vec![back_to_v1], &ctx).await?;
+    let after = seen.lock().unwrap_or_else(|e| e.into_inner()).len();
+    assert_eq!(after, before + 1);
+    assert_eq!(record.value(1)?, JsonValue::String("ready".into()));
+
+    host.close(&ctx).await
+}

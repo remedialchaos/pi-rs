@@ -24,7 +24,7 @@ pub(crate) fn catalog(agent: &Agent) -> CodemodeCatalog {
             .extensions
             .iter()
             .map(|e| CodemodeExtensionSpec {
-                namespace: None,
+                namespace: e.namespace.clone(),
                 tools: e.tools.iter().map(|t| t.declaration.name.clone()).collect(),
             })
             .collect(),
@@ -150,6 +150,7 @@ impl CodemodeExtension {
                     ToolResult {
                         output: Some(result.output),
                         is_error: Some(result.is_error),
+                        diagnostics: (!result.diagnostics.is_empty()).then_some(result.diagnostics),
                         details: Some(result.details),
                         ..Default::default()
                     }
