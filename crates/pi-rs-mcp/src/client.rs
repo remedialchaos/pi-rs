@@ -6,26 +6,41 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::{
     Arc, Mutex, Weak,
-    atomic::{AtomicI64, Ordering as AtomicOrdering},
+    atomic::{AtomicBool, AtomicI64, Ordering as AtomicOrdering},
 };
 use std::time::Duration;
 
 use indexmap::IndexMap;
-use serde_json::{Value, json};
-use tokio::sync::{Notify, oneshot};
+use serde_json::{Map, Value, json};
+use tokio::sync::{Notify, oneshot, watch};
 
-use crate::abort::AbortSignal;
+use crate::abort::{AbortController, AbortSignal};
 use crate::protocol::{
-    CallToolResult, ClientCapabilities, Implementation, InitializeResult, JsonRpcId,
-    JsonRpcMessage, JsonRpcRequest, JsonRpcResponse, LATEST_PROTOCOL_VERSION, McpError,
-    McpErrorEvent, McpTransportError, ProgressNotification, ReadResourceResult, Resource,
-    ResourceTemplate, Root, ServerCapabilities, Tool, is_json_rpc_id, is_object,
-    is_supported_protocol_version, json_rpc_error_codes, normalize_own_request_id,
+    CallToolResult, ClientCapabilities, HEADER_MISMATCH_ERROR_CODE, Implementation,
+    InitializeResult, InputRequest, JsonRpcId, JsonRpcMessage, JsonRpcRequest, JsonRpcResponse,
+    LATEST_PROTOCOL_VERSION, LoggingLevel, McpError, McpErrorEvent, McpProtocolMode,
+    McpTransportError, ProgressNotification, ReadResourceResult, Resource, ResourceTemplate, Root,
+    STATELESS_ERROR_CODES, STATELESS_PROTOCOL_VERSION, ServerCapabilities, StatelessRequestMeta,
+    StatelessResult, SubscriptionFilter, Tool, ToolHeaderBinding, ToolHeaderBindings,
+    is_json_rpc_id, is_object, is_supported_protocol_version, json_rpc_error_codes,
+    normalize_own_request_id, read_stateless_result, read_subscription_filter, subscription_id_of,
+    tool_header_bindings, tool_param_headers, validate_discover_result, with_stateless_meta,
 };
-use crate::transports::{McpTransport, McpTransportSendOptions};
+use crate::transports::{McpTransport, McpTransportSendOptions, json_rpc_error_in};
 
 const DEFAULT_REQUEST_TIMEOUT_MS: u64 = 30_000;
 const MAX_LIST_PAGES: u32 = 1_000;
+/// Bounds `server/discover` after a rejected `initialize`. The server already answered once, so a
+/// stateless server answers quickly; a legacy server that ignores the request must not hold up the
+/// error.
+const DISCOVER_AFTER_INITIALIZE_TIMEOUT_MS: u64 = 10_000;
+/// Rounds of input a server may ask for before one request completes. Servers may ask again until
+/// they have what they need; this bounds a server that never does.
+const MAX_INPUT_ROUNDS: usize = 16;
+
+fn is_input_method(method: &str) -> bool {
+    matches!(method, "tools/call" | "resources/read" | "prompts/get")
+}
 
 /// The connection's lifecycle state.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -56,10 +71,19 @@ pub struct McpClientOptions {
     pub title: Option<String>,
     /// Declared in `initialize`; extended with `roots` when `roots` are given.
     pub capabilities: Option<ClientCapabilities>,
-    /// One of [`SUPPORTED_PROTOCOL_VERSIONS`]. Default: the latest.
+    /// Version the `initialize` handshake asks for. Default: [`LATEST_PROTOCOL_VERSION`].
     pub protocol_version: Option<String>,
+    /// How the protocol is picked (see [`McpProtocolMode`]). Default: `Auto`.
+    pub protocol: Option<McpProtocolMode>,
+    /// Servers on the stateless revision send log messages (`notifications/message`) only for
+    /// requests that name a level, so every such request names this one. Without it, they send
+    /// none.
+    pub log_level: Option<LoggingLevel>,
     /// Per-request timeout in milliseconds. Default: 30000.
     pub request_timeout_ms: Option<u64>,
+    /// Timeout of the request that opens the connection (`initialize` or `server/discover`).
+    /// Default: `request_timeout_ms`.
+    pub connect_timeout_ms: Option<u64>,
     /// The roots this client reports to `roots/list` requests: a fixed list, or a provider that
     /// may answer differently each time.
     pub roots: Option<Roots>,
@@ -75,12 +99,74 @@ pub enum Roots {
     Provider(RootsProvider),
 }
 
-/// Options of one request: cancellation, timeout, and progress.
+/// The continuation state an [`McpExtensionResultHandler`] returns for sending the request again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct McpExtensionResultResponse {
+    pub request_state: String,
+}
+
+/// Answers a result whose `resultType` an MCP extension defines (`upload_required`, say) and
+/// returns the `requestState` to send the request again with. Returning an error fails the request
+/// without sending it again.
+pub type McpExtensionResultHandler = Arc<
+    dyn Fn(
+            Map<String, Value>,
+            AbortSignal,
+        ) -> Pin<
+            Box<dyn Future<Output = Result<McpExtensionResultResponse, McpClientError>> + Send>,
+        > + Send
+        + Sync,
+>;
+
+/// Options of one request: cancellation, timeout, progress, and extension result handling.
 #[derive(Clone, Default)]
 pub struct McpRequestOptions {
     pub signal: Option<AbortSignal>,
     pub timeout_ms: Option<u64>,
     pub on_progress: Option<ProgressCallback>,
+    pub on_extension_result: Option<McpExtensionResultHandler>,
+}
+
+/// Options of [`McpClient::listen`].
+#[derive(Clone, Default)]
+pub struct McpListenOptions {
+    pub signal: Option<AbortSignal>,
+}
+
+/// An open `subscriptions/listen` stream of a server on the stateless revision.
+pub struct McpSubscription {
+    /// The notification types the server agreed to send.
+    pub notifications: SubscriptionFilter,
+    controller: AbortController,
+    closed: watch::Receiver<Option<Result<(), McpClientError>>>,
+}
+
+impl McpSubscription {
+    /// Settles when the subscription ends: returns `Ok(())` when the server ended it or
+    /// [`close`](Self::close) was called, `Err` when the connection or the stream failed.
+    pub async fn closed(&self) -> Result<(), McpClientError> {
+        let mut rx = self.closed.clone();
+        wait_subscription_closed(&mut rx).await
+    }
+
+    /// Ends the subscription.
+    pub fn close(&self) {
+        self.controller.abort(None);
+    }
+}
+
+/// `connect()` failed after the server rejected `initialize`: `server/discover` on the same
+/// connection failed too. Some stdio servers that only speak the stateless revision exit after
+/// rejecting `initialize`, or refuse it on a process that saw `initialize`; a new process
+/// connected with `protocol: Some(McpProtocolMode::Stateless20260728)` may still work.
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+#[error("{message}")]
+pub struct McpInitializeRejectedError {
+    pub message: String,
+    /// The server's answer to `initialize`.
+    pub rejection: Box<McpClientError>,
+    /// Why `server/discover` failed.
+    pub discover_error: Box<McpClientError>,
 }
 
 /// Receives `notifications/progress` updates of a request.
@@ -131,6 +217,9 @@ pub enum McpClientError {
     /// `McpConnectionClosedError`.
     #[error("{0}")]
     ConnectionClosed(String),
+    /// `McpInitializeRejectedError`: `initialize` was rejected and `server/discover` failed too.
+    #[error("{0}")]
+    InitializeRejected(Box<McpInitializeRejectedError>),
     /// A transport error: HTTP failures, authorization, session expiry, or a plain message.
     #[error("{0}")]
     Transport(#[from] McpTransportError),
@@ -167,6 +256,11 @@ struct ClientShared {
     server_info: Mutex<Option<Implementation>>,
     server_capabilities: Mutex<Option<ServerCapabilities>>,
     instructions: Mutex<Option<String>>,
+    /// Whether the connection speaks the stateless revision: every request carries `meta`.
+    stateless: AtomicBool,
+    meta: StatelessRequestMeta,
+    /// `Mcp-Param-*` bindings of the tools last listed, for servers on the stateless revision.
+    tool_headers: Mutex<IndexMap<String, Vec<ToolHeaderBinding>>>,
     /// The client's own handle, for tasks and listeners it spawns.
     weak: Mutex<Option<Weak<ClientShared>>>,
 }
@@ -175,12 +269,18 @@ struct ClientShared {
 struct ClientInner {
     pending: IndexMap<JsonRpcId, PendingEntry>,
     progress_requests: IndexMap<JsonRpcId, JsonRpcId>,
+    subscriptions: IndexMap<JsonRpcId, SubscriptionEntry>,
     incoming: IndexMap<JsonRpcId, AbortSignal>,
     request_handlers: IndexMap<String, (u64, RequestHandler)>,
     notification_listeners: IndexMap<String, IndexMap<u64, NotificationListener>>,
     error_listeners: IndexMap<u64, ErrorListener>,
     close_listeners: IndexMap<u64, CloseListener>,
     next_listener_id: u64,
+}
+
+struct SubscriptionEntry {
+    ack_tx: Option<oneshot::Sender<SubscriptionFilter>>,
+    ended_by_server: Arc<AtomicBool>,
 }
 
 struct PendingEntry {
@@ -194,8 +294,44 @@ struct PendingEntry {
     send_abort: AbortSignal,
 }
 
+type OnRequestId = Box<dyn FnOnce(&JsonRpcId) + Send>;
+
+#[derive(Default)]
+struct RequestSend {
+    headers: Option<IndexMap<String, String>>,
+    infinite_timeout: bool,
+    on_id: Option<OnRequestId>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RejectionKind {
+    Stateless,
+    Unknown,
+}
+
+enum InitError {
+    StatelessAnswer,
+    Client(McpClientError),
+}
+
 impl McpClient {
     pub fn new(options: McpClientOptions) -> Self {
+        let mut capabilities = options.capabilities.clone().unwrap_or_default();
+        if options.roots.is_some() && capabilities.roots.is_none() {
+            capabilities.roots = Some(crate::protocol::RootsCapability::default());
+        }
+        let client_info = Implementation {
+            name: options.name.clone(),
+            version: options.version.clone(),
+            title: options.title.clone(),
+            extra: Map::new(),
+        };
+        let meta = StatelessRequestMeta {
+            protocol_version: STATELESS_PROTOCOL_VERSION.to_string(),
+            client_info,
+            client_capabilities: capabilities,
+            log_level: options.log_level,
+        };
         let shared = Arc::new(ClientShared {
             options: options.clone(),
             state: Mutex::new(ClientState::Idle),
@@ -207,6 +343,9 @@ impl McpClient {
             server_info: Mutex::new(None),
             server_capabilities: Mutex::new(None),
             instructions: Mutex::new(None),
+            stateless: AtomicBool::new(false),
+            meta,
+            tool_headers: Mutex::new(IndexMap::new()),
             weak: Mutex::new(None),
         });
         {
@@ -361,68 +500,12 @@ impl McpClient {
 
         let result = async {
             transport.start().await.map_err(McpClientError::Transport)?;
-            let mut capabilities = self.shared.options.capabilities.clone().unwrap_or_default();
-            if self.shared.options.roots.is_some() && capabilities.roots.is_none() {
-                capabilities.roots = Some(crate::protocol::RootsCapability::default());
-            }
-            let client_info = Implementation {
-                name: self.shared.options.name.clone(),
-                version: self.shared.options.version.clone(),
-                title: self.shared.options.title.clone(),
-                extra: IndexMap::new().into_iter().collect(),
+            let result = if self.shared.options.protocol == Some(McpProtocolMode::Stateless20260728)
+            {
+                self.discover(&transport, self.connect_timeout_ms()).await?
+            } else {
+                self.initialize_or_discover(&transport).await?
             };
-            let params = serde_json::to_value(crate::protocol::InitializeParams {
-                protocol_version: self
-                    .shared
-                    .options
-                    .protocol_version
-                    .clone()
-                    .unwrap_or_else(|| LATEST_PROTOCOL_VERSION.to_string()),
-                capabilities,
-                client_info,
-            })
-            .map_err(|error| McpClientError::Other(error.to_string()))?;
-            let initialized = self
-                .request_internal(
-                    "initialize",
-                    Some(params.clone()),
-                    &McpRequestOptions::default(),
-                    true,
-                )
-                .await?;
-            let result = validate_initialize_result(&initialized)?;
-            if !is_supported_protocol_version(&result.protocol_version) {
-                return Err(McpClientError::Other(format!(
-                    "MCP server selected unsupported protocol version {}",
-                    result.protocol_version
-                )));
-            }
-            *self
-                .shared
-                .protocol_version
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()) =
-                Some(result.protocol_version.clone());
-            *self
-                .shared
-                .server_info
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()) =
-                Some(result.server_info.clone());
-            *self
-                .shared
-                .server_capabilities
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()) =
-                Some(result.capabilities.clone());
-            *self
-                .shared
-                .instructions
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()) = result.instructions.clone();
-            transport.set_protocol_version(&result.protocol_version);
-            self.notify_internal("notifications/initialized", None, true)
-                .await?;
             *self
                 .shared
                 .state
@@ -441,6 +524,212 @@ impl McpClient {
         }
     }
 
+    fn is_stateless(&self) -> bool {
+        self.shared.stateless.load(AtomicOrdering::SeqCst)
+    }
+
+    fn request_timeout_ms(&self) -> u64 {
+        self.shared
+            .options
+            .request_timeout_ms
+            .unwrap_or(DEFAULT_REQUEST_TIMEOUT_MS)
+    }
+
+    fn connect_timeout_ms(&self) -> u64 {
+        self.shared
+            .options
+            .connect_timeout_ms
+            .unwrap_or_else(|| self.request_timeout_ms())
+    }
+
+    /// `initialize` first, so servers of every earlier revision see what they always saw. Only a
+    /// server that rejects it is asked with `server/discover`. When that fails too, the error is
+    /// an [`McpInitializeRejectedError`] with the rejection's message, or with the message of
+    /// `server/discover` when the rejection proved a stateless server that is still there. Such a
+    /// server failing `server/discover` without answering it (sign-in required, say) fails with
+    /// that error.
+    async fn initialize_or_discover(
+        &self,
+        transport: &Arc<dyn McpTransport>,
+    ) -> Result<InitializeResult, McpClientError> {
+        let (rejection, rejection_error, timeout_ms) = match self.initialize(transport).await {
+            Ok(result) => return Ok(result),
+            Err(InitError::StatelessAnswer) => (
+                RejectionKind::Stateless,
+                McpClientError::Other(
+                    "MCP server answered initialize with the stateless protocol revision"
+                        .to_string(),
+                ),
+                self.connect_timeout_ms(),
+            ),
+            Err(InitError::Client(error)) => {
+                let Some(rejection) = initialize_rejection(&error) else {
+                    return Err(error);
+                };
+                let timeout_ms = match rejection {
+                    RejectionKind::Stateless => self.connect_timeout_ms(),
+                    RejectionKind::Unknown => self
+                        .connect_timeout_ms()
+                        .min(DISCOVER_AFTER_INITIALIZE_TIMEOUT_MS),
+                };
+                (rejection, error, timeout_ms)
+            }
+        };
+        match self.discover(transport, timeout_ms).await {
+            Ok(result) => Ok(result),
+            Err(discover_error) => {
+                let answered = matches!(discover_error, McpClientError::Mcp { .. });
+                if rejection == RejectionKind::Stateless
+                    && !answered
+                    && !is_connection_lost(&discover_error)
+                {
+                    return Err(discover_error);
+                }
+                let message = if rejection == RejectionKind::Stateless && answered {
+                    discover_error.to_string()
+                } else {
+                    rejection_error.to_string()
+                };
+                Err(McpClientError::InitializeRejected(Box::new(
+                    McpInitializeRejectedError {
+                        message,
+                        rejection: Box::new(rejection_error),
+                        discover_error: Box::new(discover_error),
+                    },
+                )))
+            }
+        }
+    }
+
+    async fn initialize(
+        &self,
+        transport: &Arc<dyn McpTransport>,
+    ) -> Result<InitializeResult, InitError> {
+        let params = serde_json::to_value(crate::protocol::InitializeParams {
+            protocol_version: self
+                .shared
+                .options
+                .protocol_version
+                .clone()
+                .unwrap_or_else(|| LATEST_PROTOCOL_VERSION.to_string()),
+            capabilities: self.shared.meta.client_capabilities.clone(),
+            client_info: self.shared.meta.client_info.clone(),
+        })
+        .map_err(|error| InitError::Client(McpClientError::Other(error.to_string())))?;
+        let options = McpRequestOptions {
+            timeout_ms: Some(self.connect_timeout_ms()),
+            ..McpRequestOptions::default()
+        };
+        let initialized = self
+            .request_internal(
+                "initialize",
+                Some(params),
+                &options,
+                true,
+                RequestSend::default(),
+            )
+            .await
+            .map_err(InitError::Client)?;
+        let result = validate_initialize_result(&initialized).map_err(InitError::Client)?;
+        if result.protocol_version == STATELESS_PROTOCOL_VERSION {
+            return Err(InitError::StatelessAnswer);
+        }
+        if !is_supported_protocol_version(&result.protocol_version) {
+            return Err(InitError::Client(McpClientError::Other(format!(
+                "MCP server selected unsupported protocol version {}",
+                result.protocol_version
+            ))));
+        }
+        *self
+            .shared
+            .protocol_version
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+            Some(result.protocol_version.clone());
+        *self
+            .shared
+            .server_info
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(result.server_info.clone());
+        *self
+            .shared
+            .server_capabilities
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(result.capabilities.clone());
+        *self
+            .shared
+            .instructions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = result.instructions.clone();
+        transport.set_protocol_version(&result.protocol_version);
+        self.notify_internal("notifications/initialized", None, true)
+            .await
+            .map_err(InitError::Client)?;
+        Ok(result)
+    }
+
+    /// Speak the stateless revision: no handshake, `server/discover` tells what the server offers.
+    async fn discover(
+        &self,
+        transport: &Arc<dyn McpTransport>,
+        timeout_ms: u64,
+    ) -> Result<InitializeResult, McpClientError> {
+        self.shared.stateless.store(true, AtomicOrdering::SeqCst);
+        transport.set_protocol_version(STATELESS_PROTOCOL_VERSION);
+        let options = McpRequestOptions {
+            timeout_ms: Some(timeout_ms),
+            ..McpRequestOptions::default()
+        };
+        let raw = self
+            .request_internal(
+                "server/discover",
+                None,
+                &options,
+                true,
+                RequestSend::default(),
+            )
+            .await?;
+        let (result, server_info) = validate_discover_result(&raw)?;
+        if !result
+            .supported_versions
+            .iter()
+            .any(|version| version == STATELESS_PROTOCOL_VERSION)
+        {
+            return Err(McpClientError::Other(format!(
+                "MCP server supports none of this client's protocol versions: {}",
+                result.supported_versions.join(",")
+            )));
+        }
+        *self
+            .shared
+            .protocol_version
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+            Some(STATELESS_PROTOCOL_VERSION.to_string());
+        *self
+            .shared
+            .server_info
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = server_info.clone();
+        *self
+            .shared
+            .server_capabilities
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(result.capabilities.clone());
+        *self
+            .shared
+            .instructions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = result.instructions.clone();
+        Ok(InitializeResult {
+            protocol_version: STATELESS_PROTOCOL_VERSION.to_string(),
+            capabilities: result.capabilities,
+            server_info: server_info.unwrap_or_else(|| Implementation::new("", "")),
+            instructions: result.instructions,
+            extra: Map::new(),
+        })
+    }
+
     /// Sends a request and answers with its raw `result`.
     pub async fn request(
         &self,
@@ -448,7 +737,7 @@ impl McpClient {
         params: Option<Value>,
         options: &McpRequestOptions,
     ) -> Result<Value, McpClientError> {
-        self.request_internal(method, params, options, false).await
+        self.request_connected(method, params, options, None).await
     }
 
     /// Sends a notification.
@@ -575,12 +864,20 @@ impl McpClient {
         })
     }
 
-    /// Pings the server.
+    /// Check that the server answers: `ping`, or `server/discover` on the stateless revision,
+    /// which has no `ping`.
     pub async fn ping(&self, options: &McpRequestOptions) -> Result<(), McpClientError> {
-        self.request("ping", None, options).await.map(|_| ())
+        let method = if self.is_stateless() {
+            "server/discover"
+        } else {
+            "ping"
+        };
+        self.request(method, None, options).await.map(|_| ())
     }
 
-    /// Every tool, following `nextCursor` through all pages.
+    /// Every tool, following `nextCursor` through all pages. On the stateless revision over HTTP,
+    /// tools whose `x-mcp-header` annotations are invalid are left out and reported through
+    /// `on_error`.
     pub async fn list_tools(
         &self,
         options: &McpRequestOptions,
@@ -588,10 +885,47 @@ impl McpClient {
         let items = self
             .list_all("tools/list", "tools", is_tool_entry, options)
             .await?;
-        Ok(items
+        let tools: Vec<Tool> = items
             .into_iter()
             .filter_map(|item| serde_json::from_value(item).ok())
-            .collect())
+            .collect();
+        let sends_headers = self
+            .shared
+            .transport
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .is_some_and(|transport| transport.sends_headers());
+        if !self.is_stateless() || !sends_headers {
+            return Ok(tools);
+        }
+        let mut kept = Vec::with_capacity(tools.len());
+        let mut headers = IndexMap::new();
+        for tool in tools {
+            match tool_header_bindings(&tool.input_schema) {
+                ToolHeaderBindings::Invalid(reason) => {
+                    emit_error(
+                        &self.shared,
+                        McpErrorEvent::message(format!(
+                            "Excluded MCP tool \"{}\": {reason}",
+                            tool.name
+                        )),
+                    );
+                }
+                ToolHeaderBindings::Valid(bindings) => {
+                    if !bindings.is_empty() {
+                        headers.insert(tool.name.clone(), bindings);
+                    }
+                    kept.push(tool);
+                }
+            }
+        }
+        *self
+            .shared
+            .tool_headers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = headers;
+        Ok(kept)
     }
 
     /// Every resource, following `nextCursor` through all pages.
@@ -677,8 +1011,9 @@ impl McpClient {
         validate_read_resource_result(&value)
     }
 
-    /// Calls a tool. MCP reports tool failures in the result instead of as a protocol error; read
-    /// `isError` off the result.
+    /// Call a tool. On the stateless revision, arguments the tool marks with `x-mcp-header` go
+    /// into `Mcp-Param-*` headers too; when the server reports that they do not match, the tools
+    /// are listed again for their current annotations and the call is sent once more.
     pub async fn call_tool(
         &self,
         name: &str,
@@ -686,11 +1021,182 @@ impl McpClient {
         options: &McpRequestOptions,
     ) -> Result<CallToolResult, McpClientError> {
         let mut params = json!({ "name": name });
-        if let Some(args) = args {
-            params["arguments"] = args;
+        if let Some(args) = &args {
+            params["arguments"] = args.clone();
         }
-        let value = self.request("tools/call", Some(params), options).await?;
-        validate_call_tool_result(&value)
+        let call = || async {
+            let bindings = self
+                .shared
+                .tool_headers
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get(name)
+                .cloned();
+            let headers = bindings
+                .as_deref()
+                .map(|bindings| tool_param_headers(bindings, args.as_ref()));
+            let value = self
+                .request_connected("tools/call", Some(params.clone()), options, headers)
+                .await?;
+            validate_call_tool_result(&value)
+        };
+        match call().await {
+            Ok(result) => Ok(result),
+            Err(error) => {
+                if !(self.is_stateless()
+                    && matches!(
+                        error,
+                        McpClientError::Mcp {
+                            code: HEADER_MISMATCH_ERROR_CODE,
+                            ..
+                        }
+                    ))
+                {
+                    return Err(error);
+                }
+                let refresh = McpRequestOptions {
+                    signal: options.signal.clone(),
+                    ..McpRequestOptions::default()
+                };
+                self.list_tools(&refresh).await?;
+                call().await
+            }
+        }
+    }
+
+    /// Open a `subscriptions/listen` stream of a server on the stateless revision, which delivers
+    /// the notifications `filter` names to `on_notification` listeners. Resolves once the server
+    /// acknowledged it; servers of earlier revisions send their notifications without one.
+    pub async fn listen(
+        &self,
+        filter: SubscriptionFilter,
+        options: &McpListenOptions,
+    ) -> Result<McpSubscription, McpClientError> {
+        if !self.is_stateless() {
+            return Err(McpClientError::Other(
+                "subscriptions/listen needs a server on the stateless revision".to_string(),
+            ));
+        }
+        let controller = AbortController::new();
+        let controller_signal = controller.signal();
+        if let Some(outer) = &options.signal {
+            if let Some(reason) = outer.reason() {
+                controller.abort(Some(&reason));
+            } else {
+                let outer = outer.clone();
+                let inner_signal = controller_signal.clone();
+                tokio::spawn(async move {
+                    tokio::select! {
+                        biased;
+                        _ = inner_signal.clone().wait_aborted() => {}
+                        reason = outer.wait_aborted() => {
+                            inner_signal.abort_with(Some(&reason));
+                        }
+                    }
+                });
+            }
+        }
+        let (ack_tx, mut ack_rx) = oneshot::channel::<SubscriptionFilter>();
+        let ended_by_server = Arc::new(AtomicBool::new(false));
+        let (closed_tx, mut closed_rx) = watch::channel::<Option<Result<(), McpClientError>>>(None);
+        let filter_value = serde_json::to_value(&filter)
+            .map_err(|error| McpClientError::Other(error.to_string()))?;
+        let client = self.clone();
+        let request_signal = controller_signal.clone();
+        let recorded_id: Arc<Mutex<Option<JsonRpcId>>> = Arc::new(Mutex::new(None));
+        let recorded_id_for_cb = recorded_id.clone();
+        let shared_for_cb = self.shared.clone();
+        let ended_for_cb = ended_by_server.clone();
+        let ended_for_task = ended_by_server.clone();
+        let shared_for_task = self.shared.clone();
+        tokio::spawn(async move {
+            let request_options = McpRequestOptions {
+                signal: Some(request_signal.clone()),
+                ..McpRequestOptions::default()
+            };
+            let send = RequestSend {
+                headers: None,
+                infinite_timeout: true,
+                on_id: Some(Box::new(move |request_id| {
+                    *recorded_id_for_cb
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                        Some(request_id.clone());
+                    shared_for_cb
+                        .inner
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .subscriptions
+                        .insert(
+                            request_id.clone(),
+                            SubscriptionEntry {
+                                ack_tx: Some(ack_tx),
+                                ended_by_server: ended_for_cb,
+                            },
+                        );
+                })),
+            };
+            let outcome = client
+                .request_internal(
+                    "subscriptions/listen",
+                    Some(json!({ "notifications": filter_value })),
+                    &request_options,
+                    false,
+                    send,
+                )
+                .await;
+            let closed_result = match outcome {
+                Ok(_) => Ok(()),
+                Err(_)
+                    if ended_for_task.load(AtomicOrdering::SeqCst) || request_signal.aborted() =>
+                {
+                    Ok(())
+                }
+                Err(error) => Err(error),
+            };
+            let _ = closed_tx.send(Some(closed_result));
+            if let Some(id) = recorded_id
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take()
+            {
+                shared_for_task
+                    .inner
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .subscriptions
+                    .shift_remove(&id);
+            }
+        });
+
+        let mut ack_closed = false;
+        loop {
+            tokio::select! {
+                biased;
+                ack = &mut ack_rx, if !ack_closed => {
+                    match ack {
+                        Ok(notifications) => {
+                            return Ok(McpSubscription {
+                                notifications,
+                                controller,
+                                closed: closed_rx,
+                            });
+                        }
+                        Err(_) => {
+                            ack_closed = true;
+                        }
+                    }
+                }
+                result = wait_subscription_closed(&mut closed_rx) => {
+                    return match result {
+                        Ok(()) => Err(McpClientError::Other(
+                            "MCP subscription ended before the server acknowledged it".to_string(),
+                        )),
+                        Err(error) => Err(error),
+                    };
+                }
+            }
+        }
     }
 
     /// Rejects in-flight requests, aborts server requests being served, closes the transport, and
@@ -782,12 +1288,158 @@ impl McpClient {
             .map_err(McpClientError::Transport)
     }
 
+    /// A request on the connection. On the stateless revision, a result that asks for input is
+    /// answered with the handlers of the input requests' methods, and one of an extension result
+    /// type with `on_extension_result`; the request is sent again with the answers until it
+    /// completes. Every attempt is a new JSON-RPC request.
+    async fn request_connected(
+        &self,
+        method: &str,
+        params: Option<Value>,
+        options: &McpRequestOptions,
+        headers: Option<IndexMap<String, String>>,
+    ) -> Result<Value, McpClientError> {
+        if !self.is_stateless() {
+            return self
+                .request_internal(
+                    method,
+                    params,
+                    options,
+                    false,
+                    RequestSend {
+                        headers,
+                        ..RequestSend::default()
+                    },
+                )
+                .await;
+        }
+        let mut input = Map::new();
+        for round in 0.. {
+            let merged = merge_params(params.as_ref(), &input);
+            let raw = self
+                .request_internal(
+                    method,
+                    merged,
+                    options,
+                    false,
+                    RequestSend {
+                        headers: headers.clone(),
+                        ..RequestSend::default()
+                    },
+                )
+                .await?;
+            match read_stateless_result(method, &raw)? {
+                StatelessResult::Complete(result) => return Ok(result),
+                other => {
+                    if round + 1 >= MAX_INPUT_ROUNDS {
+                        return Err(McpClientError::Other(format!(
+                            "MCP {method} still asks for input after {MAX_INPUT_ROUNDS} rounds"
+                        )));
+                    }
+                    input = self.answer_result(method, other, options).await?;
+                }
+            }
+        }
+        Err(McpClientError::Other(format!(
+            "MCP {method} still asks for input after {MAX_INPUT_ROUNDS} rounds"
+        )))
+    }
+
+    /// The params that answer a result asking for more, which the request is sent again with.
+    async fn answer_result(
+        &self,
+        method: &str,
+        result: StatelessResult,
+        options: &McpRequestOptions,
+    ) -> Result<Map<String, Value>, McpClientError> {
+        let signal = options.signal.clone().unwrap_or_default();
+        match result {
+            StatelessResult::Complete(_) => Ok(Map::new()),
+            StatelessResult::Extension {
+                result_type,
+                result,
+            } => {
+                let Some(handler) = &options.on_extension_result else {
+                    return Err(McpError::invalid(format!(
+                        "Unsupported MCP {method} result type: {result_type}"
+                    ))
+                    .into());
+                };
+                let response = handler(result, signal).await?;
+                let mut out = Map::new();
+                out.insert(
+                    "requestState".to_string(),
+                    Value::String(response.request_state),
+                );
+                Ok(out)
+            }
+            StatelessResult::InputRequired {
+                input_requests,
+                request_state,
+            } => {
+                if !is_input_method(method) {
+                    return Err(McpClientError::Other(format!(
+                        "MCP {method} result asks for input, which it may not"
+                    )));
+                }
+                let responses = self.answer_input_requests(input_requests, signal).await?;
+                let mut out = Map::new();
+                out.insert("inputResponses".to_string(), Value::Object(responses));
+                if let Some(state) = request_state {
+                    out.insert("requestState".to_string(), Value::String(state));
+                }
+                Ok(out)
+            }
+        }
+    }
+
+    async fn answer_input_requests(
+        &self,
+        requests: IndexMap<String, InputRequest>,
+        signal: AbortSignal,
+    ) -> Result<Map<String, Value>, McpClientError> {
+        let mut responses = Map::new();
+        for (key, request) in requests {
+            let handler = self
+                .shared
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .request_handlers
+                .get(&request.method)
+                .map(|(_, handler)| handler.clone());
+            let Some(handler) = handler else {
+                return Err(McpClientError::Other(format!(
+                    "MCP server asked for input this client does not provide: {}",
+                    request.method
+                )));
+            };
+            let result = handler(request.params.map(Value::Object), signal.clone()).await;
+            let value = match result {
+                Ok(value) => {
+                    if value.is_null() {
+                        json!({})
+                    } else {
+                        value
+                    }
+                }
+                Err(RequestHandlerError::Mcp(error)) => return Err(error.into()),
+                Err(RequestHandlerError::Message(message)) => {
+                    return Err(McpClientError::Other(message));
+                }
+            };
+            responses.insert(key, value);
+        }
+        Ok(responses)
+    }
+
     async fn request_internal(
         &self,
         method: &str,
         params: Option<Value>,
         options: &McpRequestOptions,
         allow_connecting: bool,
+        send_config: RequestSend,
     ) -> Result<Value, McpClientError> {
         let transport = self.require_transport(allow_connecting)?;
         if let Some(signal) = &options.signal
@@ -800,10 +1452,18 @@ impl McpClient {
                 .next_request_id
                 .fetch_add(1, AtomicOrdering::SeqCst),
         );
+        if let Some(on_id) = send_config.on_id {
+            on_id(&id);
+        }
         let progress_token = options.on_progress.as_ref().map(|_| id.clone());
+        let meta_params = if self.is_stateless() {
+            Some(with_stateless_meta(params.as_ref(), &self.shared.meta))
+        } else {
+            params
+        };
         let request_params = match &progress_token {
             Some(token) => {
-                let mut base = params
+                let mut base = meta_params
                     .clone()
                     .filter(is_object)
                     .unwrap_or_else(|| json!({}));
@@ -820,7 +1480,7 @@ impl McpClient {
                 }
                 Some(base)
             }
-            None => params,
+            None => meta_params,
         };
         let message = JsonRpcMessage::Request(JsonRpcRequest {
             jsonrpc: crate::protocol::JsonRpcVersion,
@@ -832,8 +1492,7 @@ impl McpClient {
 
         let timeout_ms = options
             .timeout_ms
-            .or(self.shared.options.request_timeout_ms)
-            .unwrap_or(DEFAULT_REQUEST_TIMEOUT_MS);
+            .unwrap_or_else(|| self.request_timeout_ms());
         let (resolve, resolve_rx) = oneshot::channel::<Result<Value, McpClientError>>();
         let renew = Arc::new(Notify::new());
         let send_abort = AbortSignal::default();
@@ -860,11 +1519,13 @@ impl McpClient {
 
         let send_options = McpTransportSendOptions {
             signal: Some(send_abort),
+            headers: send_config.headers,
         };
         let mut send = transport.send(&message, &send_options);
         let mut send_done = false;
         let mut resolve_rx = resolve_rx;
         let timeout = Duration::from_millis(timeout_ms);
+        let has_timeout = !send_config.infinite_timeout;
         let mut sleep = Box::pin(tokio::time::sleep(timeout));
         let has_signal = options.signal.is_some();
         let mut signal_wait: Pin<Box<dyn Future<Output = String> + Send>> =
@@ -884,12 +1545,12 @@ impl McpClient {
                         )),
                     };
                 }
-                _ = &mut sleep => {
+                _ = &mut sleep, if has_timeout => {
                     let error = McpClientError::Timeout { timeout_ms };
                     self.cancel_pending(&id, error.clone(), method != "initialize", Some("Request timed out"));
                     return Err(error);
                 }
-                _ = renew.notified() => {
+                _ = renew.notified(), if has_timeout => {
                     sleep.as_mut().reset(tokio::time::Instant::now() + timeout);
                 }
                 reason = &mut signal_wait, if has_signal => {
@@ -945,50 +1606,128 @@ impl McpClient {
         notify_server: bool,
         reason: Option<&str>,
     ) {
-        let (entry, transport) = {
-            let mut inner = self
-                .shared
-                .inner
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let entry = inner.pending.shift_remove(id);
-            if let Some(entry) = &entry
-                && let Some(token) = &entry.progress_token
+        cancel_pending_shared(&self.shared, id, error, notify_server, reason);
+    }
+}
+
+fn cancel_pending_shared(
+    shared: &Arc<ClientShared>,
+    id: &JsonRpcId,
+    error: McpClientError,
+    notify_server: bool,
+    reason: Option<&str>,
+) {
+    let (entry, transport) = {
+        let mut inner = shared
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let entry = inner.pending.shift_remove(id);
+        if let Some(entry) = &entry
+            && let Some(token) = &entry.progress_token
+        {
+            inner.progress_requests.shift_remove(token);
+        }
+        let transport = shared
+            .transport
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        (entry, transport)
+    };
+    let Some(entry) = entry else { return };
+    entry.send_abort.abort_with(None);
+    let _ = entry.resolve.send(Err(error));
+    if notify_server && let Some(transport) = transport {
+        let mut params = json!({ "requestId": id.to_json() });
+        if let Some(reason) = reason {
+            params["reason"] = json!(reason);
+        }
+        let notification = JsonRpcMessage::Notification(crate::protocol::JsonRpcNotification {
+            jsonrpc: crate::protocol::JsonRpcVersion,
+            method: "notifications/cancelled".to_string(),
+            params: Some(params),
+            extra: IndexMap::new().into_iter().collect(),
+        });
+        let weak = shared
+            .weak
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+            .unwrap_or_default();
+        tokio::spawn(async move {
+            if let Err(error) = transport
+                .send(&notification, &McpTransportSendOptions::default())
+                .await
+                && let Some(shared) = weak.upgrade()
             {
-                inner.progress_requests.shift_remove(token);
+                emit_error(&shared, McpErrorEvent::from_transport(&error));
             }
-            let transport = self
-                .shared
-                .transport
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .clone();
-            (entry, transport)
-        };
-        let Some(entry) = entry else { return };
-        entry.send_abort.abort_with(None);
-        let _ = entry.resolve.send(Err(error));
-        if notify_server && let Some(transport) = transport {
-            let mut params = json!({ "requestId": id.to_json() });
-            if let Some(reason) = reason {
-                params["reason"] = json!(reason);
+        });
+    }
+}
+
+fn merge_params(base: Option<&Value>, extra: &Map<String, Value>) -> Option<Value> {
+    if extra.is_empty() {
+        return base.cloned();
+    }
+    let mut object = base.and_then(Value::as_object).cloned().unwrap_or_default();
+    for (key, value) in extra {
+        object.insert(key.clone(), value.clone());
+    }
+    Some(Value::Object(object))
+}
+
+/// What a failed `initialize` tells about the server. Servers that only speak the stateless
+/// revision reject it with a JSON-RPC error, over HTTP with a 400: `Stateless` when the error has
+/// a code only that revision uses, `Unknown` for other such rejections, and `None` for failures
+/// that are no answer (timeouts, closed connections, authorization).
+fn initialize_rejection(error: &McpClientError) -> Option<RejectionKind> {
+    match error {
+        McpClientError::Mcp { code, .. } => {
+            if STATELESS_ERROR_CODES.contains(code) {
+                Some(RejectionKind::Stateless)
+            } else {
+                Some(RejectionKind::Unknown)
             }
-            let notification = JsonRpcMessage::Notification(crate::protocol::JsonRpcNotification {
-                jsonrpc: crate::protocol::JsonRpcVersion,
-                method: "notifications/cancelled".to_string(),
-                params: Some(params),
-                extra: IndexMap::new().into_iter().collect(),
-            });
-            let weak = self.weak();
-            tokio::spawn(async move {
-                if let Err(error) = transport
-                    .send(&notification, &McpTransportSendOptions::default())
-                    .await
-                    && let Some(shared) = weak.upgrade()
-                {
-                    emit_error(&shared, McpErrorEvent::from_transport(&error));
-                }
-            });
+        }
+        McpClientError::Transport(McpTransportError::Http {
+            status: 400, body, ..
+        }) => {
+            if json_rpc_error_in(body).is_some_and(|err| STATELESS_ERROR_CODES.contains(&err.code))
+            {
+                Some(RejectionKind::Stateless)
+            } else {
+                Some(RejectionKind::Unknown)
+            }
+        }
+        _ => None,
+    }
+}
+
+/// The connection closed under a request: the transport closed, or the stdio server was gone when
+/// written to.
+fn is_connection_lost(error: &McpClientError) -> bool {
+    matches!(
+        error,
+        McpClientError::ConnectionClosed(_)
+            | McpClientError::Transport(McpTransportError::ConnectionClosed(_))
+    ) || matches!(
+        error,
+        McpClientError::Transport(McpTransportError::Message(message))
+            if message.contains("Broken pipe") || message.contains("EPIPE")
+    )
+}
+
+async fn wait_subscription_closed(
+    rx: &mut watch::Receiver<Option<Result<(), McpClientError>>>,
+) -> Result<(), McpClientError> {
+    loop {
+        if let Some(result) = rx.borrow_and_update().clone() {
+            return result;
+        }
+        if rx.changed().await.is_err() {
+            return Ok(());
         }
     }
 }
@@ -1196,6 +1935,8 @@ fn handle_notification(shared: &Arc<ClientShared>, method: &str, params: Option<
         handle_progress(shared, params.unwrap_or(&Value::Null));
     } else if method == "notifications/cancelled" {
         handle_cancelled(shared, params.unwrap_or(&Value::Null));
+    } else if method == "notifications/subscriptions/acknowledged" {
+        handle_subscription_acknowledged(shared, params);
     }
     let listeners = {
         let inner = shared
@@ -1210,6 +1951,26 @@ fn handle_notification(shared: &Arc<ClientShared>, method: &str, params: Option<
     };
     for listener in listeners {
         listener(params);
+    }
+}
+
+fn handle_subscription_acknowledged(shared: &Arc<ClientShared>, params: Option<&Value>) {
+    let Some(id_value) = subscription_id_of(params).filter(|value| is_json_rpc_id(value)) else {
+        return;
+    };
+    let id = normalize_own_request_id(&json_rpc_id(id_value));
+    let ack_tx = {
+        let mut inner = shared
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner
+            .subscriptions
+            .get_mut(&id)
+            .and_then(|entry| entry.ack_tx.take())
+    };
+    if let Some(ack_tx) = ack_tx {
+        let _ = ack_tx.send(read_subscription_filter(params));
     }
 }
 
@@ -1254,6 +2015,7 @@ fn handle_progress(shared: &Arc<ClientShared>, params: &Value) {
     }
 }
 
+/// Servers cancel requests they sent, and on the stateless revision end subscriptions this way.
 fn handle_cancelled(shared: &Arc<ClientShared>, params: &Value) {
     let request_id = params.get("requestId");
     let reason = params.get("reason").and_then(Value::as_str);
@@ -1261,18 +2023,32 @@ fn handle_cancelled(shared: &Arc<ClientShared>, params: &Value) {
         return;
     }
     let Some(request_id) = request_id else { return };
-    let signal = {
+    let id = json_rpc_id(request_id);
+    let own_id = normalize_own_request_id(&id);
+    let (signal, ended_subscription) = {
         let inner = shared
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        inner
-            .incoming
-            .get(&json_rpc_id(request_id))
-            .map(|signal| (signal.clone(), signal.reason()))
+        let signal = inner.incoming.get(&id).cloned();
+        let ended_subscription = inner
+            .subscriptions
+            .get(&own_id)
+            .map(|entry| entry.ended_by_server.clone());
+        (signal, ended_subscription)
     };
-    if let Some((signal, _)) = signal {
+    if let Some(signal) = signal {
         signal.abort_with(reason);
+    }
+    if let Some(ended_by_server) = ended_subscription {
+        ended_by_server.store(true, AtomicOrdering::SeqCst);
+        cancel_pending_shared(
+            shared,
+            &own_id,
+            McpClientError::ConnectionClosed("MCP subscription ended".to_string()),
+            false,
+            None,
+        );
     }
 }
 

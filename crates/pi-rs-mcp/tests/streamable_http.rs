@@ -1639,3 +1639,582 @@ async fn rejects_a_line_that_exceeds_the_limit_before_its_line_ending_arrives() 
     producer.abort();
     close_servers();
 }
+
+// --- StreamableHttpTransport on the stateless revision (2026-07-28) ---
+
+async fn stateless_http_handler(
+    request: support::RecordedRequest,
+    recording: &Recording,
+) -> TestResponse {
+    if request.method != "POST" {
+        recording.push(&request);
+        return TestResponse {
+            status: 405,
+            headers: Vec::new(),
+            body: TestBody::Empty,
+        };
+    }
+    recording.push(&request);
+    let message = request.message.clone().unwrap_or(Value::Null);
+    let id = message.get("id").cloned().unwrap_or(Value::Null);
+    let reply = |status: u16, payload: Value| -> TestResponse {
+        let mut body = payload.as_object().cloned().unwrap_or_default();
+        body.insert("jsonrpc".to_string(), json!("2.0"));
+        body.insert("id".to_string(), id.clone());
+        TestResponse {
+            status,
+            headers: vec![
+                ("content-type".into(), "application/json".into()),
+                // A session header the client must not send back.
+                ("mcp-session-id".into(), "ignored".into()),
+            ],
+            body: TestBody::Full(Value::Object(body).to_string()),
+        }
+    };
+    match message.get("method").and_then(Value::as_str) {
+        Some("initialize") => reply(
+            400,
+            json!({
+                "error": {
+                    "code": -32022,
+                    "message": "Unsupported protocol version",
+                    "data": { "supported": ["2026-07-28"] }
+                }
+            }),
+        ),
+        Some("server/discover") => reply(
+            200,
+            json!({
+                "result": {
+                    "supportedVersions": ["2026-07-28"],
+                    "capabilities": { "tools": {} }
+                }
+            }),
+        ),
+        Some("tools/list") => reply(
+            200,
+            json!({
+                "result": {
+                    "tools": [{
+                        "name": "deploy",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": { "region": { "type": "string", "x-mcp-header": "Region" } }
+                        }
+                    }]
+                }
+            }),
+        ),
+        Some("resources/read") => reply(
+            404,
+            json!({ "error": { "code": -32602, "message": "Unknown resource" } }),
+        ),
+        _ => TestResponse {
+            status: 200,
+            headers: vec![("content-type".into(), "text/event-stream".into())],
+            body: TestBody::Full(format!(
+                "id: 1\ndata: {}\n\n",
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": { "content": [{ "type": "text", "text": "done" }] }
+                })
+            )),
+        },
+    }
+}
+
+fn header_str(headers: &HeaderMap, name: &str) -> Option<String> {
+    headers
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string)
+}
+
+#[tokio::test]
+async fn stateless_http_falls_back_from_rejected_initialize_and_sends_without_session() {
+    let recording = Recording {
+        requests: Arc::new(Mutex::new(Vec::new())),
+    };
+    let rec = recording.clone();
+    let server = support::TestServer::listen(Arc::new(move |request| {
+        let rec = rec.clone();
+        Box::pin(async move { stateless_http_handler(request, &rec).await })
+    }))
+    .await;
+    let transport = StreamableHttpTransport::new(StreamableHttpTransportOptions {
+        url: server.url("/mcp"),
+        ..Default::default()
+    })
+    .expect("transport");
+    let client = McpClient::new(McpClientOptions {
+        name: "http-test".to_string(),
+        version: "1.0.0".to_string(),
+        ..Default::default()
+    });
+    client.connect(transport.clone()).await.expect("connect");
+    assert_eq!(client.protocol_version().as_deref(), Some("2026-07-28"));
+    client
+        .list_tools(&McpRequestOptions::default())
+        .await
+        .expect("list_tools");
+    let call_result = client
+        .call_tool(
+            "deploy",
+            Some(json!({ "region": "Zürich" })),
+            &McpRequestOptions::default(),
+        )
+        .await
+        .expect("call_tool");
+    assert_eq!(
+        call_result.content,
+        vec![json!({ "type": "text", "text": "done" })]
+    );
+
+    let read_err = client
+        .read_resource("file:///missing", &McpRequestOptions::default())
+        .await
+        .expect_err("404 JSON-RPC error");
+    assert!(matches!(
+        read_err,
+        pi_rs_mcp::McpClientError::Mcp {
+            code: -32602,
+            ref message,
+            ..
+        } if message == "Unknown resource"
+    ));
+
+    client.close().await;
+    assert_eq!(transport.session_id(), None);
+
+    let all = recording.all();
+    let methods: Vec<String> = all
+        .iter()
+        .map(|entry| {
+            entry
+                .message
+                .as_ref()
+                .and_then(|m| m.get("method"))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| entry.method.clone())
+        })
+        .collect();
+    assert_eq!(
+        methods,
+        vec![
+            "initialize",
+            "server/discover",
+            "tools/list",
+            "tools/call",
+            "resources/read"
+        ]
+    );
+    assert_eq!(header_str(&all[0].headers, "mcp-method"), None);
+    for entry in &all[1..] {
+        let method = entry
+            .message
+            .as_ref()
+            .and_then(|m| m.get("method"))
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        assert_eq!(
+            header_str(&entry.headers, "mcp-protocol-version").as_deref(),
+            Some("2026-07-28")
+        );
+        assert_eq!(header_str(&entry.headers, "mcp-method"), method);
+        assert_eq!(header_str(&entry.headers, "mcp-session-id"), None);
+    }
+    let call_entry = recording.find_message("tools/call").expect("tools/call");
+    assert_eq!(
+        header_str(&call_entry.headers, "mcp-name").as_deref(),
+        Some("deploy")
+    );
+    assert_eq!(
+        header_str(&call_entry.headers, "mcp-param-region").as_deref(),
+        Some("=?base64?WsO8cmljaA==?=")
+    );
+    let read_entry = recording
+        .find_message("resources/read")
+        .expect("resources/read");
+    assert_eq!(
+        header_str(&read_entry.headers, "mcp-name").as_deref(),
+        Some("file:///missing")
+    );
+    drop(server);
+}
+
+#[tokio::test]
+async fn stateless_http_drops_session_of_initialize_answered_with_stateless_revision() {
+    let recording = Recording {
+        requests: Arc::new(Mutex::new(Vec::new())),
+    };
+    let rec = recording.clone();
+    let server = support::TestServer::listen(Arc::new(move |request| {
+        let rec = rec.clone();
+        Box::pin(async move {
+            if request.method == "POST"
+                && request
+                    .message
+                    .as_ref()
+                    .and_then(|m| m.get("method"))
+                    .and_then(Value::as_str)
+                    == Some("initialize")
+            {
+                rec.push(&request);
+                let id = request
+                    .message
+                    .as_ref()
+                    .and_then(|m| m.get("id"))
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                return TestResponse {
+                    status: 200,
+                    headers: vec![
+                        ("content-type".into(), "application/json".into()),
+                        ("mcp-session-id".into(), "session-1".into()),
+                    ],
+                    body: TestBody::Full(
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "protocolVersion": "2026-07-28",
+                                "capabilities": {},
+                                "serverInfo": { "name": "s", "version": "1" }
+                            }
+                        })
+                        .to_string(),
+                    ),
+                };
+            }
+            stateless_http_handler(request, &rec).await
+        })
+    }))
+    .await;
+    let transport = StreamableHttpTransport::new(StreamableHttpTransportOptions {
+        url: server.url("/mcp"),
+        ..Default::default()
+    })
+    .expect("transport");
+    let client = McpClient::new(McpClientOptions {
+        name: "http-test".to_string(),
+        version: "1.0.0".to_string(),
+        ..Default::default()
+    });
+    client.connect(transport).await.expect("connect");
+    client
+        .list_tools(&McpRequestOptions::default())
+        .await
+        .expect("list_tools");
+    client.close().await;
+
+    let all = recording.all();
+    let methods: Vec<String> = all
+        .iter()
+        .map(|entry| {
+            entry
+                .message
+                .as_ref()
+                .and_then(|m| m.get("method"))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| entry.method.clone())
+        })
+        .collect();
+    assert_eq!(methods, vec!["initialize", "server/discover", "tools/list"]);
+    assert!(
+        all[1..]
+            .iter()
+            .all(|entry| header_str(&entry.headers, "mcp-session-id").is_none())
+    );
+    drop(server);
+}
+
+#[tokio::test]
+async fn stateless_http_reports_sign_in_required_after_rejected_initialize() {
+    let server = support::TestServer::listen(Arc::new(move |request| {
+        Box::pin(async move {
+            let message = request.message.unwrap_or(Value::Null);
+            if message.get("method").and_then(Value::as_str) == Some("initialize") {
+                return TestResponse::json(
+                    400,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": message.get("id").cloned().unwrap_or(Value::Null),
+                        "error": { "code": -32020, "message": "Missing MCP-Protocol-Version header" }
+                    }),
+                );
+            }
+            TestResponse {
+                status: 401,
+                headers: vec![(
+                    "www-authenticate".into(),
+                    "Bearer resource_metadata=\"https://example.com/meta\"".into(),
+                )],
+                body: TestBody::Empty,
+            }
+        })
+    }))
+    .await;
+    let transport = StreamableHttpTransport::new(StreamableHttpTransportOptions {
+        url: server.url("/mcp"),
+        ..Default::default()
+    })
+    .expect("transport");
+    let client = McpClient::new(McpClientOptions {
+        name: "http-test".to_string(),
+        version: "1.0.0".to_string(),
+        ..Default::default()
+    });
+    let err = client
+        .connect(transport)
+        .await
+        .expect_err("401 should surface AuthRequired");
+    assert!(matches!(
+        err,
+        pi_rs_mcp::McpClientError::Transport(pi_rs_mcp::McpTransportError::AuthRequired { .. })
+    ));
+    drop(server);
+}
+
+#[tokio::test]
+async fn stateless_http_keeps_subscription_on_response_stream_and_ends_by_closing_stream() {
+    let stream_closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stream_closed_srv = stream_closed.clone();
+    let recording = Recording {
+        requests: Arc::new(Mutex::new(Vec::new())),
+    };
+    let rec = recording.clone();
+    let server = support::TestServer::listen(Arc::new(move |request| {
+        let rec = rec.clone();
+        let stream_closed_srv = stream_closed_srv.clone();
+        Box::pin(async move {
+            if request.method == "POST"
+                && request
+                    .message
+                    .as_ref()
+                    .and_then(|m| m.get("method"))
+                    .and_then(Value::as_str)
+                    == Some("subscriptions/listen")
+            {
+                rec.push(&request);
+                let id = request
+                    .message
+                    .as_ref()
+                    .and_then(|m| m.get("id"))
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                let (tx, rx) = mpsc::channel::<Vec<u8>>(4);
+                let meta = json!({ "io.modelcontextprotocol/subscriptionId": id });
+                let ack = json!({
+                    "jsonrpc": "2.0",
+                    "method": "notifications/subscriptions/acknowledged",
+                    "params": { "_meta": meta, "notifications": { "toolsListChanged": true } }
+                });
+                let changed = json!({
+                    "jsonrpc": "2.0",
+                    "method": "notifications/tools/list_changed",
+                    "params": { "_meta": meta }
+                });
+                let _ = tx
+                    .send(chunk(&format!("data: {ack}\n\ndata: {changed}\n\n")))
+                    .await;
+                tokio::spawn(async move {
+                    tx.closed().await;
+                    stream_closed_srv.store(true, std::sync::atomic::Ordering::SeqCst);
+                });
+                return TestResponse {
+                    status: 200,
+                    headers: vec![("content-type".into(), "text/event-stream".into())],
+                    body: TestBody::Chunks(rx),
+                };
+            }
+            stateless_http_handler(request, &rec).await
+        })
+    }))
+    .await;
+
+    let transport = StreamableHttpTransport::new(StreamableHttpTransportOptions {
+        url: server.url("/mcp"),
+        ..Default::default()
+    })
+    .expect("transport");
+    let client = McpClient::new(McpClientOptions {
+        name: "http-test".to_string(),
+        version: "1.0.0".to_string(),
+        ..Default::default()
+    });
+    client.connect(transport).await.expect("connect");
+
+    let changes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let changes_cb = changes.clone();
+    client.on_notification(
+        "notifications/tools/list_changed",
+        Arc::new(move |_| {
+            changes_cb.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }),
+    );
+
+    let subscription = client
+        .listen(
+            pi_rs_mcp::SubscriptionFilter {
+                tools_list_changed: Some(true),
+                ..Default::default()
+            },
+            &pi_rs_mcp::McpListenOptions::default(),
+        )
+        .await
+        .expect("listen");
+    for _ in 0..100 {
+        if changes.load(std::sync::atomic::Ordering::SeqCst) == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(changes.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    subscription.close();
+    subscription.closed().await.expect("closed cleanly");
+    for _ in 0..100 {
+        if stream_closed.load(std::sync::atomic::Ordering::SeqCst) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(stream_closed.load(std::sync::atomic::Ordering::SeqCst));
+    client.close().await;
+
+    let listen_entry = recording
+        .find_message("subscriptions/listen")
+        .expect("subscriptions/listen");
+    assert_eq!(
+        header_str(&listen_entry.headers, "mcp-method").as_deref(),
+        Some("subscriptions/listen")
+    );
+    assert!(recording.find_message("notifications/cancelled").is_none());
+    drop(server);
+}
+
+#[tokio::test]
+async fn stateless_http_cancels_request_by_closing_response_stream_and_does_not_resume_streams() {
+    let closed: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let closed_srv = closed.clone();
+    let recording = Recording {
+        requests: Arc::new(Mutex::new(Vec::new())),
+    };
+    let rec = recording.clone();
+    let server = support::TestServer::listen(Arc::new(move |request| {
+        let rec = rec.clone();
+        let closed_srv = closed_srv.clone();
+        Box::pin(async move {
+            if request.method == "POST"
+                && request
+                    .message
+                    .as_ref()
+                    .and_then(|m| m.get("method"))
+                    .and_then(Value::as_str)
+                    == Some("tools/call")
+            {
+                rec.push(&request);
+                let name = request
+                    .message
+                    .as_ref()
+                    .and_then(|m| m.get("params"))
+                    .and_then(|p| p.get("name"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                if name == "dropped" {
+                    return TestResponse {
+                        status: 200,
+                        headers: vec![("content-type".into(), "text/event-stream".into())],
+                        body: TestBody::Full("id: 1\nretry: 5\ndata:\n\n".to_string()),
+                    };
+                }
+                let (tx, rx) = mpsc::channel::<Vec<u8>>(4);
+                let _ = tx.send(chunk(": waiting\n\n")).await;
+                tokio::spawn(async move {
+                    tx.closed().await;
+                    closed_srv
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .push(name);
+                });
+                return TestResponse {
+                    status: 200,
+                    headers: vec![("content-type".into(), "text/event-stream".into())],
+                    body: TestBody::Chunks(rx),
+                };
+            }
+            stateless_http_handler(request, &rec).await
+        })
+    }))
+    .await;
+
+    let transport = StreamableHttpTransport::new(StreamableHttpTransportOptions {
+        url: server.url("/mcp"),
+        ..Default::default()
+    })
+    .expect("transport");
+    let client = McpClient::new(McpClientOptions {
+        name: "http-test".to_string(),
+        version: "1.0.0".to_string(),
+        ..Default::default()
+    });
+    client.connect(transport).await.expect("connect");
+
+    let controller = pi_rs_mcp::AbortController::new();
+    let waiting_client = client.clone();
+    let waiting_signal = controller.signal();
+    let waiting = tokio::spawn(async move {
+        waiting_client
+            .call_tool(
+                "wait",
+                Some(json!({})),
+                &McpRequestOptions {
+                    signal: Some(waiting_signal),
+                    ..Default::default()
+                },
+            )
+            .await
+    });
+    for _ in 0..100 {
+        if recording.find_message("tools/call").is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    controller.abort(Some("stop"));
+    let err = waiting.await.expect("task").expect_err("aborted call_tool");
+    assert_eq!(err.to_string(), "MCP request aborted");
+    for _ in 0..100 {
+        if !closed
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_empty()
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        *closed
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        vec!["wait".to_string()]
+    );
+
+    let err = client
+        .call_tool("dropped", None, &McpRequestOptions::default())
+        .await
+        .expect_err("dropped stream fails without resume");
+    assert_eq!(
+        err.to_string(),
+        "MCP response stream failed: stream ended without a response"
+    );
+    client.close().await;
+    assert!(!recording.any_method("GET"));
+    assert!(recording.find_message("notifications/cancelled").is_none());
+    drop(server);
+}

@@ -159,8 +159,11 @@ pub fn detect_capabilities_with(
             hyperlinks: override_link.unwrap_or_else(tmux_hyperlinks),
         }
     } else if term.starts_with("screen") {
+        // screen does not forward OSC 8 hyperlinks, so keep them off there. It also drops 24-bit
+        // color unless its `truecolor` option is on, which an inherited COLORTERM cannot tell.
+        // PI_TRUE_COLOR=1 or the terminal.trueColor setting opts in.
         TerminalCapabilities {
-            true_color: hint,
+            true_color: term.ends_with("-direct"),
             ..TerminalCapabilities::default()
         }
     } else if prog == "herdr" {

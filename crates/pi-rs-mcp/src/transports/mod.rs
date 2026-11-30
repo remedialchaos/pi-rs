@@ -17,7 +17,7 @@ pub use pipe::{
 pub use stdio::{StdioStderr, StdioTransport, StdioTransportOptions};
 pub use streamable_http::{
     ConsumeSseOptions, SseEvent, StreamableHttpReconnectOptions, StreamableHttpTransport,
-    StreamableHttpTransportOptions, consume_sse_stream,
+    StreamableHttpTransportOptions, consume_sse_stream, json_rpc_error_in,
 };
 
 use std::sync::{Mutex, atomic::AtomicBool};
@@ -43,6 +43,9 @@ pub type McpTransportCloseListener = std::sync::Arc<dyn Fn() + Send + Sync>;
 #[derive(Clone, Default)]
 pub struct McpTransportSendOptions {
     pub signal: Option<AbortSignal>,
+    /// HTTP headers for this message (`Mcp-Param-*` of MCP 2026-07-28), for transports with
+    /// [`McpTransport::sends_headers`].
+    pub headers: Option<IndexMap<String, String>>,
 }
 
 /// A transport: framing and I/O for one MCP connection.
@@ -58,6 +61,15 @@ pub trait McpTransport: Send + Sync {
     fn on_message(&self, listener: McpTransportMessageListener) -> Subscription;
     fn on_error(&self, listener: McpTransportErrorListener) -> Subscription;
     fn on_close(&self, listener: McpTransportCloseListener) -> Subscription;
+    /// Set by transports whose messages are HTTP requests, which send
+    /// [`McpTransportSendOptions::headers`]. On MCP 2026-07-28, the client then also leaves out
+    /// tools whose `x-mcp-header` annotations are invalid.
+    fn sends_headers(&self) -> bool {
+        false
+    }
+    /// The negotiated protocol version, for transports that send it with every message. Also
+    /// called with `2026-07-28` before the first request of the stateless revision, which some
+    /// transports carry differently (no session over HTTP).
     fn set_protocol_version(&self, _version: &str) {}
 }
 

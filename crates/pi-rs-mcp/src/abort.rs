@@ -106,11 +106,23 @@ impl AbortController {
 /// A signal that fires when the first of `signals` does, like `AbortSignal.any`.
 pub fn abort_any(signals: Vec<AbortSignal>) -> AbortSignal {
     let out = AbortSignal::default();
+    for signal in &signals {
+        if let Some(reason) = signal.reason() {
+            out.abort_with(Some(&reason));
+            return out;
+        }
+    }
     for signal in signals {
         let out = out.clone();
+        let done = out.clone();
         tokio::spawn(async move {
-            let reason = signal.wait_aborted().await;
-            out.abort_with(Some(&reason));
+            tokio::select! {
+                biased;
+                _ = done.wait_aborted() => {}
+                reason = signal.wait_aborted() => {
+                    out.abort_with(Some(&reason));
+                }
+            }
         });
     }
     out

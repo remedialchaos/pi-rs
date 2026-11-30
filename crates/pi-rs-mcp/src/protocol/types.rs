@@ -23,6 +23,72 @@ pub fn is_supported_protocol_version(version: &str) -> bool {
     SUPPORTED_PROTOCOL_VERSIONS.contains(&version)
 }
 
+/// The stateless protocol revision: no `initialize` handshake and no session; every request carries
+/// the protocol version and the client's info and capabilities in `_meta`.
+pub const STATELESS_PROTOCOL_VERSION: &str = "2026-07-28";
+
+/// How a client picks the protocol. `Auto`: `initialize` first, as servers of every earlier
+/// revision expect; only when the server rejects it, `server/discover` for the stateless revision.
+/// `Stateless20260728` (`"2026-07-28"`): speaks only that revision.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum McpProtocolMode {
+    #[default]
+    #[serde(rename = "auto")]
+    Auto,
+    #[serde(rename = "2026-07-28")]
+    Stateless20260728,
+}
+
+impl McpProtocolMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Stateless20260728 => STATELESS_PROTOCOL_VERSION,
+        }
+    }
+}
+
+impl std::fmt::Display for McpProtocolMode {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+/// RFC 5424 severity level for `notifications/message` on the stateless revision.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LoggingLevel {
+    Debug,
+    Info,
+    Notice,
+    Warning,
+    Error,
+    Critical,
+    Alert,
+    Emergency,
+}
+
+impl LoggingLevel {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Debug => "debug",
+            Self::Info => "info",
+            Self::Notice => "notice",
+            Self::Warning => "warning",
+            Self::Error => "error",
+            Self::Critical => "critical",
+            Self::Alert => "alert",
+            Self::Emergency => "emergency",
+        }
+    }
+}
+
+impl std::fmt::Display for LoggingLevel {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
 /// `name` and `version` of a client or server, with any extra fields kept.
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Implementation {
@@ -54,11 +120,13 @@ pub struct Root {
     pub extra: Map<String, Value>,
 }
 
-/// Capabilities the client declares in `initialize`.
+/// Capabilities the client declares in `initialize` (or in `_meta` on the stateless revision).
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ClientCapabilities {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub experimental: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extensions: Option<Map<String, Value>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub roots: Option<RootsCapability>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -82,11 +150,13 @@ pub struct RootsCapability {
     pub extra: Map<String, Value>,
 }
 
-/// Capabilities the server declares in its `initialize` result.
+/// Capabilities the server declares in its `initialize` or `server/discover` result.
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ServerCapabilities {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub experimental: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extensions: Option<Map<String, Value>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub logging: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -151,6 +221,57 @@ pub struct InitializeResult {
     pub instructions: Option<String>,
     #[serde(flatten, default, skip_serializing_if = "Map::is_empty")]
     pub extra: Map<String, Value>,
+}
+
+/// The answer to `server/discover` (MCP 2026-07-28).
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct DiscoverResult {
+    #[serde(rename = "supportedVersions")]
+    pub supported_versions: Vec<String>,
+    pub capabilities: ServerCapabilities,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
+    #[serde(rename = "_meta", default, skip_serializing_if = "Option::is_none")]
+    pub meta: Option<Map<String, Value>>,
+    #[serde(flatten, default, skip_serializing_if = "Map::is_empty")]
+    pub extra: Map<String, Value>,
+}
+
+/// Notification types a `subscriptions/listen` stream delivers (MCP 2026-07-28).
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SubscriptionFilter {
+    #[serde(
+        rename = "toolsListChanged",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub tools_list_changed: Option<bool>,
+    #[serde(
+        rename = "promptsListChanged",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub prompts_list_changed: Option<bool>,
+    #[serde(
+        rename = "resourcesListChanged",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub resources_list_changed: Option<bool>,
+    #[serde(
+        rename = "resourceSubscriptions",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub resource_subscriptions: Option<Vec<String>>,
+}
+
+/// A request the server needs answered before it can complete a request (MCP 2026-07-28).
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct InputRequest {
+    pub method: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub params: Option<Map<String, Value>>,
 }
 
 /// A `notifications/progress` notification, tied to a request by its progress token.

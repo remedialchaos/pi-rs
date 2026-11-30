@@ -60,12 +60,13 @@ pub use auth_provider::{
 };
 pub use client::{
     ClientState, CloseListener, ErrorListener, McpClient, McpClientError, McpClientOptions,
-    McpRequestOptions, NotificationListener, ProgressCallback, RequestHandler, RequestHandlerError,
-    Roots,
+    McpExtensionResultHandler, McpExtensionResultResponse, McpInitializeRejectedError,
+    McpListenOptions, McpRequestOptions, McpSubscription, NotificationListener, ProgressCallback,
+    RequestHandler, RequestHandlerError, Roots,
 };
 pub use config::{
     McpServerConfigOptions, McpServerConfigResult, is_mcp_server_override,
-    validate_mcp_server_config,
+    protocol_mode_from_value, validate_mcp_server_config,
 };
 pub use fetch::{
     ByteStream, McpFetchError, McpFetchRequest, McpFetchResponse, StreamingDecoder, header_map,
@@ -78,16 +79,22 @@ pub use output_limit::{
     LimitedMcpContent, MCP_OUTPUT_MAX_BYTES, McpOutputSaver, SaveOutput, limit_mcp_content,
 };
 pub use protocol::{
-    CallToolResult, CancelledNotification, ClientCapabilities, Implementation, InitializeParams,
-    InitializeResult, JsonRpcErrorObject, JsonRpcErrorResponse, JsonRpcId, JsonRpcMessage,
-    JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, JsonRpcSuccessResponse, JsonRpcVersion,
+    CallToolResult, CancelledNotification, ClientCapabilities, DiscoverResult,
+    HEADER_MISMATCH_ERROR_CODE, Implementation, InitializeParams, InitializeResult, InputRequest,
+    JsonRpcErrorObject, JsonRpcErrorResponse, JsonRpcId, JsonRpcMessage, JsonRpcNotification,
+    JsonRpcRequest, JsonRpcResponse, JsonRpcSuccessResponse, JsonRpcVersion,
     LATEST_PROTOCOL_VERSION, ListChangedCapability, ListResourceTemplatesResult,
-    ListResourcesResult, ListToolsResult, LlmContent, McpError, McpErrorEvent, McpTransportError,
-    ProgressNotification, ReadResourceResult, Resource, ResourceTemplate, ResourcesCapability,
-    Root, RootsCapability, SUPPORTED_PROTOCOL_VERSIONS, ServerCapabilities, Tool, is_json_rpc_id,
-    is_json_rpc_notification, is_json_rpc_request, is_json_rpc_response, is_object,
-    is_supported_protocol_version, json_rpc_error_codes, parse_json, parse_json_rpc_message,
-    resource_contents_text, to_llm_content,
+    ListResourcesResult, ListToolsResult, LlmContent, LoggingLevel, McpError, McpErrorEvent,
+    McpProtocolMode, McpTransportError, ProgressNotification, ReadResourceResult, Resource,
+    ResourceTemplate, ResourcesCapability, Root, RootsCapability, STATELESS_ERROR_CODES,
+    STATELESS_PROTOCOL_VERSION, SUPPORTED_PROTOCOL_VERSIONS, ServerCapabilities,
+    StatelessRequestMeta, StatelessResult, SubscriptionFilter, Tool, ToolHeaderBinding,
+    ToolHeaderBindings, encode_header_value, is_json_rpc_id, is_json_rpc_notification,
+    is_json_rpc_request, is_json_rpc_response, is_object, is_supported_protocol_version,
+    json_rpc_error_codes, parse_json, parse_json_rpc_message, read_stateless_result,
+    read_subscription_filter, resource_contents_text, standard_request_headers, subscription_id_of,
+    to_llm_content, tool_header_bindings, tool_param_headers, validate_discover_result,
+    with_stateless_meta,
 };
 pub use result_schema::create_mcp_result_schema;
 pub use testing::{InMemoryTransportPair, create_in_memory_transport_pair};
@@ -98,5 +105,5 @@ pub use transports::{
     McpTransportSendOptions, OnError, OnMessage, OnStderr, PipeData, PipeExited, PipeTransport,
     PipeTransportOptions, SseEvent, StdioStderr, StdioTransport, StdioTransportOptions,
     StreamableHttpReconnectOptions, StreamableHttpTransport, StreamableHttpTransportOptions,
-    Subscription, TransportEvents, consume_sse_stream,
+    Subscription, TransportEvents, consume_sse_stream, json_rpc_error_in,
 };

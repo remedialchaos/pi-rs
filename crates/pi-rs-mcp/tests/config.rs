@@ -44,11 +44,16 @@ fn accepts_stdio_and_http_entries_and_keeps_them_as_given() {
         "oauth": { "clientId": "id", "callbackPort": 8080, "scope": "read" },
         "timeout": 30,
         "description": "Docs",
+        "protocol": "2026-07-28",
     });
     assert_eq!(
         validate("docs", http.clone()),
         McpServerConfigResult::Http(http)
     );
+    assert!(matches!(
+        validate("auto-srv", json!({ "command": "x", "protocol": "auto" })),
+        McpServerConfigResult::Stdio(_)
+    ));
     for kind in ["http", "streamable-http"] {
         assert!(matches!(
             validate(
@@ -96,6 +101,7 @@ fn reports_invalid_names_and_fields() {
         ("s", json!({ "command": "x", "enabled": "yes" })),
         ("s", json!({ "command": "x", "description": 1 })),
         ("s", json!({ "command": "x", "timeout": 0 })),
+        ("s", json!({ "command": "x", "protocol": "legacy" })),
         ("s", json!({ "command": "x", "args": "a b" })),
         ("s", json!({ "command": "x", "env": { "A": 1 } })),
         ("s", json!({ "command": "x", "cwd": 1 })),
@@ -114,6 +120,7 @@ fn reports_invalid_names_and_fields() {
         "server \"s\": enabled must be a boolean",
         "server \"s\": description must be a string",
         "server \"s\": timeout must be a positive number of seconds",
+        "server \"s\": protocol must be \"auto\" or \"2026-07-28\"",
         "server \"s\": args must be an array of strings",
         "server \"s\": env must map names to strings",
         "server \"s\": cwd must be a string",

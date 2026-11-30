@@ -11,14 +11,15 @@ use std::time::Duration;
 use futures_util::StreamExt;
 use url::Url;
 
-use crate::abort::{AbortSignal, abort_timeout};
+use crate::abort::{AbortSignal, abort_any, abort_timeout};
 use crate::auth_provider::{AuthProvider, McpFetch, UnauthorizedContext};
 use crate::fetch::{
     McpFetchError, McpFetchRequest, McpFetchResponse, StreamingDecoder, read_body_text,
 };
 use crate::protocol::{
-    JsonRpcId, JsonRpcMessage, McpErrorEvent, McpTransportError, normalize_own_request_id,
-    parse_json, parse_json_rpc_message,
+    JsonRpcErrorObject, JsonRpcId, JsonRpcMessage, McpErrorEvent, McpTransportError,
+    STATELESS_PROTOCOL_VERSION, normalize_own_request_id, parse_json, parse_json_rpc_message,
+    standard_request_headers,
 };
 use crate::transports::{
     DEFAULT_MAX_MESSAGE_BYTES, McpTransport, McpTransportSendOptions, Subscription, TransportEvents,
@@ -272,6 +273,9 @@ pub struct StreamableHttpTransport {
     closed: AtomicBool,
     session_id: Mutex<Option<String>>,
     protocol_version: Mutex<Option<String>>,
+    /// MCP 2026-07-28: no session, `Mcp-Method` and `Mcp-Name` headers, response streams that
+    /// cannot be resumed, and closing a request's response stream cancels it.
+    stateless: AtomicBool,
     get_stream_started: AtomicBool,
     /// Access token of the latest request, which `close()` reuses instead of asking the auth
     /// provider.
@@ -295,6 +299,7 @@ impl StreamableHttpTransport {
             closed: AtomicBool::new(false),
             session_id: Mutex::new(None),
             protocol_version: Mutex::new(None),
+            stateless: AtomicBool::new(false),
             get_stream_started: AtomicBool::new(false),
             last_token: Mutex::new(None),
         });
@@ -319,6 +324,7 @@ impl StreamableHttpTransport {
 
     /// Fetch with auth headers. A 401 (or a 403 asking for more scope) is handed to the auth
     /// provider once, and the request is retried with whatever credentials it left behind.
+    /// `fetch_abort` aborts the fetch itself.
     ///
     /// `signal` only stops dispatch: getting a token or the authorization recovery can take a
     /// while, and a request its sender gave up on in the meantime must not reach the server. It
@@ -329,15 +335,22 @@ impl StreamableHttpTransport {
         extra_headers: Vec<(String, String)>,
         body: Option<String>,
         signal: Option<&AbortSignal>,
+        fetch_abort: Option<&AbortSignal>,
     ) -> Result<McpFetchResponse, McpTransportError> {
         let auth_provider = self.options.auth_provider.clone();
+        let fetch_signal = match fetch_abort {
+            Some(init_signal) => abort_any(vec![self.controller.clone(), init_signal.clone()]),
+            None => self.controller.clone(),
+        };
         let mut attempt = 0;
         loop {
             let (headers, token) = self.headers(extra_headers.clone()).await?;
             if signal.is_some_and(AbortSignal::aborted) {
                 return Err(McpTransportError::Aborted);
             }
-            let mut response = self.call_fetch(method, headers, body.clone()).await?;
+            let mut response = self
+                .call_fetch(method, headers, body.clone(), fetch_signal.clone())
+                .await?;
             let needs_recovery = attempt == 0 && needs_authorization(&response);
             if !needs_recovery {
                 return Ok(response);
@@ -367,13 +380,14 @@ impl StreamableHttpTransport {
         method: &str,
         headers: Vec<(String, String)>,
         body: Option<String>,
+        signal: AbortSignal,
     ) -> Result<McpFetchResponse, McpTransportError> {
         let request = McpFetchRequest {
             url: self.url.to_string(),
             method: http::Method::from_bytes(method.as_bytes()).unwrap_or(http::Method::GET),
             headers,
             body,
-            signal: Some(self.controller.clone()),
+            signal: Some(signal),
         };
         self.fetch.call(request).await.map_err(|error| match error {
             McpFetchError::Network(message) => McpTransportError::Network(message),
@@ -450,6 +464,9 @@ impl StreamableHttpTransport {
     }
 
     fn capture_session(&self, response: &McpFetchResponse) {
+        if self.stateless.load(Ordering::SeqCst) {
+            return;
+        }
         if let Some(session) = response.header("mcp-session-id") {
             *self
                 .session_id
@@ -560,8 +577,14 @@ impl StreamableHttpTransport {
 
     /// Read the SSE stream answering one request. When the stream ends or breaks before the
     /// response arrives and the server assigned event IDs, resume it with GET and `Last-Event-ID`,
-    /// as the server may close response streams at will. Otherwise only this request fails.
-    async fn consume_response_stream(&self, body: crate::fetch::ByteStream, request_id: JsonRpcId) {
+    /// as the server may close response streams at will. Otherwise, and always on the stateless
+    /// revision, only this request fails.
+    async fn consume_response_stream(
+        &self,
+        body: crate::fetch::ByteStream,
+        request_id: JsonRpcId,
+        signal: Option<AbortSignal>,
+    ) {
         let cursor = Arc::new(Mutex::new(StreamCursor::default()));
         let answered = Arc::new(AtomicBool::new(false));
         let on_message = {
@@ -588,7 +611,11 @@ impl StreamableHttpTransport {
                     Err(error) => failure = Some(McpTransportError::Message(error)),
                 }
             }
-            if answered.load(Ordering::SeqCst) || self.closed() {
+            // An aborted `signal`: the request settled without this stream (timed out, cancelled).
+            if answered.load(Ordering::SeqCst)
+                || self.closed()
+                || signal.as_ref().is_some_and(AbortSignal::aborted)
+            {
                 return;
             }
             if failure.is_some() && !self.is_retryable(failure.as_ref()) {
@@ -600,7 +627,10 @@ impl StreamableHttpTransport {
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 (cursor.last_event_id.clone(), cursor.received)
             };
-            if last_event_id.is_none() || attempt >= self.max_retries() {
+            if self.stateless.load(Ordering::SeqCst)
+                || last_event_id.is_none()
+                || attempt >= self.max_retries()
+            {
                 break;
             }
             if received {
@@ -632,7 +662,7 @@ impl StreamableHttpTransport {
                 }
             }
         }
-        if self.closed() {
+        if self.closed() || signal.as_ref().is_some_and(AbortSignal::aborted) {
             return;
         }
         let reason = match &failure {
@@ -754,7 +784,9 @@ impl StreamableHttpTransport {
         if let Some(last_event_id) = last_event_id {
             extra.push(("last-event-id".to_string(), last_event_id));
         }
-        let mut response = self.authorized_fetch("GET", extra, None, None).await?;
+        let mut response = self
+            .authorized_fetch("GET", extra, None, None, None)
+            .await?;
         if response.status == 405 {
             response.discard();
             return Ok(None);
@@ -886,6 +918,25 @@ fn describe_http_failure(status: u16, body: &str) -> String {
     }
 }
 
+/// The JSON-RPC error in an HTTP error body, which servers on the stateless revision send with 4xx
+/// statuses.
+pub fn json_rpc_error_in(body: &str) -> Option<JsonRpcErrorObject> {
+    let parsed: serde_json::Value = serde_json::from_str(body).ok()?;
+    let object = parsed.as_object()?;
+    if object.get("jsonrpc").and_then(serde_json::Value::as_str) != Some("2.0") {
+        return None;
+    }
+    let error = object.get("error")?.as_object()?;
+    let code = error.get("code")?.as_i64()?;
+    let message = error.get("message")?.as_str()?.to_string();
+    let data = error.get("data").cloned();
+    Some(JsonRpcErrorObject {
+        code,
+        message,
+        data,
+    })
+}
+
 fn set_header(headers: &mut Vec<(String, String)>, name: &str, value: &str) {
     if let Some(existing) = headers
         .iter_mut()
@@ -919,20 +970,74 @@ impl McpTransport for StreamableHttpTransport {
         if !self.started.load(Ordering::SeqCst) || self.closed() {
             return Err(McpTransportError::connection_closed());
         }
+        let is_stateless = self.stateless.load(Ordering::SeqCst);
+        let stateless_request = is_stateless && matches!(message, JsonRpcMessage::Request(_));
+        // Aborting the request's response stream already cancelled it.
+        if is_stateless
+            && let JsonRpcMessage::Notification(notification) = message
+            && notification.method == "notifications/cancelled"
+        {
+            return Ok(());
+        }
+        let mut extra_headers = vec![
+            (
+                "accept".to_string(),
+                "application/json, text/event-stream".to_string(),
+            ),
+            ("content-type".to_string(), "application/json".to_string()),
+        ];
+        if stateless_request && let JsonRpcMessage::Request(request) = message {
+            if let Some(custom) = &options.headers {
+                for (name, value) in custom {
+                    set_header(&mut extra_headers, name, value);
+                }
+            }
+            for (name, value) in standard_request_headers(&request.method, request.params.as_ref())
+            {
+                set_header(&mut extra_headers, &name, &value);
+            }
+        }
+        let fetch_abort = if stateless_request {
+            options.signal.as_ref()
+        } else {
+            None
+        };
         let mut response = self
             .authorized_fetch(
                 "POST",
-                vec![
-                    (
-                        "accept".to_string(),
-                        "application/json, text/event-stream".to_string(),
-                    ),
-                    ("content-type".to_string(), "application/json".to_string()),
-                ],
+                extra_headers,
                 Some(serde_json::to_string(message).unwrap_or_default()),
                 options.signal.as_ref(),
+                fetch_abort,
             )
             .await?;
+        if stateless_request
+            && let JsonRpcMessage::Request(request) = message
+            && (400..500).contains(&response.status)
+            && response.status != 401
+        {
+            let body = read_body_text(&mut response, MAX_ERROR_BODY_BYTES)
+                .await
+                .map(|(text, _)| text)
+                .unwrap_or_default();
+            let Some(error) = json_rpc_error_in(&body) else {
+                return Err(McpTransportError::Http {
+                    status: response.status,
+                    message: describe_http_failure(response.status, &body),
+                    body,
+                });
+            };
+            let error_message = JsonRpcMessage::Response(crate::protocol::JsonRpcResponse::Error(
+                crate::protocol::JsonRpcErrorResponse {
+                    jsonrpc: crate::protocol::JsonRpcVersion,
+                    id: request.id.clone(),
+                    error,
+                    extra: serde_json::Map::new(),
+                },
+            ));
+            self.events.emit_message(&error_message);
+            return Ok(());
+        }
         self.check_response(&mut response).await?;
         self.capture_session(&response);
 
@@ -992,9 +1097,10 @@ impl McpTransport for StreamableHttpTransport {
         if kind.as_deref() == Some("text/event-stream") && response.body.is_some() {
             if let Some(body) = response.body.take() {
                 let this = self.weak_self();
+                let signal = options.signal.clone();
                 tokio::spawn(async move {
                     if let Some(this) = this.upgrade() {
-                        this.consume_response_stream(body, request_id).await;
+                        this.consume_response_stream(body, request_id, signal).await;
                     }
                 });
             }
@@ -1040,11 +1146,25 @@ impl McpTransport for StreamableHttpTransport {
         self.events.emit_close();
     }
 
+    fn sends_headers(&self) -> bool {
+        true
+    }
+
     fn set_protocol_version(&self, version: &str) {
         *self
             .protocol_version
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(version.to_string());
+        let is_stateless = version == STATELESS_PROTOCOL_VERSION;
+        self.stateless.store(is_stateless, Ordering::SeqCst);
+        // A server that answered `initialize` with the stateless revision may have started a
+        // session.
+        if is_stateless {
+            *self
+                .session_id
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        }
     }
 
     fn on_message(&self, listener: crate::transports::McpTransportMessageListener) -> Subscription {

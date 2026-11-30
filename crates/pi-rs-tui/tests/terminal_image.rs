@@ -106,6 +106,58 @@ fn hyperlink_skips_osc8_above_8192_characters() {
 }
 
 #[test]
+fn screen_ignores_inherited_colorterm_unless_direct_or_opted_in() {
+    let inherited = detect_capabilities_with(
+        |key| match key {
+            "TERM" => Some("screen.xterm-256color".into()),
+            "COLORTERM" => Some("truecolor".into()),
+            _ => None,
+        },
+        false,
+        || true,
+    );
+    assert!(!inherited.true_color);
+    assert!(!inherited.hyperlinks);
+    assert_eq!(inherited.images, None);
+
+    // A direct-color terminfo entry is set inside screen, so it still counts.
+    let direct = detect_capabilities_with(
+        |key| match key {
+            "TERM" => Some("screen-direct".into()),
+            _ => None,
+        },
+        false,
+        || true,
+    );
+    assert!(direct.true_color);
+    assert!(!direct.hyperlinks);
+
+    // Explicit opt-in via PI_TRUE_COLOR=1 overrides the screen default.
+    let opted_in = detect_capabilities_with(
+        |key| match key {
+            "TERM" => Some("screen.xterm-256color".into()),
+            "COLORTERM" => Some("truecolor".into()),
+            "PI_TRUE_COLOR" => Some("1".into()),
+            _ => None,
+        },
+        false,
+        || false,
+    );
+    assert!(opted_in.true_color);
+
+    let opted_out = detect_capabilities_with(
+        |key| match key {
+            "TERM" => Some("screen-direct".into()),
+            "PI_TRUE_COLOR" => Some("0".into()),
+            _ => None,
+        },
+        false,
+        || false,
+    );
+    assert!(!opted_out.true_color);
+}
+
+#[test]
 fn kitty_allocated_ids_fit_konsole_signed_integer_parser() {
     for _ in 0..128 {
         let id = pi_rs_tui::allocate_image_id();

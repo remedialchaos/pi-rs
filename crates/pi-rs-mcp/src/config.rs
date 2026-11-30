@@ -1,7 +1,7 @@
 //! The `mcpServers` configuration shape that MCP clients share
 //! (`packages/mcp/src/config.ts`), so configurations can be copied between them: stdio servers
 //! (`command`, `args`, `env`, `cwd`), Streamable HTTP servers (`url`, `headers`, `oauth`), and
-//! `enabled`, `description` and `timeout` for both.
+//! `enabled`, `description`, `timeout` and `protocol` for both.
 //!
 //! Applications add fields of their own: validation keeps fields it does not know for the caller
 //! to check afterwards.
@@ -95,12 +95,32 @@ pub fn is_mcp_server_override(entry: &Value) -> bool {
     })
 }
 
+/// Reads a validated `protocol` field into [`crate::protocol::McpProtocolMode`].
+pub fn protocol_mode_from_value(value: Option<&Value>) -> Option<crate::protocol::McpProtocolMode> {
+    match value.and_then(Value::as_str) {
+        Some("auto") => Some(crate::protocol::McpProtocolMode::Auto),
+        Some(crate::protocol::STATELESS_PROTOCOL_VERSION) => {
+            Some(crate::protocol::McpProtocolMode::Stateless20260728)
+        }
+        _ => None,
+    }
+}
+
 /// Fields every server entry may have.
 fn validate_base_fields(entry: &serde_json::Map<String, Value>) -> Option<String> {
     if let Some(enabled) = entry.get("enabled")
         && !enabled.is_boolean()
     {
         return Some("enabled must be a boolean".to_string());
+    }
+    if let Some(protocol) = entry.get("protocol")
+        && protocol.as_str() != Some("auto")
+        && protocol.as_str() != Some(crate::protocol::STATELESS_PROTOCOL_VERSION)
+    {
+        return Some(format!(
+            "protocol must be \"auto\" or \"{}\"",
+            crate::protocol::STATELESS_PROTOCOL_VERSION
+        ));
     }
     if let Some(description) = entry.get("description")
         && !description.is_string()
